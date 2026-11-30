@@ -59,6 +59,29 @@ def test_ui_parse_ir_flags_partial_brief_for_confirmation() -> None:
     assert "col_width_mm" in ir["missing_params"]
 
 
+def test_ui_parse_ir_multipart_image_upload(tmp_path: Path) -> None:
+    from PIL import Image
+
+    img_path = tmp_path / "sketch_upload.png"
+    Image.new("RGB", (64, 48), color=(30, 60, 45)).save(img_path)
+
+    res = client.post(
+        "/api/parse-ir",
+        data={"text_or_notes": "Column 300x300mm, height 3.2m"},
+        files={"image": ("sketch_upload.png", img_path.read_bytes(), "image/png")},
+    )
+    assert res.status_code == 200, res.text
+    ir = res.json()
+    assert ir["target_template"] == "rc_column"
+    assert ir["source_image"] is not None
+    assert ir["source_image"]["mime_type"] == "image/png"
+    assert ir["source_image"]["width_px"] == 64
+    assert ir["source_image"]["height_px"] == 48
+    saved_path = Path(ir["source_image"]["path"])
+    assert saved_path.is_file()
+    saved_path.unlink(missing_ok=True)
+
+
 def test_ui_build_repairs_rc_column_v1_and_serves_mesh_and_files() -> None:
     recipes = {r["name"]: r for r in client.get("/api/recipes").json()["recipes"]}
     v1_params = recipes["rc_column"]["v1_params"]

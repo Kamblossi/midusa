@@ -18,18 +18,24 @@ if str(REPO_ROOT) not in sys.path:
 # Critical kernel invariant: usd_brep (via engine) MUST load before any pxr/OpenUSD usage.
 import engine  # noqa: F401
 import usd_brep
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 import uvicorn
 
 from engine.dwg_bridge import DwgBridge
 from engine.repair_loop import run_bounded_repair
-from engine.sketch_ir import TEMPLATE_REQUIRED_PARAMS, compile_ir_to_params, parse_sketch_brief
+from engine.sketch_ir import (
+    TEMPLATE_REQUIRED_PARAMS,
+    compile_ir_to_params,
+    make_env_vision_extractor,
+    parse_sketch_brief,
+)
 from engine.workspace import WorkspaceManager
 
 RECIPES_DIR = REPO_ROOT / "recipes"
 WORKSPACES_ROOT = REPO_ROOT / "workspaces"
+SKETCH_UPLOADS_DIR = WORKSPACES_ROOT / "_sketch_uploads"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 RECIPE_ORDER = [
@@ -63,6 +69,7 @@ class ParseIRRequest(BaseModel):
     text_or_notes: str = ""
     template_hint: str | None = None
     metadata: dict[str, Any] | None = None
+    image_path: str | None = None
 
 
 class CompileIRRequest(BaseModel):
@@ -205,12 +212,56 @@ def list_recipes() -> dict[str, Any]:
 
 
 @app.post("/api/parse-ir")
-def api_parse_ir(req: ParseIRRequest) -> dict[str, Any]:
-    return parse_sketch_brief(
-        req.text_or_notes,
-        template_hint=req.template_hint,
-        metadata=req.metadata,
-    )
+async def api_parse_ir(request: Request) -> dict[str, Any]:
+    content_type = (request.headers.get("content-type") or "").lower()
+    text_or_notes = ""
+    template_hint: str | None = None
+    metadata: dict[str, Any] | None = None
+    resolved_image_path: str | Path | None = None
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        text_or_notes = str(form.get("text_or_notes") or "")
+        hint_raw = form.get("template_hint")
+        template_hint = str(hint_raw).strip() or None if hint_raw else None
+        meta_raw = form.get("metadata")
+        if meta_raw:
+            try:
+                parsed_meta = json.loads(str(meta_raw))
+                if isinstance(parsed_meta, dict):
+                    metadata = parsed_meta
+            except json.JSONDecodeError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid metadata JSON: {exc}") from exc
+
+        upload = form.get("image")
+        if upload is not None and hasattr(upload, "read") and getattr(upload, "filename", ""):
+            SKETCH_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+            orig_name = Path(str(upload.filename)).name
+            safe_stem = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(orig_name).stem) or "sketch"
+            suffix = Path(orig_name).suffix.lower() or ".png"
+            dest = (SKETCH_UPLOADS_DIR / f"{uuid.uuid4().hex[:10]}_{safe_stem}{suffix}").resolve()
+            if not dest.is_relative_to(SKETCH_UPLOADS_DIR.resolve()):
+                raise HTTPException(status_code=400, detail="Invalid upload filename")
+            dest.write_bytes(await upload.read())
+            resolved_image_path = dest
+    else:
+        body = await request.json()
+        req = ParseIRRequest(**(body if isinstance(body, dict) else {}))
+        text_or_notes = req.text_or_notes
+        template_hint = req.template_hint
+        metadata = req.metadata
+        resolved_image_path = req.image_path
+
+    try:
+        return parse_sketch_brief(
+            text_or_notes,
+            template_hint=template_hint,
+            metadata=metadata,
+            image_path=resolved_image_path,
+            vision_extractor=make_env_vision_extractor() if resolved_image_path else None,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/api/compile-ir")

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
+import os
 from pathlib import Path
 import re
 from typing import Any, Callable
 
+import httpx
 from pydantic import BaseModel, Field
 
 RECIPES_DIR = Path(__file__).resolve().parent.parent / "recipes"
@@ -81,6 +85,7 @@ class SketchIR(BaseModel):
     ambiguities: list[str] = Field(default_factory=list)
     needs_confirmation: bool = False
     confirmation_questions: list[str] = Field(default_factory=list)
+    source_image: dict[str, Any] | None = None
 
 
 def _to_mm(value: float, unit: str) -> float:
@@ -113,28 +118,148 @@ def _detect_template(text: str, template_hint: str | None) -> tuple[str | None, 
     return None, inferred
 
 
+def _inspect_source_image(image_path: str | Path) -> dict[str, Any]:
+    """Verify sketch image exists and extract MIME type + pixel dimensions."""
+    p = Path(image_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Sketch image not found: {p}")
+
+    mime_type, _ = mimetypes.guess_type(str(p))
+    width_px: int | None = None
+    height_px: int | None = None
+    try:
+        from PIL import Image
+
+        with Image.open(p) as im:
+            width_px, height_px = im.size
+            if not mime_type and im.format:
+                mime_type = f"image/{im.format.lower()}"
+    except Exception:
+        pass
+
+    return {
+        "path": str(p),
+        "mime_type": mime_type or "application/octet-stream",
+        "width_px": width_px,
+        "height_px": height_px,
+    }
+
+
+def _normalize_extracted_dim(value: Any) -> float | None:
+    """Normalize numeric or '2.4m' / '600mm' extracted values into mm."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dict) and "value" in value:
+        return _to_mm(float(value["value"]), str(value.get("unit", "mm")))
+    if isinstance(value, str):
+        m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(mm|m)?\s*$", value, flags=re.I)
+        if m:
+            return _to_mm(float(m.group(1)), m.group(2) or "mm")
+    return None
+
+
+def make_env_vision_extractor() -> Callable[..., dict[str, Any]] | None:
+    """Create an optional OpenAI-compatible vision extractor from env vars, or None if unconfigured."""
+    api_key = (
+        os.environ.get("MIDUSA_VISION_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("OPENROUTER_API_KEY")
+        or ""
+    ).strip()
+    if not api_key:
+        return None
+
+    base_url = os.environ.get("MIDUSA_VISION_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+    model = os.environ.get("MIDUSA_VISION_MODEL", "gpt-4o-mini").strip()
+
+    def _extract(
+        *,
+        image_path: str | Path | None = None,
+        text_or_notes: str = "",
+        template_hint: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if not image_path:
+            return {}
+        info = _inspect_source_image(image_path)
+        b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+        data_url = f"data:{info['mime_type']};base64,{b64}"
+        prompt = (
+            "Extract SI metric structural dimensions (in mm, MPa, kN, kPa, deg) from this sketch. "
+            "Return JSON with keys: target_template, explicit_dimensions_mm, inferred_constraints, ambiguities. "
+            f"Template hint: {template_hint or 'auto'}. Notes: {text_or_notes}"
+        )
+        payload = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            resp = httpx.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+                timeout=30.0,
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+            parsed = json.loads(content)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception as exc:
+            return {"ambiguities": [f"Vision extractor fallback ({exc})"]}
+
+    return _extract
+
+
 def parse_sketch_brief(
-    text_or_notes: str,
+    text_or_notes: str = "",
     template_hint: str | None = None,
     metadata: dict[str, Any] | None = None,
+    image_path: str | Path | None = None,
     llm_extractor: Callable[[str, str | None, dict[str, Any] | None], dict[str, Any]] | None = None,
+    vision_extractor: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Parse a rough engineering brief into a validated SI metric SketchIR payload."""
+    """Parse a rough engineering brief (and optional sketch image) into a validated SI metric SketchIR payload."""
     text = str(text_or_notes or "")
     meta = dict(metadata or {})
+
+    source_image: dict[str, Any] | None = None
+    if image_path is not None:
+        source_image = _inspect_source_image(image_path)
 
     explicit_dims: dict[str, float] = {}
     inferred: list[dict[str, Any]] = []
     ambiguities: list[str] = []
 
-    if llm_extractor is not None:
-        llm_out = llm_extractor(text, template_hint, meta)
-        if isinstance(llm_out, dict):
-            template_hint = llm_out.get("target_template") or template_hint
-            for k, v in (llm_out.get("explicit_dimensions_mm") or {}).items():
-                explicit_dims[str(k)] = float(v)
-            inferred.extend(llm_out.get("inferred_constraints") or [])
-            ambiguities.extend(llm_out.get("ambiguities") or [])
+    ext_out: dict[str, Any] | None = None
+    if vision_extractor is not None:
+        ext_out = vision_extractor(
+            image_path=image_path,
+            text_or_notes=text,
+            template_hint=template_hint,
+            metadata=meta,
+        )
+    elif llm_extractor is not None:
+        ext_out = llm_extractor(text, template_hint, meta)
+
+    if isinstance(ext_out, dict):
+        template_hint = ext_out.get("target_template") or template_hint
+        for k, v in (ext_out.get("explicit_dimensions_mm") or {}).items():
+            norm = _normalize_extracted_dim(v)
+            if norm is not None:
+                explicit_dims[str(k)] = norm
+            else:
+                ambiguities.append(f"Ambiguous dimension value for '{k}': {v!r}")
+        inferred.extend(ext_out.get("inferred_constraints") or [])
+        ambiguities.extend(ext_out.get("ambiguities") or [])
 
     target_template, tmpl_inferred = _detect_template(text, template_hint)
     inferred.extend(tmpl_inferred)
@@ -296,6 +421,7 @@ def parse_sketch_brief(
         ambiguities=ambiguities,
         needs_confirmation=bool(missing or ambiguities),
         confirmation_questions=questions,
+        source_image=source_image,
     )
     return ir.model_dump()
 

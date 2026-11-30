@@ -14,7 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import engine  # noqa: F401
 from engine.repair_loop import run_bounded_repair
-from engine.sketch_ir import compile_ir_to_params, parse_sketch_brief
+from engine.sketch_ir import compile_ir_to_params, make_env_vision_extractor, parse_sketch_brief
 import server
 
 RECIPES_DIR = REPO_ROOT / "recipes"
@@ -88,3 +88,51 @@ def test_mcp_server_registers_ir_and_repair_tools() -> None:
     assert hasattr(server, "parse_sketch_to_ir")
     assert hasattr(server, "build_with_repair")
     assert hasattr(server, "inspect_provenance")
+
+
+def test_sketch_to_ir_with_image_and_mock_vision_extractor(tmp_path: Path) -> None:
+    from PIL import Image
+
+    img_path = tmp_path / "column_sketch.png"
+    Image.new("RGB", (120, 80), color=(20, 40, 30)).save(img_path)
+
+    def _mock_vision(**kwargs):
+        assert Path(kwargs["image_path"]) == img_path
+        return {
+            "target_template": "rc_column",
+            "explicit_dimensions_mm": {
+                "width_mm": "0.35m",
+                "depth_mm": 350,
+                "clear_height_mm": "3.2m",
+            },
+            "inferred_constraints": [
+                {"constraint": "rect_column_section", "reason": "sketch", "confidence": 0.92}
+            ],
+        }
+
+    ir = parse_sketch_brief(
+        text_or_notes="Rough column sketch",
+        image_path=img_path,
+        vision_extractor=_mock_vision,
+    )
+    assert ir["target_template"] == "rc_column"
+    assert ir["source_image"] is not None
+    assert ir["source_image"]["path"] == str(img_path)
+    assert ir["source_image"]["mime_type"] == "image/png"
+    assert ir["source_image"]["width_px"] == 120
+    assert ir["source_image"]["height_px"] == 80
+    assert ir["explicit_dimensions_mm"]["width_mm"] == pytest.approx(350.0)
+    assert ir["explicit_dimensions_mm"]["clear_height_mm"] == pytest.approx(3200.0)
+    assert "cover_mm" in ir["missing_params"]
+    assert ir["needs_confirmation"] is True
+
+
+def test_sketch_to_ir_missing_image_raises(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        parse_sketch_brief("Column 300x300mm", image_path=tmp_path / "does_not_exist.png")
+
+
+def test_make_env_vision_extractor_returns_none_when_unconfigured(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("MIDUSA_VISION_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    assert make_env_vision_extractor() is None

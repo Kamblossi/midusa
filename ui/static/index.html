@@ -242,10 +242,22 @@
         <div class="card">
           <div class="card-title">Rough Sketch / Engineering Brief (IR)</div>
           <textarea id="ir-brief" placeholder="e.g. Column 300x300mm, height 3.2m, 4xT16, R10@200, f'c 30 MPa"></textarea>
+          <div>
+            <label for="sketch-image-input">Optional Sketch Image (PNG / JPG / WebP)</label>
+            <input id="sketch-image-input" type="file" accept="image/*" />
+          </div>
+          <div id="sketch-preview-wrap" style="display:none; flex-direction:column; gap:6px; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:6px;">
+            <img id="sketch-preview-img" alt="Sketch preview" style="max-height:110px; width:100%; object-fit:contain; border-radius:4px;" />
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+              <span id="sketch-preview-name" class="log-line" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></span>
+              <button id="btn-clear-image" type="button" class="ghost btn-sm">Clear Image</button>
+            </div>
+          </div>
           <div class="btn-row">
             <button id="btn-parse-ir" class="primary">Parse Sketch / Brief (IR)</button>
           </div>
           <div id="ir-gate" style="display:none; flex-direction:column; gap:6px; border-top:1px solid var(--border); padding-top:7px;">
+            <div id="ir-image-badge" class="log-line" style="display:none; color:var(--cyan);"></div>
             <div id="ir-summary" class="log-line"></div>
             <div id="ir-missing-fields" style="display:flex; flex-direction:column; gap:5px;"></div>
             <button id="btn-compile-ir" class="btn-sm">Compile IR &rarr; Params</button>
@@ -729,17 +741,61 @@
       if (r) { renderParamInputs(r.v2_params); toast(`Loaded ${r.name} v2 repaired`); }
     });
 
+    // Sketch Image Preview & Clear
+    $("sketch-image-input").addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) {
+        $("sketch-preview-wrap").style.display = "none";
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        $("sketch-preview-img").src = reader.result;
+        $("sketch-preview-name").textContent = `${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+        $("sketch-preview-wrap").style.display = "flex";
+      };
+      reader.readAsDataURL(file);
+    });
+    $("btn-clear-image").addEventListener("click", () => {
+      $("sketch-image-input").value = "";
+      $("sketch-preview-img").src = "";
+      $("sketch-preview-wrap").style.display = "none";
+    });
+
     // IR Parse & Compile
     $("btn-parse-ir").addEventListener("click", async () => {
       const text = $("ir-brief").value.trim();
-      const res = await fetch("/api/parse-ir", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text_or_notes: text, template_hint: null }),
-      });
+      const file = $("sketch-image-input").files && $("sketch-image-input").files[0];
+      let res;
+      if (file) {
+        const fd = new FormData();
+        fd.append("text_or_notes", text);
+        fd.append("image", file);
+        res = await fetch("/api/parse-ir", { method: "POST", body: fd });
+      } else {
+        res = await fetch("/api/parse-ir", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text_or_notes: text, template_hint: null }),
+        });
+      }
       const ir = await res.json();
+      if (!res.ok) {
+        toast(ir.detail || "IR parsing failed");
+        return;
+      }
       state.lastIR = ir;
       $("ir-gate").style.display = "flex";
+      const imgBadge = $("ir-image-badge");
+      if (ir.source_image) {
+        const dims = ir.source_image.width_px && ir.source_image.height_px
+          ? `${ir.source_image.width_px}x${ir.source_image.height_px} px`
+          : "unknown px";
+        imgBadge.textContent = `Source Image: ${ir.source_image.mime_type} (${dims})`;
+        imgBadge.style.display = "block";
+      } else {
+        imgBadge.style.display = "none";
+      }
       $("ir-summary").textContent =
         `Template: ${ir.target_template || "UNKNOWN"} | Extracted: ${Object.keys(ir.explicit_dimensions_mm).length} | ` +
         `Missing: ${ir.missing_params.length} | Ambiguities: ${ir.ambiguities.length}`;
