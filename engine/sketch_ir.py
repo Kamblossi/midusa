@@ -103,12 +103,12 @@ def _detect_template(text: str, template_hint: str | None) -> tuple[str | None, 
 
     low = text.lower()
     keyword_map = [
-        ("retaining_wall", ["retaining wall", "cantilever wall", "heel", "toe", "shear key"]),
-        ("rc_pad_footing", ["pad footing", "footing", "blinding", "starter dowel"]),
-        ("layout_roof_spec", ["roof", "truss", "purlin", "gable", "building frame", "layout"]),
+        ("retaining_wall", ["retaining wall", "cantilever wall", "shear key", "backfill", "heel", "toe"]),
+        ("layout_roof_spec", ["layout_roof_spec", "roof framing", "gable roof", "building layout", "roof", "truss", "purlin", "gable", "bays", "pitch"]),
+        ("rc_pad_footing", ["pad footing", "isolated footing", "stepped footing", "footing", "blinding", "starter dowel", "soil bearing"]),
+        ("rc_beam", ["ring beam", "beam", "lintel", "spandrel", "stirrup", "clear span"]),
         ("rc_column", ["column", "pillar", "crosstie", "confinement"]),
-        ("rc_beam", ["beam", "lintel", "spandrel", "stirrup", "clear span"]),
-        ("rc_slab", ["slab", "panel", "shrinkage", "top strip"]),
+        ("rc_slab", ["floor slab", "rc slab", "slab", "slab thickness", "shrinkage", "top strip", "panel"]),
     ]
     for tmpl, kws in keyword_map:
         for kw in kws:
@@ -348,10 +348,30 @@ def parse_sketch_brief(
                     explicit_dims.setdefault("pad_depth_mm", val)
                 elif target_template == "rc_slab":
                     explicit_dims.setdefault("thickness_mm", val)
+                elif target_template == "retaining_wall":
+                    explicit_dims.setdefault("base_thick_mm", val)
                 else:
                     explicit_dims.setdefault("depth_mm", val)
             else:
                 explicit_dims.setdefault(key, val)
+
+    # Retaining wall & layout roof specific SI scalars
+    if target_template == "retaining_wall":
+        for pat, rkey in [
+            (r"(?:wall\s*length|length)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "wall_length_mm"),
+            (r"(?:toe(?:\s*width)?)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "toe_width_mm"),
+            (r"(?:heel(?:\s*width)?)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "heel_width_mm"),
+        ]:
+            rm = re.search(pat, text, flags=re.I)
+            if rm:
+                explicit_dims.setdefault(rkey, _to_mm(float(rm.group(1)), rm.group(2)))
+    if target_template == "layout_roof_spec":
+        pm = re.search(r"pitch\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:deg|degree|degrees|°)\b", text, flags=re.I)
+        if pm:
+            explicit_dims.setdefault("pitch_deg", float(pm.group(1)))
+    q_m = re.search(r"(?:bearing|q_allow)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*kPa\b", text, flags=re.I)
+    if q_m and target_template in {"rc_pad_footing", "retaining_wall"}:
+        explicit_dims.setdefault("q_allow_kpa", float(q_m.group(1)))
 
     # Material strengths (MPa)
     fc_m = re.search(r"f'?c\s*(?:=|of)?\s*(\d+(?:\.\d+)?)\s*MPa", text, flags=re.I)

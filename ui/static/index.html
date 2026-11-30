@@ -257,10 +257,11 @@
             <button id="btn-parse-ir" class="primary">Parse Sketch / Brief (IR)</button>
           </div>
           <div id="ir-gate" style="display:none; flex-direction:column; gap:6px; border-top:1px solid var(--border); padding-top:7px;">
+            <div id="ir-resolved-banner" class="log-line" style="display:none; color:var(--mint); background:var(--mint-soft); border:1px solid var(--mint); border-radius:4px; padding:5px 7px;"></div>
             <div id="ir-image-badge" class="log-line" style="display:none; color:var(--cyan);"></div>
             <div id="ir-summary" class="log-line"></div>
             <div id="ir-missing-fields" style="display:flex; flex-direction:column; gap:5px;"></div>
-            <button id="btn-compile-ir" class="btn-sm">Compile IR &rarr; Params</button>
+            <button id="btn-compile-ir" class="btn-sm">Apply Confirmed Values &rarr; Params</button>
           </div>
         </div>
 
@@ -428,6 +429,7 @@
       activeRecipe: "rc_column",
       params: {},
       lastIR: null,
+      briefDirty: false,
       workspaceId: null,
       activeCheckpoint: null,
       meshes: [],
@@ -728,21 +730,28 @@
 
     $("recipe-select").addEventListener("change", (e) => {
       state.activeRecipe = e.target.value;
+      state.briefDirty = false;
       $("hdr-recipe").textContent = `recipe: ${state.activeRecipe}`;
       const r = state.recipes.find((x) => x.name === state.activeRecipe);
       if (r) renderParamInputs(r.params);
     });
     $("btn-load-v1").addEventListener("click", () => {
+      state.briefDirty = false;
       const r = state.recipes.find((x) => x.name === state.activeRecipe);
       if (r) { renderParamInputs(r.v1_params); toast(`Loaded ${r.name} v1 baseline`); }
     });
     $("btn-load-v2").addEventListener("click", () => {
+      state.briefDirty = false;
       const r = state.recipes.find((x) => x.name === state.activeRecipe);
       if (r) { renderParamInputs(r.v2_params); toast(`Loaded ${r.name} v2 repaired`); }
     });
 
+    // Track brief edits so Build & Self-Repair auto-parses if user didn't click Parse first
+    $("ir-brief").addEventListener("input", () => { state.briefDirty = true; });
+
     // Sketch Image Preview & Clear
     $("sketch-image-input").addEventListener("change", (e) => {
+      state.briefDirty = true;
       const file = e.target.files && e.target.files[0];
       if (!file) {
         $("sketch-preview-wrap").style.display = "none";
@@ -762,8 +771,7 @@
       $("sketch-preview-wrap").style.display = "none";
     });
 
-    // IR Parse & Compile
-    $("btn-parse-ir").addEventListener("click", async () => {
+    async function parseAndCompileBrief() {
       const text = $("ir-brief").value.trim();
       const file = $("sketch-image-input").files && $("sketch-image-input").files[0];
       let res;
@@ -781,10 +789,10 @@
       }
       const ir = await res.json();
       if (!res.ok) {
-        toast(ir.detail || "IR parsing failed");
-        return;
+        throw new Error(ir.detail || "IR parsing failed");
       }
       state.lastIR = ir;
+      state.briefDirty = false;
       $("ir-gate").style.display = "flex";
       const imgBadge = $("ir-image-badge");
       if (ir.source_image) {
@@ -814,7 +822,44 @@
         row.innerHTML = `<label>${p} (confirm SI metric)</label><input data-ir-param="${p}" type="number" step="any" placeholder="Leave blank for default" />`;
         mf.appendChild(row);
       });
-      toast(ir.needs_confirmation ? "IR parsed — confirm missing params or compile with defaults" : "IR parsed cleanly");
+
+      const banner = $("ir-resolved-banner");
+      if (ir.target_template) {
+        const cRes = await fetch("/api/compile-ir", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ir_payload: ir, confirmed_updates: {}, fill_defaults: true }),
+        });
+        const out = await cRes.json();
+        if (cRes.ok && out.target_template) {
+          state.activeRecipe = out.target_template;
+          $("recipe-select").value = out.target_template;
+          $("hdr-recipe").textContent = `recipe: ${out.target_template}`;
+          renderParamInputs(out.params);
+          const appliedPairs = Object.entries(ir.explicit_dimensions_mm || {})
+            .map(([k, v]) => `${k}=${v}`)
+            .join(", ");
+          banner.textContent = `Resolved Recipe: ${out.target_template}${appliedPairs ? ` | Applied: ${appliedPairs}` : " (defaults loaded)"}`;
+          banner.style.display = "block";
+        }
+      } else {
+        banner.style.display = "none";
+      }
+      return ir;
+    }
+
+    // IR Parse & Compile
+    $("btn-parse-ir").addEventListener("click", async () => {
+      try {
+        const ir = await parseAndCompileBrief();
+        toast(
+          ir.target_template
+            ? `Switched to ${ir.target_template} (${ir.needs_confirmation ? "review/confirm missing params or build" : "ready"})`
+            : "Could not detect recipe from brief — select recipe manually"
+        );
+      } catch (err) {
+        toast(err.message);
+      }
     });
 
     $("btn-compile-ir").addEventListener("click", async () => {
@@ -834,8 +879,9 @@
         $("recipe-select").value = out.target_template;
         $("hdr-recipe").textContent = `recipe: ${out.target_template}`;
       }
+      state.briefDirty = false;
       renderParamInputs(out.params);
-      toast("Compiled SketchIR into SI metric parameters");
+      toast(`Applied confirmed parameters to ${state.activeRecipe}`);
     });
 
     function applyWorkspaceState(data, activeCkpt) {
@@ -951,6 +997,11 @@
       btn.disabled = true;
       btn.textContent = "Building & Repairing...";
       try {
+        const hasBrief = Boolean($("ir-brief").value.trim() || ($("sketch-image-input").files && $("sketch-image-input").files[0]));
+        if (state.briefDirty && hasBrief) {
+          await parseAndCompileBrief();
+        }
+        toast(`Building ${state.activeRecipe}...`);
         const res = await fetch("/api/build", {
           method: "POST",
           headers: { "Content-Type": "application/json" },

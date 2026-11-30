@@ -149,3 +149,65 @@ def test_ui_build_repairs_rc_column_v1_and_serves_mesh_and_files() -> None:
     finally:
         if ws_dir.exists():
             shutil.rmtree(ws_dir, ignore_errors=True)
+
+
+def test_ui_brief_to_build_switches_across_multiple_recipes() -> None:
+    cases = [
+        ("rc_pad_footing", "Pad footing 2.4m x 2.4m x 600mm, bearing 200 kPa, T16@150"),
+        ("rc_beam", "RC beam 250x500mm, clear span 4.8m, stirrups R10@175"),
+        ("retaining_wall", "Cantilever retaining wall stem height 2.4m, toe 400mm, heel 1100mm"),
+        ("layout_roof_spec", "Building layout with gable roof, pitch 22.5 deg, clear span 6.0m"),
+    ]
+    seen_dxf_names: set[str] = set()
+    created_dirs: list[Path] = []
+
+    try:
+        for expected_recipe, brief in cases:
+            ir_res = client.post("/api/parse-ir", json={"text_or_notes": brief})
+            assert ir_res.status_code == 200, ir_res.text
+            ir = ir_res.json()
+            assert ir["target_template"] == expected_recipe
+
+            comp_res = client.post(
+                "/api/compile-ir",
+                json={"ir_payload": ir, "confirmed_updates": {}, "fill_defaults": True},
+            )
+            assert comp_res.status_code == 200, comp_res.text
+            comp = comp_res.json()
+            assert comp["target_template"] == expected_recipe
+
+            ws_id = f"pytest_ui_multi_{expected_recipe}"
+            ws_dir = WORKSPACES_ROOT / ws_id
+            if ws_dir.exists():
+                shutil.rmtree(ws_dir)
+            created_dirs.append(ws_dir)
+
+            build_res = client.post(
+                "/api/build",
+                json={
+                    "recipe_name": comp["target_template"],
+                    "params": comp["params"],
+                    "max_retries": 3,
+                    "strict_warnings": False,
+                    "sketch_ir": ir,
+                    "workspace_id": ws_id,
+                },
+            )
+            assert build_res.status_code == 200, build_res.text
+            payload = build_res.json()
+            assert payload["recipe_name"] == expected_recipe
+            dxf_name = payload["files"]["dxf"].split("/")[-1]
+            assert dxf_name not in seen_dxf_names
+            seen_dxf_names.add(dxf_name)
+
+            png_res = client.get(payload["png_2d_url"])
+            assert png_res.status_code == 200
+            assert png_res.content[:4] == b"\x89PNG"
+
+            mesh_res = client.get(payload["mesh_url"])
+            assert mesh_res.status_code == 200
+            assert mesh_res.json()["prim_count"] >= 1
+    finally:
+        for d in created_dirs:
+            if d.exists():
+                shutil.rmtree(d, ignore_errors=True)
