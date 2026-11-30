@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import re
 import tempfile
 from typing import Any
 
@@ -169,7 +170,13 @@ class Solid3DBuilder:
                 if block.endswith("}"):
                     block = block[:-1].rstrip()
 
-                parts = [p for p in prim_path.strip("/").split("/") if p]
+                raw_parts = [p for p in prim_path.strip("/").split("/") if p]
+                parts = []
+                for p in raw_parts:
+                    clean = re.sub(r"[^A-Za-z0-9_]", "_", p)
+                    if clean and clean[0].isdigit():
+                        clean = f"_{clean}"
+                    parts.append(clean or "Prim")
                 leaf_name = parts[-1]
                 block = block.replace(marker, f'def BrepArray "{leaf_name}"', 1)
 

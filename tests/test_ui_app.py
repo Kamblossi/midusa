@@ -1,0 +1,112 @@
+"""Tests for the Buerligons-style Local Browser CAD Workbench (ui/app.py)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import sys
+
+from fastapi.testclient import TestClient
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import engine  # noqa: F401 — loads usd_brep before pxr
+from ui.app import WORKSPACES_ROOT, app
+
+client = TestClient(app)
+
+
+def test_ui_index_returns_workbench_html() -> None:
+    res = client.get("/")
+    assert res.status_code == 200
+    assert "MIDUSA CAD WORKBENCH" in res.text
+    assert "Parse Sketch / Brief (IR)" in res.text
+    assert "Build &amp; Self-Repair" in res.text
+
+
+def test_ui_recipes_lists_all_six_metric_presets() -> None:
+    res = client.get("/api/recipes")
+    assert res.status_code == 200
+    data = res.json()
+    names = [r["name"] for r in data["recipes"]]
+    assert names == [
+        "rc_pad_footing",
+        "rc_beam",
+        "rc_column",
+        "rc_slab",
+        "retaining_wall",
+        "layout_roof_spec",
+    ]
+    for r in data["recipes"]:
+        assert isinstance(r["params"], dict) and r["params"]
+        assert isinstance(r["v1_params"], dict) and r["v1_params"]
+        assert isinstance(r["v2_params"], dict) and r["v2_params"]
+
+
+def test_ui_parse_ir_flags_partial_brief_for_confirmation() -> None:
+    res = client.post(
+        "/api/parse-ir",
+        json={"text_or_notes": "Pad footing 2.4m x 2.4m x 600mm, f'c 25 MPa, T16@150"},
+    )
+    assert res.status_code == 200
+    ir = res.json()
+    assert ir["target_template"] == "rc_pad_footing"
+    assert ir["needs_confirmation"] is True
+    assert "col_width_mm" in ir["missing_params"]
+
+
+def test_ui_build_repairs_rc_column_v1_and_serves_mesh_and_files() -> None:
+    recipes = {r["name"]: r for r in client.get("/api/recipes").json()["recipes"]}
+    v1_params = recipes["rc_column"]["v1_params"]
+    ws_id = "pytest_ui_rc_column_v1"
+    ws_dir = WORKSPACES_ROOT / ws_id
+    if ws_dir.exists():
+        shutil.rmtree(ws_dir)
+
+    try:
+        build_res = client.post(
+            "/api/build",
+            json={
+                "recipe_name": "rc_column",
+                "params": v1_params,
+                "max_retries": 3,
+                "strict_warnings": False,
+                "workspace_id": ws_id,
+            },
+        )
+        assert build_res.status_code == 200, build_res.text
+        payload = build_res.json()
+        assert payload["final_status"] == "PASS"
+        assert payload["attempts_used"] >= 1
+        assert len(payload["history"]) >= 2
+        assert payload["bbs"]
+        assert payload["takeoff"]["structural_concrete_m3"] > 0
+
+        # Validate 3D tessellated mesh endpoint (concrete + rebar primitives)
+        mesh_res = client.get(payload["mesh_url"])
+        assert mesh_res.status_code == 200, mesh_res.text
+        mesh_data = mesh_res.json()
+        assert mesh_data["prim_count"] >= 2
+        categories = {p["category"] for p in mesh_data["prims"]}
+        assert "concrete" in categories
+        assert "rebar_main" in categories
+        for p in mesh_data["prims"]:
+            assert len(p["vertices"]) > 0
+            assert len(p["indices"]) > 0
+            assert len(p["bounds_mm"]["size"]) == 3
+
+        # Validate 2D PNG and provenance JSON file serving
+        png_res = client.get(payload["png_2d_url"])
+        assert png_res.status_code == 200
+        assert png_res.content[:4] == b"\x89PNG"
+
+        prov_res = client.get(payload["files"]["provenance"])
+        assert prov_res.status_code == 200
+        prov_json = json.loads(prov_res.content.decode("utf-8"))
+        assert prov_json["final_status"] == "PASS"
+    finally:
+        if ws_dir.exists():
+            shutil.rmtree(ws_dir, ignore_errors=True)

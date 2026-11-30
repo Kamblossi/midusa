@@ -1,0 +1,935 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Midusa — SI Metric CAD Workbench</title>
+  <style>
+    :root {
+      --bg-app: #0c1311;
+      --bg-panel: #111b18;
+      --bg-card: #16231f;
+      --bg-input: #0e1714;
+      --forest: #294a33;
+      --forest-hover: #335d40;
+      --mint: #2dd4bf;
+      --cyan: #38bdf8;
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.16);
+      --mint-soft: rgba(45, 212, 191, 0.14);
+      --cyan-soft: rgba(56, 189, 248, 0.14);
+      --border: #22362e;
+      --text: #e2f1eb;
+      --text-dim: #8aa69b;
+      --mono: "Cascadia Code", "Fira Code", Consolas, monospace;
+      --sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; overflow: hidden;
+      background: var(--bg-app); color: var(--text);
+      font-family: var(--sans); font-size: 13px;
+    }
+
+    /* Top Header */
+    .topbar {
+      height: 46px;
+      background: linear-gradient(90deg, #12211a 0%, var(--forest) 55%, #162a21 100%);
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px; gap: 12px;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.4px;
+    }
+    .brand-mark {
+      width: 26px; height: 26px; border-radius: 6px;
+      background: linear-gradient(135deg, var(--mint), var(--cyan));
+      color: #091512; display: grid; place-items: center; font-weight: 900; font-size: 14px;
+    }
+    .brand-sub { color: var(--text-dim); font-weight: 500; font-size: 11px; }
+    .topbar-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      border: 1px solid var(--border); background: rgba(12, 19, 17, 0.65); color: var(--text-dim);
+      font-family: var(--mono);
+    }
+    .pill.pass { border-color: var(--mint); color: var(--mint); background: var(--mint-soft); }
+    .pill.warn, .pill.fail { border-color: var(--amber); color: var(--amber); background: var(--amber-soft); }
+
+    /* Three-Pane Docked Grid */
+    .workbench {
+      display: grid;
+      grid-template-columns: 355px 1fr 410px;
+      height: calc(100vh - 46px);
+      width: 100vw;
+    }
+    .pane {
+      display: flex; flex-direction: column; overflow: hidden;
+      background: var(--bg-panel); border-right: 1px solid var(--border);
+    }
+    .pane:last-child { border-right: none; border-left: 1px solid var(--border); }
+    .pane-scroll {
+      flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .pane-header {
+      padding: 8px 12px; font-size: 11px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.7px; color: var(--mint); background: #0f1815;
+      border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center;
+    }
+
+    /* Cards & Controls */
+    .card {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .card-title {
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px;
+      color: var(--cyan); display: flex; justify-content: space-between; align-items: center;
+    }
+    label { font-size: 11px; color: var(--text-dim); display: block; margin-bottom: 3px; }
+    input, select, textarea {
+      width: 100%; background: var(--bg-input); color: var(--text);
+      border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px;
+      font-family: var(--sans); font-size: 12px; outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--mint); }
+    textarea { resize: vertical; min-height: 58px; font-family: var(--sans); }
+
+    .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+    button, .btn-link {
+      background: var(--forest); color: var(--text); border: 1px solid #396647;
+      border-radius: 5px; padding: 6px 10px; font-size: 12px; font-weight: 600;
+      cursor: pointer; text-decoration: none; display: inline-flex; align-items: center;
+      justify-content: center; gap: 5px; transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover, .btn-link:hover { background: var(--forest-hover); border-color: var(--mint); }
+    button.primary {
+      background: linear-gradient(135deg, var(--forest), #1e6b58);
+      border-color: var(--mint); color: #ecfdf5;
+    }
+    button.primary:hover { filter: brightness(1.12); }
+    button.ghost { background: var(--bg-input); border-color: var(--border); color: var(--text-dim); }
+    button.ghost.active { border-color: var(--cyan); color: var(--cyan); background: var(--cyan-soft); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-sm { padding: 4px 8px; font-size: 11px; }
+
+    /* Param Grid */
+    .param-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 7px;
+      max-height: 270px; overflow-y: auto; padding-right: 3px;
+    }
+    .param-item label {
+      font-family: var(--mono); font-size: 10.5px; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis;
+    }
+    .param-item input { font-family: var(--mono); font-size: 11.5px; padding: 4px 6px; }
+
+    /* Center Viewport */
+    .center-pane { background: var(--bg-app); border-right: none; }
+    .viewport-toolbar {
+      padding: 6px 10px; background: #0f1815; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    }
+    .toolbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .slider-wrap { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-dim); }
+    .slider-wrap input[type="range"] { width: 88px; padding: 0; accent-color: var(--mint); }
+
+    .center-stage {
+      flex: 1; display: grid; grid-template-rows: 1fr 1fr; overflow: hidden; min-height: 0;
+    }
+    .center-stage.mode-3d { grid-template-rows: 1fr 0px; }
+    .center-stage.mode-2d { grid-template-rows: 0px 1fr; }
+
+    .stage-3d { position: relative; overflow: hidden; background: radial-gradient(circle at center, #14221d 0%, #0a100e 100%); }
+    #three-container { width: 100%; height: 100%; }
+    .hud-badge {
+      position: absolute; left: 10px; bottom: 10px; z-index: 5;
+      background: rgba(12, 19, 17, 0.88); border: 1px solid var(--border);
+      border-left: 3px solid var(--mint); border-radius: 6px;
+      padding: 7px 10px; font-family: var(--mono); font-size: 11px;
+      max-width: 440px; pointer-events: none;
+    }
+    .hud-top {
+      position: absolute; right: 10px; top: 10px; z-index: 5;
+      background: rgba(12, 19, 17, 0.82); border: 1px solid var(--border);
+      border-radius: 6px; padding: 5px 8px; font-size: 11px; color: var(--text-dim);
+      pointer-events: none;
+    }
+
+    .stage-2d {
+      position: relative; overflow: hidden; border-top: 1px solid var(--border);
+      background: #0d1512; display: flex; flex-direction: column;
+    }
+    .sheet-bar {
+      padding: 5px 10px; background: #101a16; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    }
+    .sheet-canvas {
+      flex: 1; overflow: hidden; position: relative; display: grid; place-items: center; cursor: grab;
+    }
+    .sheet-canvas:active { cursor: grabbing; }
+    .sheet-canvas img {
+      max-width: 96%; max-height: 96%; transform-origin: center center;
+      border: 1px solid var(--border); border-radius: 4px; background: #0f172a;
+      user-select: none; -webkit-user-drag: none;
+    }
+
+    /* Tables & Right Pane */
+    table { width: 100%; border-collapse: collapse; font-size: 11px; font-family: var(--mono); }
+    th, td {
+      text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--cyan); font-weight: 700; background: #101916; position: sticky; top: 0; }
+    .takeoff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .metric-box {
+      background: var(--bg-input); border: 1px solid var(--border); border-radius: 6px;
+      padding: 6px 8px;
+    }
+    .metric-box .k { font-size: 10px; color: var(--text-dim); text-transform: uppercase; }
+    .metric-box .v { font-family: var(--mono); font-size: 13px; font-weight: 700; color: var(--mint); margin-top: 2px; }
+
+    .ckpt-item {
+      background: var(--bg-input); border: 1px solid var(--border); border-radius: 6px;
+      padding: 7px 9px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .ckpt-item.active { border-color: var(--mint); }
+    .ckpt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .log-line { font-family: var(--mono); font-size: 11px; color: var(--text-dim); }
+    .toast {
+      position: fixed; right: 16px; bottom: 16px; z-index: 50;
+      background: #14251e; border: 1px solid var(--mint); color: var(--text);
+      padding: 8px 12px; border-radius: 6px; font-size: 12px; display: none;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">M</div>
+      <div>
+        <div>MIDUSA CAD WORKBENCH</div>
+        <div class="brand-sub">SI Metric (mm · MPa · kN · kg · m³) · PlaneGCS + usd-brep + ezdxf</div>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span id="hdr-recipe" class="pill">recipe: rc_column</span>
+      <span id="hdr-ws" class="pill">workspace: —</span>
+      <span id="hdr-ckpt" class="pill">ckpt: —</span>
+      <span id="hdr-status" class="pill">READY</span>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <!-- LEFT PANE: IR Brief + Confirmation Gate + Parametric Controls -->
+    <section class="pane">
+      <div class="pane-header">
+        <span>1. Brief (IR) &amp; Parameters</span>
+        <span class="pill">SI METRIC</span>
+      </div>
+      <div class="pane-scroll">
+        <div class="card">
+          <div class="card-title">Rough Sketch / Engineering Brief (IR)</div>
+          <textarea id="ir-brief" placeholder="e.g. Column 300x300mm, height 3.2m, 4xT16, R10@200, f'c 30 MPa"></textarea>
+          <div class="btn-row">
+            <button id="btn-parse-ir" class="primary">Parse Sketch / Brief (IR)</button>
+          </div>
+          <div id="ir-gate" style="display:none; flex-direction:column; gap:6px; border-top:1px solid var(--border); padding-top:7px;">
+            <div id="ir-summary" class="log-line"></div>
+            <div id="ir-missing-fields" style="display:flex; flex-direction:column; gap:5px;"></div>
+            <button id="btn-compile-ir" class="btn-sm">Compile IR &rarr; Params</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Template &amp; Presets</div>
+          <label for="recipe-select">Structural Recipe</label>
+          <select id="recipe-select"></select>
+          <div class="btn-row">
+            <button id="btn-load-v1" class="ghost btn-sm">Load v1 Baseline</button>
+            <button id="btn-load-v2" class="ghost btn-sm">Load v2 Repaired</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>SI Metric Parameters</span>
+            <span id="param-count" style="color:var(--text-dim); font-weight:500;">0 keys</span>
+          </div>
+          <div id="param-grid" class="param-grid"></div>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; align-items:end; border-top:1px solid var(--border); padding-top:8px;">
+            <div>
+              <label for="max-retries">Max Repair Retries</label>
+              <select id="max-retries">
+                <option value="1">1 retry</option>
+                <option value="2">2 retries</option>
+                <option value="3" selected>3 retries</option>
+                <option value="4">4 retries</option>
+                <option value="5">5 retries</option>
+              </select>
+            </div>
+            <label style="display:flex; align-items:center; gap:6px; cursor:pointer; margin:0 0 6px 0;">
+              <input id="strict-warnings" type="checkbox" style="width:auto;" />
+              <span>Strict Warnings</span>
+            </label>
+          </div>
+          <button id="btn-build" class="primary">Build &amp; Self-Repair</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- CENTER PANE: 3D Viewport + 2D Engineering Sheet -->
+    <section class="pane center-pane">
+      <div class="viewport-toolbar">
+        <div class="toolbar-group">
+          <button class="ghost btn-sm active" data-mode="split">Split</button>
+          <button class="ghost btn-sm" data-mode="3d">3D Only</button>
+          <button class="ghost btn-sm" data-mode="2d">2D Sheet</button>
+        </div>
+        <div class="toolbar-group">
+          <button class="ghost btn-sm" data-cam="iso">Iso</button>
+          <button class="ghost btn-sm" data-cam="top">Top</button>
+          <button class="ghost btn-sm" data-cam="front">Front</button>
+          <button class="ghost btn-sm" data-cam="section">Section</button>
+          <button id="btn-proj" class="ghost btn-sm">Persp</button>
+        </div>
+        <div class="toolbar-group">
+          <div class="slider-wrap">
+            <span>Concrete</span>
+            <input id="concrete-opacity" type="range" min="0.05" max="1.00" step="0.05" value="0.25" />
+            <span id="concrete-opacity-val">0.25</span>
+          </div>
+          <button class="ghost btn-sm active" data-layer="concrete">Concrete</button>
+          <button class="ghost btn-sm active" data-layer="blinding">Blinding</button>
+          <button class="ghost btn-sm active" data-layer="rebar">Rebar Cage</button>
+          <button class="ghost btn-sm active" data-layer="grid">Grid/Axes</button>
+        </div>
+      </div>
+
+      <div id="center-stage" class="center-stage">
+        <div class="stage-3d">
+          <div id="three-container"></div>
+          <div class="hud-top">Z-Up · mm · Click prim to inspect</div>
+          <div id="selection-hud" class="hud-badge">
+            No prim selected. Build a recipe to inspect 3D B-Rep solids and rebar cages.
+          </div>
+        </div>
+
+        <div class="stage-2d">
+          <div class="sheet-bar">
+            <div class="toolbar-group">
+              <strong style="font-size:11px; color:var(--mint);">2D ENGINEERING SHEET (mm)</strong>
+              <button id="btn-zoom-in" class="ghost btn-sm">+</button>
+              <button id="btn-zoom-out" class="ghost btn-sm">&minus;</button>
+              <button id="btn-zoom-reset" class="ghost btn-sm">Reset</button>
+            </div>
+            <div class="toolbar-group">
+              <a id="dl-dxf" class="btn-link btn-sm" href="#" download style="display:none;">.DXF</a>
+              <a id="dl-usd" class="btn-link btn-sm" href="#" download style="display:none;">.USD</a>
+              <button id="btn-export-dwg" class="btn-sm" disabled>.DWG</button>
+              <a id="dl-prov" class="btn-link btn-sm" href="#" download style="display:none;">Provenance</a>
+            </div>
+          </div>
+          <div id="sheet-canvas" class="sheet-canvas">
+            <span id="sheet-empty" class="log-line">Run "Build &amp; Self-Repair" to view Plan / Elevation / BBS sheet.</span>
+            <img id="sheet-img" alt="2D Engineering Sheet" style="display:none;" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT PANE: Checkpoints, 31-Rule Inspector, BBS & Takeoff -->
+    <section class="pane">
+      <div class="pane-header">
+        <span>3. Provenance, Rules &amp; BBS</span>
+        <span id="rule-summary-pill" class="pill">0 errors</span>
+      </div>
+      <div class="pane-scroll">
+        <div class="card">
+          <div class="card-title">Checkpoint &amp; Self-Repair Timeline</div>
+          <div id="checkpoint-list" style="display:flex; flex-direction:column; gap:6px;">
+            <span class="log-line">No build executed yet.</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">31-Rule Metric Compliance Inspector</div>
+          <div style="max-height:190px; overflow:auto;">
+            <table>
+              <thead>
+                <tr><th>Rule</th><th>Severity</th><th>Detail / Repair Hint</th></tr>
+              </thead>
+              <tbody id="rules-tbody">
+                <tr><td colspan="3" class="log-line">Awaiting build evaluation...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Quantity Takeoff (SI Metric)</div>
+          <div class="takeoff-grid">
+            <div class="metric-box"><div class="k">Structural Conc.</div><div id="tk-conc" class="v">— m³</div></div>
+            <div class="metric-box"><div class="k">Blinding (15 MPa)</div><div id="tk-blind" class="v">— m³</div></div>
+            <div class="metric-box"><div class="k">Total Steel</div><div id="tk-steel" class="v">— kg</div></div>
+            <div class="metric-box"><div class="k">Steel Density</div><div id="tk-dens" class="v">— kg/m³</div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Bar Bending Schedule (BS 8666 / ACI 315)</div>
+          <div style="max-height:230px; overflow:auto;">
+            <table>
+              <thead>
+                <tr><th>Mark</th><th>Type</th><th>Shape</th><th>Dia</th><th>Spc</th><th>Qty</th><th>Cut (mm)</th><th>Mass (kg)</th></tr>
+              </thead>
+              <tbody id="bbs-tbody">
+                <tr><td colspan="8" class="log-line">No BBS rows yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+    const state = {
+      recipes: [],
+      activeRecipe: "rc_column",
+      params: {},
+      lastIR: null,
+      workspaceId: null,
+      activeCheckpoint: null,
+      meshes: [],
+      selectedMesh: null,
+      concreteOpacity: 0.25,
+      layers: { concrete: true, blinding: true, rebar: true, grid: true },
+      isOrtho: false,
+      zoom2d: 1.0,
+      pan2d: { x: 0, y: 0, dragging: false, sx: 0, sy: 0 },
+    };
+
+    const $ = (id) => document.getElementById(id);
+    function toast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => { el.style.display = "none"; }, 3800);
+    }
+
+    // ---- Three.js Scene Setup (Z-up, mm) ----
+    THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
+    const container = $("three-container");
+    const scene = new THREE.Scene();
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    container.appendChild(renderer.domElement);
+
+    let perspCam = new THREE.PerspectiveCamera(42, 1, 10, 200000);
+    let orthoCam = new THREE.OrthographicCamera(-2000, 2000, 2000, -2000, -100000, 200000);
+    let activeCam = perspCam;
+    let controls = new OrbitControls(activeCam, renderer.domElement);
+    controls.enableDamping = true;
+
+    scene.add(new THREE.AmbientLight(0xdff5ec, 0.75));
+    const dir1 = new THREE.DirectionalLight(0xffffff, 0.9);
+    dir1.position.set(4000, -5000, 7000);
+    scene.add(dir1);
+    const dir2 = new THREE.DirectionalLight(0x38bdf8, 0.35);
+    dir2.position.set(-4000, 5000, -2000);
+    scene.add(dir2);
+
+    const gridGroup = new THREE.Group();
+    const grid = new THREE.GridHelper(10000, 20, 0x2dd4bf, 0x1e332b);
+    grid.rotation.x = Math.PI / 2; // XY plane in Z-up
+    gridGroup.add(grid);
+    gridGroup.add(new THREE.AxesHelper(1200));
+    scene.add(gridGroup);
+
+    const assemblyGroup = new THREE.Group();
+    scene.add(assemblyGroup);
+    let assemblyCenter = new THREE.Vector3(0, 0, 500);
+    let assemblyRadius = 2000;
+
+    function resize3D() {
+      const w = container.clientWidth || 600;
+      const h = container.clientHeight || 400;
+      renderer.setSize(w, h);
+      perspCam.aspect = w / h;
+      perspCam.updateProjectionMatrix();
+      const aspect = w / h;
+      const half = assemblyRadius * 1.35;
+      orthoCam.left = -half * aspect;
+      orthoCam.right = half * aspect;
+      orthoCam.top = half;
+      orthoCam.bottom = -half;
+      orthoCam.updateProjectionMatrix();
+    }
+    window.addEventListener("resize", resize3D);
+    resize3D();
+
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, activeCam);
+    }
+    animate();
+
+    function setCameraView(preset) {
+      const c = assemblyCenter;
+      const d = Math.max(1200, assemblyRadius * 2.3);
+      if (preset === "iso") activeCam.position.set(c.x + d * 0.75, c.y - d * 0.75, c.z + d * 0.65);
+      else if (preset === "top") activeCam.position.set(c.x, c.y - 1, c.z + d * 1.35);
+      else if (preset === "front") activeCam.position.set(c.x, c.y - d * 1.35, c.z);
+      else if (preset === "section") activeCam.position.set(c.x + d * 1.35, c.y, c.z);
+      controls.target.copy(c);
+      activeCam.lookAt(c);
+      controls.update();
+    }
+
+    $("btn-proj").addEventListener("click", () => {
+      const pos = activeCam.position.clone();
+      const tgt = controls.target.clone();
+      state.isOrtho = !state.isOrtho;
+      activeCam = state.isOrtho ? orthoCam : perspCam;
+      activeCam.position.copy(pos);
+      activeCam.up.set(0, 0, 1);
+      controls.dispose();
+      controls = new OrbitControls(activeCam, renderer.domElement);
+      controls.enableDamping = true;
+      controls.target.copy(tgt);
+      resize3D();
+      controls.update();
+      $("btn-proj").textContent = state.isOrtho ? "Ortho" : "Persp";
+      $("btn-proj").classList.toggle("active", state.isOrtho);
+    });
+
+    // Raycast click-to-select
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+    let downPt = { x: 0, y: 0 };
+    renderer.domElement.addEventListener("pointerdown", (e) => { downPt = { x: e.clientX, y: e.clientY }; });
+    renderer.domElement.addEventListener("pointerup", (e) => {
+      if (Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y) > 5) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, activeCam);
+      const hits = raycaster.intersectObjects(state.meshes.filter((m) => m.visible), false);
+      state.meshes.forEach((m) => m.material.emissive.setHex(0x000000));
+      if (!hits.length) {
+        $("selection-hud").textContent = "No prim selected.";
+        return;
+      }
+      const mesh = hits[0].object;
+      mesh.material.emissive.setHex(0x1f6f5c);
+      const d = mesh.userData;
+      const sz = d.bounds_mm.size;
+      $("selection-hud").innerHTML =
+        `<strong>${d.prim_path}</strong><br/>` +
+        `Category: <span style="color:var(--mint)">${d.category}</span> | ` +
+        `Size: ${sz[0]} &times; ${sz[1]} &times; ${sz[2]} mm | ` +
+        `${d.measure_unit === "m3" ? "Vol" : "Len"}: ${d.volume_m3_or_length_mm} ${d.measure_unit}`;
+    });
+
+    function categoryStyle(cat) {
+      if (cat === "concrete") return { color: 0x94a3b8, opacity: state.concreteOpacity, transparent: true, depthWrite: state.concreteOpacity >= 0.99 };
+      if (cat === "blinding") return { color: 0x64748b, opacity: Math.min(0.6, state.concreteOpacity + 0.2), transparent: true, depthWrite: false };
+      if (cat === "roof") return { color: 0x38bdf8, opacity: 0.65, transparent: true, depthWrite: false };
+      if (cat === "rebar_links") return { color: 0x38bdf8, opacity: 1.0, transparent: false, depthWrite: true };
+      if (cat === "rebar_dowels") return { color: 0x34d399, opacity: 1.0, transparent: false, depthWrite: true };
+      return { color: 0xf59e0b, opacity: 1.0, transparent: false, depthWrite: true };
+    }
+
+    function applyLayerVisibility() {
+      gridGroup.visible = state.layers.grid;
+      state.meshes.forEach((m) => {
+        const cat = m.userData.category;
+        if (cat === "concrete" || cat === "roof") {
+          m.visible = state.layers.concrete;
+          if (cat === "concrete") {
+            m.material.opacity = state.concreteOpacity;
+            m.material.transparent = state.concreteOpacity < 0.99;
+            m.material.depthWrite = state.concreteOpacity >= 0.99;
+          }
+        } else if (cat === "blinding") {
+          m.visible = state.layers.blinding;
+        } else {
+          m.visible = state.layers.rebar;
+        }
+      });
+    }
+
+    async function loadMesh(meshUrl) {
+      const res = await fetch(meshUrl);
+      if (!res.ok) throw new Error(`Mesh fetch failed (${res.status})`);
+      const data = await res.json();
+      while (assemblyGroup.children.length) {
+        const c = assemblyGroup.children.pop();
+        c.geometry.dispose();
+        c.material.dispose();
+      }
+      state.meshes = [];
+
+      data.prims.forEach((p) => {
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute("position", new THREE.Float32BufferAttribute(p.vertices, 3));
+        geom.setAttribute("normal", new THREE.Float32BufferAttribute(p.normals, 3));
+        geom.setIndex(p.indices);
+        const st = categoryStyle(p.category);
+        const mat = new THREE.MeshStandardMaterial({
+          color: st.color,
+          opacity: st.opacity,
+          transparent: st.transparent,
+          depthWrite: st.depthWrite,
+          roughness: p.category.startsWith("rebar") ? 0.32 : 0.65,
+          metalness: p.category.startsWith("rebar") ? 0.65 : 0.1,
+          side: THREE.DoubleSide,
+        });
+        const mesh = new THREE.Mesh(geom, mat);
+        mesh.userData = p;
+        assemblyGroup.add(mesh);
+        state.meshes.push(mesh);
+      });
+
+      const c = data.bounds_mm.center;
+      const sz = data.bounds_mm.size;
+      assemblyCenter.set(c[0], c[1], c[2]);
+      assemblyRadius = Math.max(500, Math.hypot(sz[0], sz[1], sz[2]) * 0.55);
+      resize3D();
+      setCameraView("iso");
+      applyLayerVisibility();
+      $("selection-hud").textContent = `Loaded ${data.prim_count} prims from ${data.usd_file}. Click any solid/bar to inspect.`;
+    }
+
+    // ---- UI Bindings ----
+    document.querySelectorAll("[data-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-mode]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const st = $("center-stage");
+        st.classList.remove("mode-3d", "mode-2d");
+        if (btn.dataset.mode === "3d") st.classList.add("mode-3d");
+        if (btn.dataset.mode === "2d") st.classList.add("mode-2d");
+        setTimeout(resize3D, 30);
+      });
+    });
+    document.querySelectorAll("[data-cam]").forEach((btn) => {
+      btn.addEventListener("click", () => setCameraView(btn.dataset.cam));
+    });
+    $("concrete-opacity").addEventListener("input", (e) => {
+      state.concreteOpacity = parseFloat(e.target.value);
+      $("concrete-opacity-val").textContent = state.concreteOpacity.toFixed(2);
+      applyLayerVisibility();
+    });
+    document.querySelectorAll("[data-layer]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.dataset.layer;
+        state.layers[k] = !state.layers[k];
+        btn.classList.toggle("active", state.layers[k]);
+        applyLayerVisibility();
+      });
+    });
+
+    // 2D Sheet Zoom/Pan
+    function update2DTransform() {
+      $("sheet-img").style.transform = `translate(${state.pan2d.x}px, ${state.pan2d.y}px) scale(${state.zoom2d})`;
+    }
+    $("btn-zoom-in").addEventListener("click", () => { state.zoom2d = Math.min(5, state.zoom2d * 1.25); update2DTransform(); });
+    $("btn-zoom-out").addEventListener("click", () => { state.zoom2d = Math.max(0.4, state.zoom2d / 1.25); update2DTransform(); });
+    $("btn-zoom-reset").addEventListener("click", () => { state.zoom2d = 1; state.pan2d = { x: 0, y: 0, dragging: false, sx: 0, sy: 0 }; update2DTransform(); });
+    $("sheet-canvas").addEventListener("mousedown", (e) => { state.pan2d.dragging = true; state.pan2d.sx = e.clientX - state.pan2d.x; state.pan2d.sy = e.clientY - state.pan2d.y; });
+    window.addEventListener("mousemove", (e) => { if (!state.pan2d.dragging) return; state.pan2d.x = e.clientX - state.pan2d.sx; state.pan2d.y = e.clientY - state.pan2d.sy; update2DTransform(); });
+    window.addEventListener("mouseup", () => { state.pan2d.dragging = false; });
+
+    function renderParamInputs(params) {
+      state.params = structuredClone(params);
+      const gridEl = $("param-grid");
+      gridEl.innerHTML = "";
+      const keys = Object.keys(params);
+      $("param-count").textContent = `${keys.length} keys`;
+      keys.forEach((k) => {
+        const val = params[k];
+        if (typeof val === "object" && val !== null) return;
+        const wrap = document.createElement("div");
+        wrap.className = "param-item";
+        const lbl = document.createElement("label");
+        lbl.textContent = k;
+        lbl.title = k;
+        const inp = document.createElement("input");
+        inp.value = String(val);
+        inp.type = typeof val === "number" ? "number" : "text";
+        if (typeof val === "number") inp.step = "any";
+        if (typeof val === "boolean") {
+          inp.type = "text";
+        }
+        inp.addEventListener("change", () => {
+          if (typeof val === "boolean") state.params[k] = inp.value.toLowerCase() === "true";
+          else if (typeof val === "number") state.params[k] = Number(inp.value);
+          else state.params[k] = inp.value;
+        });
+        wrap.appendChild(lbl);
+        wrap.appendChild(inp);
+        gridEl.appendChild(wrap);
+      });
+    }
+
+    async function loadRecipes() {
+      const res = await fetch("/api/recipes");
+      const data = await res.json();
+      state.recipes = data.recipes;
+      const sel = $("recipe-select");
+      sel.innerHTML = "";
+      state.recipes.forEach((r) => {
+        const opt = document.createElement("option");
+        opt.value = r.name;
+        opt.textContent = r.label;
+        sel.appendChild(opt);
+      });
+      const def = state.recipes.find((r) => r.name === "rc_column") || state.recipes[0];
+      if (def) {
+        state.activeRecipe = def.name;
+        sel.value = def.name;
+        renderParamInputs(def.v1_params);
+        $("hdr-recipe").textContent = `recipe: ${def.name}`;
+      }
+    }
+
+    $("recipe-select").addEventListener("change", (e) => {
+      state.activeRecipe = e.target.value;
+      $("hdr-recipe").textContent = `recipe: ${state.activeRecipe}`;
+      const r = state.recipes.find((x) => x.name === state.activeRecipe);
+      if (r) renderParamInputs(r.params);
+    });
+    $("btn-load-v1").addEventListener("click", () => {
+      const r = state.recipes.find((x) => x.name === state.activeRecipe);
+      if (r) { renderParamInputs(r.v1_params); toast(`Loaded ${r.name} v1 baseline`); }
+    });
+    $("btn-load-v2").addEventListener("click", () => {
+      const r = state.recipes.find((x) => x.name === state.activeRecipe);
+      if (r) { renderParamInputs(r.v2_params); toast(`Loaded ${r.name} v2 repaired`); }
+    });
+
+    // IR Parse & Compile
+    $("btn-parse-ir").addEventListener("click", async () => {
+      const text = $("ir-brief").value.trim();
+      const res = await fetch("/api/parse-ir", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text_or_notes: text, template_hint: null }),
+      });
+      const ir = await res.json();
+      state.lastIR = ir;
+      $("ir-gate").style.display = "flex";
+      $("ir-summary").textContent =
+        `Template: ${ir.target_template || "UNKNOWN"} | Extracted: ${Object.keys(ir.explicit_dimensions_mm).length} | ` +
+        `Missing: ${ir.missing_params.length} | Ambiguities: ${ir.ambiguities.length}`;
+
+      const mf = $("ir-missing-fields");
+      mf.innerHTML = "";
+      (ir.ambiguities || []).forEach((a) => {
+        const div = document.createElement("div");
+        div.className = "log-line";
+        div.style.color = "var(--amber)";
+        div.textContent = `Ambiguity: ${a}`;
+        mf.appendChild(div);
+      });
+      (ir.missing_params || []).forEach((p) => {
+        const row = document.createElement("div");
+        row.innerHTML = `<label>${p} (confirm SI metric)</label><input data-ir-param="${p}" type="number" step="any" placeholder="Leave blank for default" />`;
+        mf.appendChild(row);
+      });
+      toast(ir.needs_confirmation ? "IR parsed — confirm missing params or compile with defaults" : "IR parsed cleanly");
+    });
+
+    $("btn-compile-ir").addEventListener("click", async () => {
+      if (!state.lastIR) return;
+      const updates = {};
+      document.querySelectorAll("[data-ir-param]").forEach((inp) => {
+        if (inp.value.trim() !== "") updates[inp.dataset.irParam] = Number(inp.value);
+      });
+      const res = await fetch("/api/compile-ir", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ir_payload: state.lastIR, confirmed_updates: updates, fill_defaults: true }),
+      });
+      const out = await res.json();
+      if (out.target_template) {
+        state.activeRecipe = out.target_template;
+        $("recipe-select").value = out.target_template;
+        $("hdr-recipe").textContent = `recipe: ${out.target_template}`;
+      }
+      renderParamInputs(out.params);
+      toast("Compiled SketchIR into SI metric parameters");
+    });
+
+    function applyWorkspaceState(data, activeCkpt) {
+      if (data.workspace_id) state.workspaceId = data.workspace_id;
+      if (activeCkpt !== undefined) state.activeCheckpoint = activeCkpt;
+      $("hdr-ws").textContent = `workspace: ${state.workspaceId || "—"}`;
+      $("hdr-ckpt").textContent = `ckpt: v${state.activeCheckpoint || "—"}`;
+
+      const status = (data.rules && data.rules.status) || data.final_status || "PASS";
+      const stEl = $("hdr-status");
+      stEl.textContent = status;
+      stEl.className = `pill ${status === "PASS" ? "pass" : "warn"}`;
+
+      if (data.params) renderParamInputs(data.params);
+
+      // 2D Sheet & Downloads
+      if (data.png_2d_url) {
+        $("sheet-empty").style.display = "none";
+        $("sheet-img").src = `${data.png_2d_url}?t=${Date.now()}`;
+        $("sheet-img").style.display = "block";
+      }
+      const files = data.files || {};
+      const setLink = (id, url) => {
+        const el = $(id);
+        if (url) { el.href = url; el.style.display = "inline-flex"; }
+        else el.style.display = "none";
+      };
+      setLink("dl-dxf", files.dxf);
+      setLink("dl-usd", files.usd);
+      setLink("dl-prov", files.provenance);
+      $("btn-export-dwg").disabled = !files.dxf;
+
+      // Rules Table
+      const errs = (data.rules && data.rules.errors) || [];
+      const warns = (data.rules && data.rules.warnings) || [];
+      const rp = $("rule-summary-pill");
+      rp.textContent = `${errs.length} err · ${warns.length} warn`;
+      rp.className = `pill ${errs.length === 0 ? "pass" : "warn"}`;
+
+      const rtb = $("rules-tbody");
+      rtb.innerHTML = "";
+      const allFindings = [
+        ...errs.map((e) => ({ ...e, sev: "ERROR" })),
+        ...warns.map((w) => ({ ...w, sev: "WARN" })),
+      ];
+      if (!allFindings.length) {
+        rtb.innerHTML = `<tr><td colspan="3" style="color:var(--mint);">All applicable metric rules PASSED.</td></tr>`;
+      } else {
+        allFindings.forEach((f) => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `<td>${f.rule_id}</td><td style="color:var(--amber)">${f.sev}</td><td>${f.detail || f.formula_or_threshold || ""}<br/><span style="color:var(--text-dim)">${f.repair_hint || ""}</span></td>`;
+          rtb.appendChild(tr);
+        });
+      }
+
+      // Takeoff & BBS
+      const tk = data.takeoff || {};
+      $("tk-conc").textContent = tk.structural_concrete_m3 !== undefined ? `${tk.structural_concrete_m3} m³` : "— m³";
+      $("tk-blind").textContent = tk.blinding_concrete_m3 !== undefined ? `${tk.blinding_concrete_m3} m³` : "— m³";
+      $("tk-steel").textContent = tk.total_steel_kg !== undefined ? `${tk.total_steel_kg} kg` : "— kg";
+      $("tk-dens").textContent = tk.steel_density_kg_m3 !== undefined ? `${tk.steel_density_kg_m3} kg/m³` : "— kg/m³";
+
+      const btb = $("bbs-tbody");
+      btb.innerHTML = "";
+      const rows = data.bbs || [];
+      if (!rows.length) {
+        btb.innerHTML = `<tr><td colspan="8" class="log-line">No BBS rows reported.</td></tr>`;
+      } else {
+        rows.forEach((r) => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `<td>${r.bar_mark}</td><td>${r.bar_type_grade}</td><td>${r.shape_code}</td><td>${r.dia_mm}</td><td>${r.spacing_mm ?? "—"}</td><td>${r.total_qty}</td><td>${r.cut_length_mm}</td><td>${r.total_mass_kg}</td>`;
+          btb.appendChild(tr);
+        });
+      }
+
+      if (data.mesh_url) loadMesh(`${data.mesh_url}?t=${Date.now()}`).catch((e) => toast(e.message));
+    }
+
+    function renderCheckpoints(data) {
+      const list = $("checkpoint-list");
+      list.innerHTML = "";
+      (data.history || []).forEach((h) => {
+        const div = document.createElement("div");
+        div.className = `ckpt-item ${h.checkpoint === state.activeCheckpoint ? "active" : ""}`;
+        const repairs = (h.applied_repairs || []).length ? `Repairs: ${h.applied_repairs.join("; ")}` : "No repairs needed / terminal";
+        div.innerHTML = `
+          <div class="ckpt-head">
+            <span><strong>v${h.checkpoint}</strong> (attempt ${h.attempt})</span>
+            <span class="pill ${h.status === "PASS" ? "pass" : "warn"}">${h.status}</span>
+          </div>
+          <div class="log-line">${repairs}</div>
+          <div class="btn-row">
+            <button class="ghost btn-sm" data-restore="${h.checkpoint}">Restore v${h.checkpoint}</button>
+          </div>
+        `;
+        list.appendChild(div);
+      });
+      list.querySelectorAll("[data-restore]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const ver = btn.dataset.restore;
+          const res = await fetch(`/api/workspace/${state.workspaceId}/restore/${ver}`, { method: "POST" });
+          if (!res.ok) return toast("Checkpoint restore failed");
+          const restored = await res.json();
+          applyWorkspaceState(restored, restored.restored_version);
+          toast(`Restored checkpoint v${restored.restored_version}`);
+        });
+      });
+    }
+
+    $("btn-build").addEventListener("click", async () => {
+      const btn = $("btn-build");
+      btn.disabled = true;
+      btn.textContent = "Building & Repairing...";
+      try {
+        const res = await fetch("/api/build", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            recipe_name: state.activeRecipe,
+            params: state.params,
+            max_retries: Number($("max-retries").value),
+            strict_warnings: $("strict-warnings").checked,
+            sketch_ir: state.lastIR,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Build failed");
+        applyWorkspaceState(data, data.restored_checkpoint);
+        renderCheckpoints(data);
+        toast(`Build ${data.final_status} (${data.attempts_used} repair step(s))`);
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Build & Self-Repair";
+      }
+    });
+
+    $("btn-export-dwg").addEventListener("click", async () => {
+      if (!state.workspaceId) return;
+      const res = await fetch(`/api/workspace/${state.workspaceId}/export-dwg`, { method: "POST" });
+      const data = await res.json();
+      if (data.status === "ok" && data.download_url) {
+        toast(`Exported ${data.filename} (${data.size_bytes} bytes)`);
+        window.open(data.download_url, "_blank");
+      } else {
+        toast(data.message || "ODAFileConverter.exe not installed");
+      }
+    });
+
+    loadRecipes();
+  </script>
+</body>
+</html>

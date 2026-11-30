@@ -1,0 +1,442 @@
+"""Midusa Buerligons-style Local Browser CAD Workbench (FastAPI + Three.js)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+from typing import Any
+import uuid
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+# Critical kernel invariant: usd_brep (via engine) MUST load before any pxr/OpenUSD usage.
+import engine  # noqa: F401
+import usd_brep
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+import uvicorn
+
+from engine.dwg_bridge import DwgBridge
+from engine.repair_loop import run_bounded_repair
+from engine.sketch_ir import TEMPLATE_REQUIRED_PARAMS, compile_ir_to_params, parse_sketch_brief
+from engine.workspace import WorkspaceManager
+
+RECIPES_DIR = REPO_ROOT / "recipes"
+WORKSPACES_ROOT = REPO_ROOT / "workspaces"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+RECIPE_ORDER = [
+    "rc_pad_footing",
+    "rc_beam",
+    "rc_column",
+    "rc_slab",
+    "retaining_wall",
+    "layout_roof_spec",
+]
+
+RECIPE_LABELS: dict[str, str] = {
+    "rc_pad_footing": "RC Pad Footing (PF-01)",
+    "rc_beam": "RC Beam (B-01)",
+    "rc_column": "RC Column (C-01)",
+    "rc_slab": "RC Slab (S-01)",
+    "retaining_wall": "Cantilever Retaining Wall (RW-01)",
+    "layout_roof_spec": "Building Layout & Roof Spec",
+}
+
+ALLOWED_FILE_SUFFIXES = {".png", ".dxf", ".usd", ".usda", ".dwg", ".json"}
+
+app = FastAPI(
+    title="Midusa CAD Workbench",
+    description="Buerligons-style SI Metric Structural & Civil CAD Workbench",
+    version="0.1.0",
+)
+
+
+class ParseIRRequest(BaseModel):
+    text_or_notes: str = ""
+    template_hint: str | None = None
+    metadata: dict[str, Any] | None = None
+
+
+class CompileIRRequest(BaseModel):
+    ir_payload: dict[str, Any]
+    confirmed_updates: dict[str, Any] | None = None
+    fill_defaults: bool = True
+
+
+class BuildRequest(BaseModel):
+    recipe_name: str
+    params: dict[str, Any]
+    max_retries: int = Field(default=3, ge=1, le=5)
+    strict_warnings: bool = False
+    sketch_ir: dict[str, Any] | None = None
+    workspace_id: str | None = None
+
+
+def _resolve_workspace_dir(workspace_id: str) -> Path:
+    if not workspace_id or not re.fullmatch(r"[A-Za-z0-9_.-]+", workspace_id):
+        raise HTTPException(status_code=400, detail="Invalid workspace_id")
+    WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
+    ws_dir = (WORKSPACES_ROOT / workspace_id).resolve()
+    if not ws_dir.is_relative_to(WORKSPACES_ROOT.resolve()):
+        raise HTTPException(status_code=403, detail="Workspace path outside workspaces root")
+    if not ws_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Workspace '{workspace_id}' not found")
+    return ws_dir
+
+
+def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return None
+
+
+def _collect_workspace_files(ws_dir: Path, workspace_id: str) -> dict[str, str]:
+    files: dict[str, str] = {}
+    for item in sorted(ws_dir.iterdir()):
+        if item.is_file() and item.suffix.lower() in ALLOWED_FILE_SUFFIXES:
+            url = f"/api/workspace/{workspace_id}/files/{item.name}"
+            if item.name.endswith("_2d.png"):
+                files["png_2d"] = url
+            elif item.suffix.lower() == ".dxf":
+                files["dxf"] = url
+            elif item.suffix.lower() in {".usd", ".usda"}:
+                files["usd"] = url
+            elif item.suffix.lower() == ".dwg":
+                files["dwg"] = url
+            elif item.name == "repair_provenance.json":
+                files["provenance"] = url
+            elif item.name == "summary.json":
+                files["summary"] = url
+            elif item.name == "params.json":
+                files["params"] = url
+    return files
+
+
+def _classify_prim(prim_path: str) -> str:
+    low = prim_path.lower()
+    leaf = prim_path.strip("/").split("/")[-1].lower()
+    if "blinding" in low:
+        return "blinding"
+    if "roof" in low or "truss" in low or "purlin" in low or "rafter" in low:
+        return "roof"
+    if "rebar" in low:
+        if leaf.startswith("l") or "link" in low or "tie" in low or "stirrup" in low:
+            return "rebar_links"
+        if leaf.startswith("d") or "dowel" in low:
+            return "rebar_dowels"
+        return "rebar_main"
+    return "concrete"
+
+
+def _vtk_faces_to_triangle_indices(faces_arr: Any) -> list[int]:
+    """Convert VTK face array [k, i0, ..., ik-1, ...] into flat triangle indices."""
+    raw = faces_arr.tolist()
+    indices: list[int] = []
+    idx = 0
+    n = len(raw)
+    while idx < n:
+        count = int(raw[idx])
+        idx += 1
+        if count < 3 or idx + count > n:
+            break
+        v0 = int(raw[idx])
+        for k in range(1, count - 1):
+            indices.append(v0)
+            indices.append(int(raw[idx + k]))
+            indices.append(int(raw[idx + k + 1]))
+        idx += count
+    return indices
+
+
+def _load_usd_breps_safe(usd_path: Path) -> Any:
+    try:
+        return usd_brep.usd.import_breps(str(usd_path), allow_partial=True)
+    except RuntimeError:
+        # Fallback for legacy USD files containing hyphens in Xform names (e.g. "C-01")
+        raw = usd_path.read_text(encoding="utf-8")
+        fixed = re.sub(
+            r'(def\s+(?:Xform|BrepArray)\s+")([^"]+)(")',
+            lambda m: m.group(1) + re.sub(r"[^A-Za-z0-9_]", "_", m.group(2)) + m.group(3),
+            raw,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_usd = Path(tmpdir) / usd_path.name
+            tmp_usd.write_text(fixed, encoding="utf-8")
+            return usd_brep.usd.import_breps(str(tmp_usd), allow_partial=True)
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(status_code=404, detail="Workbench UI index.html not found")
+    return HTMLResponse(content=index_path.read_text(encoding="utf-8"))
+
+
+@app.get("/api/recipes")
+def list_recipes() -> dict[str, Any]:
+    recipes: list[dict[str, Any]] = []
+    for name in RECIPE_ORDER:
+        rdir = RECIPES_DIR / name
+        if not (rdir / "build.py").is_file():
+            continue
+        params = _read_json_if_exists(rdir / "params.json") or {}
+        v1_params = _read_json_if_exists(rdir / "v1_params.json") or dict(params)
+        v2_params = _read_json_if_exists(rdir / "v2_params.json") or dict(params)
+        recipes.append(
+            {
+                "name": name,
+                "label": RECIPE_LABELS.get(name, name),
+                "required_params": TEMPLATE_REQUIRED_PARAMS.get(name, []),
+                "params": params,
+                "v1_params": v1_params,
+                "v2_params": v2_params,
+            }
+        )
+    return {"recipes": recipes}
+
+
+@app.post("/api/parse-ir")
+def api_parse_ir(req: ParseIRRequest) -> dict[str, Any]:
+    return parse_sketch_brief(
+        req.text_or_notes,
+        template_hint=req.template_hint,
+        metadata=req.metadata,
+    )
+
+
+@app.post("/api/compile-ir")
+def api_compile_ir(req: CompileIRRequest) -> dict[str, Any]:
+    params = compile_ir_to_params(
+        req.ir_payload,
+        confirmed_updates=req.confirmed_updates,
+        fill_defaults=req.fill_defaults,
+    )
+    return {
+        "target_template": req.ir_payload.get("target_template"),
+        "params": params,
+    }
+
+
+@app.post("/api/build")
+def api_build(req: BuildRequest) -> dict[str, Any]:
+    if req.recipe_name not in RECIPE_ORDER or not (RECIPES_DIR / req.recipe_name / "build.py").is_file():
+        raise HTTPException(status_code=404, detail=f"Unknown recipe '{req.recipe_name}'")
+
+    WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
+    if req.workspace_id:
+        workspace_id = req.workspace_id
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", workspace_id):
+            raise HTTPException(status_code=400, detail="Invalid workspace_id")
+        ws_dir = (WORKSPACES_ROOT / workspace_id).resolve()
+    else:
+        workspace_id = f"ui_{req.recipe_name}_{uuid.uuid4().hex[:8]}"
+        ws_dir = (WORKSPACES_ROOT / workspace_id).resolve()
+
+    try:
+        provenance = run_bounded_repair(
+            recipe_name=req.recipe_name,
+            initial_params=req.params,
+            workspace_root=ws_dir,
+            max_retries=req.max_retries,
+            strict_warnings=req.strict_warnings,
+            sketch_ir=req.sketch_ir,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Build failed: {exc}") from exc
+
+    summary = _read_json_if_exists(ws_dir / "summary.json") or {}
+    active_params = _read_json_if_exists(ws_dir / "params.json") or req.params
+    files = _collect_workspace_files(ws_dir, workspace_id)
+
+    return {
+        "workspace_id": workspace_id,
+        "recipe_name": req.recipe_name,
+        "final_status": provenance["final_status"],
+        "best_checkpoint": provenance["best_checkpoint"],
+        "restored_checkpoint": provenance["restored_checkpoint"],
+        "attempts_used": provenance["attempts_used"],
+        "max_retries": provenance["max_retries"],
+        "history": provenance["history"],
+        "sketch_ir": provenance.get("sketch_ir"),
+        "params": active_params,
+        "bbs": summary.get("bar_bending_schedule", []),
+        "takeoff": summary.get("takeoff", {}),
+        "rules": summary.get("compliance", {"status": provenance["final_status"], "errors": [], "warnings": []}),
+        "metrics": summary.get("metrics", {}),
+        "png_2d_url": files.get("png_2d"),
+        "mesh_url": f"/api/workspace/{workspace_id}/mesh",
+        "files": files,
+        "outputs": provenance.get("outputs", {}),
+        "provenance_path": provenance.get("provenance_path"),
+    }
+
+
+@app.get("/api/workspace/{workspace_id}/mesh")
+def api_workspace_mesh(workspace_id: str) -> dict[str, Any]:
+    ws_dir = _resolve_workspace_dir(workspace_id)
+    summary = _read_json_if_exists(ws_dir / "summary.json") or {}
+    usd_candidate = summary.get("outputs", {}).get("usd")
+    usd_path = Path(usd_candidate) if usd_candidate else None
+    if usd_path is None or not usd_path.is_file():
+        usd_files = sorted(ws_dir.glob("*.usd")) + sorted(ws_dir.glob("*.usda"))
+        if not usd_files:
+            raise HTTPException(status_code=404, detail="No .usd assembly found in workspace")
+        usd_path = usd_files[0]
+
+    report = _load_usd_breps_safe(usd_path)
+    prims: list[dict[str, Any]] = []
+    min_pt = [float("inf"), float("inf"), float("inf")]
+    max_pt = [float("-inf"), float("-inf"), float("-inf")]
+
+    for item in report.items:
+        if not item.ok or item.brep is None:
+            continue
+        brep = item.brep
+        poly = usd_brep.tessellate(brep, chord_height_tolerance=0.25)
+        arr = poly.to_numpy_arrays()
+        points = arr["points"]
+        normals = arr["normals"]
+        indices = _vtk_faces_to_triangle_indices(arr["faces"])
+
+        (bx0, by0, bz0), (bx1, by1, bz1) = usd_brep.brep_bounding_box(brep, tight=True)
+        size = [round(bx1 - bx0, 2), round(by1 - by0, 2), round(bz1 - bz0, 2)]
+        min_pt = [min(min_pt[0], bx0), min(min_pt[1], by0), min(min_pt[2], bz0)]
+        max_pt = [max(max_pt[0], bx1), max(max_pt[1], by1), max(max_pt[2], bz1)]
+
+        category = _classify_prim(item.prim_path)
+        vol_mm3 = float(usd_brep.compute_volume(brep)) if usd_brep.is_manifold_solid(brep) else 0.0
+        if category in {"concrete", "blinding", "roof"}:
+            measure = round(vol_mm3 * 1e-9, 5)
+            measure_unit = "m3"
+        else:
+            measure = round(max(size), 1)
+            measure_unit = "mm"
+
+        prims.append(
+            {
+                "prim_path": item.prim_path,
+                "category": category,
+                "vertices": [round(float(v), 3) for v in points.reshape(-1).tolist()],
+                "normals": [round(float(n), 4) for n in normals.reshape(-1).tolist()],
+                "indices": indices,
+                "bounds_mm": {
+                    "min": [round(bx0, 2), round(by0, 2), round(bz0, 2)],
+                    "max": [round(bx1, 2), round(by1, 2), round(bz1, 2)],
+                    "size": size,
+                },
+                "volume_m3_or_length_mm": measure,
+                "measure_unit": measure_unit,
+            }
+        )
+
+    if not prims:
+        raise HTTPException(status_code=404, detail="No tessellatable B-Rep prims found in USD assembly")
+
+    center = [round((min_pt[i] + max_pt[i]) / 2.0, 2) for i in range(3)]
+    span = [round(max_pt[i] - min_pt[i], 2) for i in range(3)]
+    return {
+        "workspace_id": workspace_id,
+        "usd_file": usd_path.name,
+        "prim_count": len(prims),
+        "bounds_mm": {"min": min_pt, "max": max_pt, "center": center, "size": span},
+        "prims": prims,
+    }
+
+
+@app.get("/api/workspace/{workspace_id}/files/{filename}")
+def api_workspace_file(workspace_id: str, filename: str) -> FileResponse:
+    ws_dir = _resolve_workspace_dir(workspace_id)
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    target = (ws_dir / filename).resolve()
+    if not target.is_relative_to(ws_dir):
+        raise HTTPException(status_code=403, detail="Access denied")
+    if target.suffix.lower() not in ALLOWED_FILE_SUFFIXES:
+        raise HTTPException(status_code=400, detail="Unsupported file type")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail=f"File '{filename}' not found")
+    return FileResponse(path=str(target), filename=target.name)
+
+
+@app.post("/api/workspace/{workspace_id}/restore/{checkpoint_id}")
+def api_restore_checkpoint(workspace_id: str, checkpoint_id: str) -> dict[str, Any]:
+    ws_dir = _resolve_workspace_dir(workspace_id)
+    cleaned = checkpoint_id.strip().lower().lstrip("v")
+    if not cleaned.isdigit():
+        raise HTTPException(status_code=400, detail=f"Invalid checkpoint_id '{checkpoint_id}'")
+    version = int(cleaned)
+
+    wm = WorkspaceManager(ws_dir)
+    try:
+        res = wm.restore_checkpoint(version)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    summary = _read_json_if_exists(ws_dir / "summary.json") or {}
+    params = _read_json_if_exists(ws_dir / "params.json") or {}
+    files = _collect_workspace_files(ws_dir, workspace_id)
+    return {
+        "workspace_id": workspace_id,
+        "restored_version": res["restored_version"],
+        "params": params,
+        "bbs": summary.get("bar_bending_schedule", []),
+        "takeoff": summary.get("takeoff", {}),
+        "rules": summary.get("compliance", {}),
+        "metrics": summary.get("metrics", {}),
+        "png_2d_url": files.get("png_2d"),
+        "mesh_url": f"/api/workspace/{workspace_id}/mesh",
+        "files": files,
+    }
+
+
+@app.post("/api/workspace/{workspace_id}/export-dwg")
+def api_export_dwg(workspace_id: str) -> JSONResponse:
+    ws_dir = _resolve_workspace_dir(workspace_id)
+    dxf_files = sorted(ws_dir.glob("*.dxf"))
+    if not dxf_files:
+        raise HTTPException(status_code=404, detail="No .dxf file found in workspace to export")
+    dxf_path = dxf_files[0]
+    try:
+        res = DwgBridge.dxf_to_dwg(dxf_path)
+        dwg_name = Path(res["dwg_path"]).name
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ok",
+                "dwg_path": res["dwg_path"],
+                "filename": dwg_name,
+                "download_url": f"/api/workspace/{workspace_id}/files/{dwg_name}",
+                "version": res["version"],
+                "size_bytes": res["size_bytes"],
+                "layer_count": res["layer_count"],
+            },
+        )
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "unavailable",
+                "message": str(exc),
+            },
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Midusa Buerligons-style Local Browser CAD Workbench")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    args = parser.parse_args()
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
