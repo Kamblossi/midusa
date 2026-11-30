@@ -338,6 +338,7 @@
               <a id="dl-dxf" class="btn-link btn-sm" href="#" download style="display:none;">.DXF</a>
               <a id="dl-usd" class="btn-link btn-sm" href="#" download style="display:none;">.USD</a>
               <button id="btn-export-dwg" class="btn-sm" disabled>.DWG</button>
+              <a id="dl-dwg" class="btn-link btn-sm" href="#" download style="display:none;">Download .DWG</a>
               <a id="dl-prov" class="btn-link btn-sm" href="#" download style="display:none;">Provenance</a>
             </div>
           </div>
@@ -808,6 +809,7 @@
       };
       setLink("dl-dxf", files.dxf);
       setLink("dl-usd", files.usd);
+      setLink("dl-dwg", files.dwg);
       setLink("dl-prov", files.provenance);
       $("btn-export-dwg").disabled = !files.dxf;
 
@@ -919,13 +921,33 @@
 
     $("btn-export-dwg").addEventListener("click", async () => {
       if (!state.workspaceId) return;
-      const res = await fetch(`/api/workspace/${state.workspaceId}/export-dwg`, { method: "POST" });
-      const data = await res.json();
-      if (data.status === "ok" && data.download_url) {
-        toast(`Exported ${data.filename} (${data.size_bytes} bytes)`);
-        window.open(data.download_url, "_blank");
-      } else {
-        toast(data.message || "ODAFileConverter.exe not installed");
+      const btn = $("btn-export-dwg");
+      const dlDwg = $("dl-dwg");
+      btn.disabled = true;
+      btn.textContent = "Converting .DWG...";
+      toast("Converting .DXF to AutoCAD .DWG...");
+      try {
+        const res = await fetch(`/api/workspace/${state.workspaceId}/export-dwg`, { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.message || data.detail || `DWG export failed (${res.status})`);
+        }
+        if (data.status === "ok" && data.download_url) {
+          const fname = data.dwg_filename || data.filename || "drawing.dwg";
+          const kb = (Number(data.size_bytes || 0) / 1024).toFixed(1);
+          dlDwg.href = data.download_url;
+          dlDwg.download = fname;
+          dlDwg.textContent = `Download ${fname}`;
+          dlDwg.style.display = "inline-flex";
+          toast(`Exported ${fname} (${data.version}, ${kb} KB / ${data.size_bytes} bytes)`);
+        } else {
+          toast(data.message || "ODAFileConverter.exe not installed");
+        }
+      } catch (err) {
+        toast(`DWG export error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = ".DWG";
       }
     });
 

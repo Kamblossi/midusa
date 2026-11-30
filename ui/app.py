@@ -403,16 +403,22 @@ def api_export_dwg(workspace_id: str) -> JSONResponse:
     ws_dir = _resolve_workspace_dir(workspace_id)
     dxf_files = sorted(ws_dir.glob("*.dxf"))
     if not dxf_files:
+        ckpt_dir = ws_dir / "checkpoints"
+        if ckpt_dir.is_dir():
+            dxf_files = sorted(ckpt_dir.glob("v*/*.dxf"), reverse=True)
+    if not dxf_files:
         raise HTTPException(status_code=404, detail="No .dxf file found in workspace to export")
     dxf_path = dxf_files[0]
+    target_dwg = ws_dir / f"{dxf_path.stem}.dwg"
     try:
-        res = DwgBridge.dxf_to_dwg(dxf_path)
+        res = DwgBridge.dxf_to_dwg(dxf_path, dwg_path=target_dwg)
         dwg_name = Path(res["dwg_path"]).name
         return JSONResponse(
             status_code=200,
             content={
                 "status": "ok",
                 "dwg_path": res["dwg_path"],
+                "dwg_filename": dwg_name,
                 "filename": dwg_name,
                 "download_url": f"/api/workspace/{workspace_id}/files/{dwg_name}",
                 "version": res["version"],
@@ -421,11 +427,13 @@ def api_export_dwg(workspace_id: str) -> JSONResponse:
             },
         )
     except RuntimeError as exc:
+        msg = str(exc)
+        status = "unavailable" if "ODAFileConverter.exe not found" in msg else "error"
         return JSONResponse(
-            status_code=200,
+            status_code=200 if status == "unavailable" else 500,
             content={
-                "status": "unavailable",
-                "message": str(exc),
+                "status": status,
+                "message": msg,
             },
         )
 

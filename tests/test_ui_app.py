@@ -14,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import engine  # noqa: F401 — loads usd_brep before pxr
+from engine.dwg_bridge import find_oda_converter
 from ui.app import WORKSPACES_ROOT, app
 
 client = TestClient(app)
@@ -107,6 +108,21 @@ def test_ui_build_repairs_rc_column_v1_and_serves_mesh_and_files() -> None:
         assert prov_res.status_code == 200
         prov_json = json.loads(prov_res.content.decode("utf-8"))
         assert prov_json["final_status"] == "PASS"
+
+        # Validate DWG export endpoint and download URL
+        dwg_res = client.post(f"/api/workspace/{ws_id}/export-dwg")
+        assert dwg_res.status_code == 200, dwg_res.text
+        dwg_data = dwg_res.json()
+        if find_oda_converter() is not None:
+            assert dwg_data["status"] == "ok"
+            assert dwg_data["version"] == "R2018"
+            assert dwg_data["dwg_filename"] == "rc_column.dwg"
+            assert dwg_data["size_bytes"] > 0
+            dl_res = client.get(dwg_data["download_url"])
+            assert dl_res.status_code == 200
+            assert len(dl_res.content) == dwg_data["size_bytes"]
+        else:
+            assert dwg_data["status"] == "unavailable"
     finally:
         if ws_dir.exists():
             shutil.rmtree(ws_dir, ignore_errors=True)

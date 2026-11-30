@@ -11,13 +11,34 @@ import ezdxf
 from ezdxf.addons import odafc
 
 SUPPORTED_DWG_VERSIONS = (
-    "ACAD2000",
-    "ACAD2004",
-    "ACAD2007",
-    "ACAD2010",
-    "ACAD2013",
-    "ACAD2018",
+    "R2000",
+    "R2004",
+    "R2007",
+    "R2010",
+    "R2013",
+    "R2018",
 )
+
+ACAD_TO_R_VERSION: dict[str, str] = {
+    "ACAD2000": "R2000",
+    "ACAD2004": "R2004",
+    "ACAD2007": "R2007",
+    "ACAD2010": "R2010",
+    "ACAD2013": "R2013",
+    "ACAD2018": "R2018",
+}
+
+
+def normalize_dwg_version(version: str = "R2018") -> str:
+    """Normalize ACAD20xx / R20xx version strings to ezdxf.addons.odafc.VERSION_MAP keys."""
+    raw = str(version or "R2018").strip().upper()
+    norm = ACAD_TO_R_VERSION.get(raw, raw)
+    if norm not in odafc.VERSION_MAP or norm not in SUPPORTED_DWG_VERSIONS:
+        raise ValueError(
+            f"Unsupported DWG version '{version}'. Supported: {', '.join(SUPPORTED_DWG_VERSIONS)} "
+            f"(or {', '.join(sorted(ACAD_TO_R_VERSION))})"
+        )
+    return norm
 
 
 def find_oda_converter() -> Path | None:
@@ -45,12 +66,9 @@ def find_oda_converter() -> Path | None:
     return None
 
 
-def configure_odafc(version: str = "ACAD2018") -> Path:
+def configure_odafc(version: str = "R2018") -> Path:
     """Validate DWG version, locate ODAFileConverter.exe, and configure ezdxf.addons.odafc."""
-    if version not in SUPPORTED_DWG_VERSIONS:
-        raise ValueError(
-            f"Unsupported DWG version '{version}'. Supported: {', '.join(SUPPORTED_DWG_VERSIONS)}"
-        )
+    norm_version = normalize_dwg_version(version)
 
     exe_path = find_oda_converter()
     if exe_path is None:
@@ -60,38 +78,40 @@ def configure_odafc(version: str = "ACAD2018") -> Path:
             r"'C:\Program Files\ODA' or set MIDUSA_ODA_CONVERTER_PATH to the executable path."
         )
 
+    ezdxf.options.set("odafc-addon", "win_exec_path", str(exe_path))
     odafc.win_exec_path = str(exe_path)
-    odafc.default_version = version
+    odafc.default_version = norm_version
     return exe_path
 
 
 def dxf_to_dwg(
     dxf_path: str | Path,
     dwg_path: str | Path | None = None,
-    version: str = "ACAD2018",
+    version: str = "R2018",
 ) -> dict[str, Any]:
     """Audit an SI metric .dxf and convert it to AutoCAD .dwg via ODA File Converter."""
     src = Path(dxf_path)
     if not src.is_file():
         raise FileNotFoundError(f"Source DXF file not found: {src}")
 
+    norm_version = normalize_dwg_version(version)
     doc = ezdxf.readfile(str(src))
     auditor = doc.audit()
     if auditor.errors:
         raise RuntimeError(f"DXF audit failed with {len(auditor.errors)} errors: {auditor.errors}")
 
-    configure_odafc(version=version)
+    configure_odafc(version=norm_version)
 
     out_dwg = Path(dwg_path) if dwg_path is not None else src.with_suffix(".dwg")
     out_dwg.parent.mkdir(parents=True, exist_ok=True)
-    odafc.export_dwg(doc, str(out_dwg), version=version, replace=True)
+    odafc.export_dwg(doc, str(out_dwg), version=norm_version, replace=True)
 
     if not out_dwg.is_file() or out_dwg.stat().st_size == 0:
         raise RuntimeError(f"ODA conversion produced missing or empty DWG file: {out_dwg}")
 
     return {
         "dwg_path": str(out_dwg),
-        "version": version,
+        "version": norm_version,
         "size_bytes": out_dwg.stat().st_size,
         "layer_count": len(doc.layers),
     }

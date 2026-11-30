@@ -20,6 +20,7 @@ from engine.dwg_bridge import (
     dwg_to_dxf,
     dxf_to_dwg,
     find_oda_converter,
+    normalize_dwg_version,
 )
 import server
 
@@ -34,7 +35,10 @@ def test_find_oda_converter_env_override(tmp_path: Path, monkeypatch: pytest.Mon
 def test_configure_odafc_rejects_invalid_version() -> None:
     with pytest.raises(ValueError, match="Unsupported DWG version"):
         configure_odafc(version="ACAD1995")
-    assert "ACAD2018" in SUPPORTED_DWG_VERSIONS
+    assert "R2018" in SUPPORTED_DWG_VERSIONS
+    assert normalize_dwg_version("ACAD2018") == "R2018"
+    assert normalize_dwg_version("ACAD2010") == "R2010"
+    assert normalize_dwg_version("r2018") == "R2018"
 
 
 def test_configure_odafc_missing_oda_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -65,6 +69,7 @@ def test_dxf_dwg_dxf_metric_roundtrip(tmp_path: Path) -> None:
     dxf_in = draft.save_dxf(tmp_path / "pad_in.dxf")
 
     dwg_res = dxf_to_dwg(dxf_in, tmp_path / "pad_out.dwg", version="ACAD2018")
+    assert dwg_res["version"] == "R2018"
     assert Path(dwg_res["dwg_path"]).is_file()
     assert dwg_res["size_bytes"] > 0
 
