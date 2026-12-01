@@ -471,8 +471,8 @@ def parse_sketch_brief(
     if fy_m:
         explicit_dims.setdefault("fy_mpa", float(fy_m.group(1)))
 
-    # Rebar callouts: T16@150, T16 at 150 mm, R8 shear links at 150 mm, R10@200
-    at_pat = r"\b([TR])(\d{1,2})\s*(?:(?:shear\s+)?(?:links?|stirrups?|ties?|bars?|distribution\s+bars?)\s*)?(?:@|\bat\b)\s*(\d+(?:\.\d+)?)\s*(mm)?"
+    # Rebar callouts: T16@150, T16 at 150 mm, R8 shear links at 150 mm, links R8 at 150 mm
+    at_pat = r"\b(?:(?:shear\s+)?(?:links?|stirrups?|ties?)\s+)?([TR])(\d{1,2})\s*(?:(?:shear\s+)?(?:links?|stirrups?|ties?|bars?|distribution\s+bars?)\s*)?(?:@|\bat\b)\s*(\d+(?:\.\d+)?)\s*(mm)?"
     for at_m in re.finditer(at_pat, text, flags=re.I):
         grade, dia, spc = at_m.group(1).upper(), float(at_m.group(2)), float(at_m.group(3))
         if target_template == "rc_pad_footing":
@@ -502,8 +502,8 @@ def parse_sketch_brief(
                 explicit_dims.setdefault("link_mid_spacing_mm", spc)
                 explicit_dims.setdefault("link_end_spacing_mm", spc)
 
-    # Discrete bar callouts: 4xT20, 3xT16 bottom bars, 2xT12 top bars
-    cnt_pat = r"\b(\d+)\s*[x×]\s*([TR])(\d{1,2})(?:\s+(bottom|bot|top|hanger|main|dowel|vert|vertical))?"
+    # Discrete bar callouts: 4xT20, 3xT16 bottom bars, 3 T16 bottom bars, 2xT12 top bars
+    cnt_pat = r"\b(\d+)\s*(?:[x×]|\s)\s*([TR])(\d{1,2})(?:\s+(bottom|bot|top|hanger|main|dowel|vert|vertical))?"
     for cnt_m in re.finditer(cnt_pat, text, flags=re.I):
         cnt, dia = float(cnt_m.group(1)), float(cnt_m.group(3))
         role = (cnt_m.group(4) or "").lower()
