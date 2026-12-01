@@ -232,3 +232,38 @@ def test_pf10_brief_self_repairs_to_pass_with_code_reasoning(tmp_path: Path) -> 
         assert ex["before_value"]
         assert ex["after_value"]
         assert ex["reasoning"]
+
+
+def test_rc_beam_b04_brief_extracts_all_stated_parameters() -> None:
+    brief = (
+        "RC beam B-04: 230 mm wide by 500 mm deep, clear span 4200 mm, "
+        "3xT16 bottom bars, 2xT12 top bars, R8 shear links at 150 mm"
+    )
+    ir = parse_sketch_brief(brief)
+    assert ir["target_template"] == "rc_beam"
+    assert ir["explicit_params"]["member_mark"] == "B-04"
+    dims = ir["explicit_dimensions_mm"]
+    assert dims["width_mm"] == pytest.approx(230.0)
+    assert dims["depth_mm"] == pytest.approx(500.0)
+    assert dims["clear_span_mm"] == pytest.approx(4200.0)
+    assert dims["bot_bar_count"] == pytest.approx(3.0)
+    assert dims["bot_bar_dia_mm"] == pytest.approx(16.0)
+    assert dims["top_bar_count"] == pytest.approx(2.0)
+    assert dims["top_bar_dia_mm"] == pytest.approx(12.0)
+    assert dims["link_dia_mm"] == pytest.approx(8.0)
+    assert dims["link_mid_spacing_mm"] == pytest.approx(150.0)
+    assert "fc_mpa" not in dims
+    assert "fy_mpa" not in dims
+    assert ir["missing_params"] == ["cover_mm"]
+
+    compiled = compile_ir_to_params(ir, fill_defaults=True)
+    assert compiled["member_mark"] == "B-04"
+    assert compiled["width_mm"] == 230.0
+    assert compiled["depth_mm"] == 500.0
+    assert compiled["clear_span_mm"] == 4200.0
+    assert compiled["bot_bar_count"] == 3
+    assert compiled["bot_bar_dia_mm"] == 16
+    assert compiled["top_bar_count"] == 2
+    assert compiled["top_bar_dia_mm"] == 12
+    assert compiled["link_dia_mm"] == 8
+    assert compiled["link_mid_spacing_mm"] == 150.0

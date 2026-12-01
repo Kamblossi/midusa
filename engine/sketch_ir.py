@@ -351,6 +351,8 @@ def parse_sketch_brief(
         (r"(?:clear\s*height|story\s*height|stem\s*height|height)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "height_mm"),
         (r"(?:cover)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "cover_mm"),
         (r"(\d+(?:\.\d+)?)\s*(mm|m)\s*(?:cover)\b", "cover_mm"),
+        (r"(?:width)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "width_mm"),
+        (r"(\d+(?:\.\d+)?)\s*(mm|m)\s*wide\b", "width_mm"),
         (r"(?:depth|thickness)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "depth_mm"),
         (r"(\d+(?:\.\d+)?)\s*(mm|m)\s*(?:deep|thick)\b", "depth_mm"),
     ]
@@ -372,6 +374,13 @@ def parse_sketch_brief(
                     explicit_dims.setdefault("cover_bot_mm", val)
                 else:
                     explicit_dims.setdefault("cover_mm", val)
+            elif key == "width_mm":
+                if target_template == "rc_pad_footing":
+                    explicit_dims.setdefault("pad_width_mm", val)
+                elif target_template == "rc_slab":
+                    explicit_dims.setdefault("length_x_mm", val)
+                else:
+                    explicit_dims.setdefault("width_mm", val)
             elif key == "depth_mm":
                 if target_template == "rc_pad_footing":
                     explicit_dims.setdefault("pad_depth_mm", val)
@@ -462,8 +471,9 @@ def parse_sketch_brief(
     if fy_m:
         explicit_dims.setdefault("fy_mpa", float(fy_m.group(1)))
 
-    # Rebar callouts: T16@150, T16 at 150 mm, R10@200, R10 at 200 mm
-    for at_m in re.finditer(r"\b([TR])(\d{1,2})\s*(?:@|\bat\b)\s*(\d+(?:\.\d+)?)\s*(mm)?", text, flags=re.I):
+    # Rebar callouts: T16@150, T16 at 150 mm, R8 shear links at 150 mm, R10@200
+    at_pat = r"\b([TR])(\d{1,2})\s*(?:(?:shear\s+)?(?:links?|stirrups?|ties?|bars?|distribution\s+bars?)\s*)?(?:@|\bat\b)\s*(\d+(?:\.\d+)?)\s*(mm)?"
+    for at_m in re.finditer(at_pat, text, flags=re.I):
         grade, dia, spc = at_m.group(1).upper(), float(at_m.group(2)), float(at_m.group(3))
         if target_template == "rc_pad_footing":
             if grade == "R":
@@ -473,8 +483,12 @@ def parse_sketch_brief(
                 explicit_dims.setdefault("mat_bar_dia_mm", dia)
                 explicit_dims.setdefault("mat_spacing_mm", spc)
         elif target_template == "rc_slab":
-            explicit_dims.setdefault("b1_dia_mm", dia)
-            explicit_dims.setdefault("b1_spacing_mm", spc)
+            if "b1_dia_mm" not in explicit_dims:
+                explicit_dims["b1_dia_mm"] = dia
+                explicit_dims["b1_spacing_mm"] = spc
+            else:
+                explicit_dims.setdefault("b2_dia_mm", dia)
+                explicit_dims.setdefault("b2_spacing_mm", spc)
         elif target_template == "retaining_wall":
             explicit_dims.setdefault("s1_dia_mm", dia)
             explicit_dims.setdefault("s1_spacing_mm", spc)
@@ -482,20 +496,30 @@ def parse_sketch_brief(
             if target_template == "rc_column":
                 explicit_dims.setdefault("tie_dia_mm", dia)
                 explicit_dims.setdefault("tie_mid_spacing_mm", spc)
+                explicit_dims.setdefault("tie_conf_spacing_mm", spc)
             elif target_template == "rc_beam":
                 explicit_dims.setdefault("link_dia_mm", dia)
                 explicit_dims.setdefault("link_mid_spacing_mm", spc)
+                explicit_dims.setdefault("link_end_spacing_mm", spc)
 
-    # Discrete bar callouts: 4xT20, 8 x T20, 3xT16
-    cnt_m = re.search(r"\b(\d+)\s*[x×]\s*([TR])(\d{1,2})\b", text, flags=re.I)
-    if cnt_m:
+    # Discrete bar callouts: 4xT20, 3xT16 bottom bars, 2xT12 top bars
+    cnt_pat = r"\b(\d+)\s*[x×]\s*([TR])(\d{1,2})(?:\s+(bottom|bot|top|hanger|main|dowel|vert|vertical))?"
+    for cnt_m in re.finditer(cnt_pat, text, flags=re.I):
         cnt, dia = float(cnt_m.group(1)), float(cnt_m.group(3))
+        role = (cnt_m.group(4) or "").lower()
         if target_template == "rc_column":
             explicit_dims.setdefault("vert_bar_count", cnt)
             explicit_dims.setdefault("vert_bar_dia_mm", dia)
         elif target_template == "rc_beam":
-            explicit_dims.setdefault("bot_bar_count", cnt)
-            explicit_dims.setdefault("bot_bar_dia_mm", dia)
+            if role in {"top", "hanger"}:
+                explicit_dims.setdefault("top_bar_count", cnt)
+                explicit_dims.setdefault("top_bar_dia_mm", dia)
+            elif role in {"bottom", "bot", "main"} or "bot_bar_count" not in explicit_dims:
+                explicit_dims.setdefault("bot_bar_count", cnt)
+                explicit_dims.setdefault("bot_bar_dia_mm", dia)
+            else:
+                explicit_dims.setdefault("top_bar_count", cnt)
+                explicit_dims.setdefault("top_bar_dia_mm", dia)
         elif target_template == "rc_pad_footing":
             explicit_dims.setdefault("dowel_count", cnt)
             explicit_dims.setdefault("dowel_dia_mm", dia)
