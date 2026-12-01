@@ -4,66 +4,79 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Midusa — SI Metric CAD Workbench</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --bg-app: #0c1311;
-      --bg-panel: #111b18;
-      --bg-card: #16231f;
-      --bg-input: #0e1714;
-      --forest: #294a33;
-      --forest-hover: #335d40;
-      --mint: #2dd4bf;
-      --cyan: #38bdf8;
-      --amber: #f59e0b;
-      --amber-soft: rgba(245, 158, 11, 0.16);
-      --mint-soft: rgba(45, 212, 191, 0.14);
-      --cyan-soft: rgba(56, 189, 248, 0.14);
-      --border: #22362e;
-      --text: #e2f1eb;
-      --text-dim: #8aa69b;
-      --mono: "Cascadia Code", "Fira Code", Consolas, monospace;
-      --sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+      --bg-app: #ffffff;
+      --bg-panel: #ffffff;
+      --bg-card: #ffffff;
+      --bg-surface: #fafafa;
+      --bg-muted: #f4f4f5;
+      --bg-input: #ffffff;
+      --canvas-dark: #0b0e14;
+      --canvas-dark-deep: #090c12;
+      --ink: #0a0a0a;
+      --ink-secondary: #52525b;
+      --ink-muted: #71717a;
+      --border: #e4e4e7;
+      --border-strong: #0a0a0a;
+      --primary: #0a0a0a;
+      --primary-hover: #27272a;
+      --primary-ink: #ffffff;
+      --mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+      --sans: "Google Sans", "Plus Jakarta Sans", "Inter", system-ui, -apple-system, sans-serif;
     }
 
     * { box-sizing: border-box; }
     html, body {
       margin: 0; padding: 0; height: 100%; overflow: hidden;
-      background: var(--bg-app); color: var(--text);
+      background: var(--bg-app); color: var(--ink);
       font-family: var(--sans); font-size: 13px;
+      -webkit-font-smoothing: antialiased;
     }
 
-    /* Top Header */
+    /* Top Header (shadcn/ui light chrome) */
     .topbar {
-      height: 46px;
-      background: linear-gradient(90deg, #12211a 0%, var(--forest) 55%, #162a21 100%);
+      height: 48px;
+      background: var(--bg-app);
       border-bottom: 1px solid var(--border);
       display: flex; align-items: center; justify-content: space-between;
-      padding: 0 14px; gap: 12px;
+      padding: 0 16px; gap: 12px;
     }
     .brand {
-      display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.4px;
+      display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.01em;
+      color: var(--ink);
     }
     .brand-mark {
-      width: 26px; height: 26px; border-radius: 6px;
-      background: linear-gradient(135deg, var(--mint), var(--cyan));
-      color: #091512; display: grid; place-items: center; font-weight: 900; font-size: 14px;
+      width: 28px; height: 28px; border-radius: 6px;
+      background: var(--primary); color: var(--primary-ink);
+      display: grid; place-items: center; font-weight: 700; font-size: 14px;
     }
-    .brand-sub { color: var(--text-dim); font-weight: 500; font-size: 11px; }
-    .topbar-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .brand-sub { color: var(--ink-muted); font-weight: 400; font-size: 11px; }
+    .topbar-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .pill {
-      padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
-      border: 1px solid var(--border); background: rgba(12, 19, 17, 0.65); color: var(--text-dim);
+      padding: 3px 9px; border-radius: 9999px; font-size: 11px; font-weight: 500;
+      border: 1px solid var(--border); background: var(--bg-surface); color: var(--ink-secondary);
       font-family: var(--mono);
     }
-    .pill.pass { border-color: var(--mint); color: var(--mint); background: var(--mint-soft); }
-    .pill.warn, .pill.fail { border-color: var(--amber); color: var(--amber); background: var(--amber-soft); }
+    .pill.pass {
+      border-color: var(--primary); color: var(--primary-ink); background: var(--primary);
+      font-weight: 600;
+    }
+    .pill.warn, .pill.fail {
+      border-color: var(--border-strong); color: var(--ink); background: var(--bg-muted);
+      font-weight: 600;
+    }
 
     /* Three-Pane Docked Grid */
     .workbench {
       display: grid;
-      grid-template-columns: 355px 1fr 410px;
-      height: calc(100vh - 46px);
+      grid-template-columns: 356px 1fr 412px;
+      height: calc(100vh - 48px);
       width: 100vw;
+      background: var(--bg-app);
     }
     .pane {
       display: flex; flex-direction: column; overflow: hidden;
@@ -71,70 +84,82 @@
     }
     .pane:last-child { border-right: none; border-left: 1px solid var(--border); }
     .pane-scroll {
-      flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px;
+      flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px;
+      background: var(--bg-surface);
     }
     .pane-header {
-      padding: 8px 12px; font-size: 11px; font-weight: 700; text-transform: uppercase;
-      letter-spacing: 0.7px; color: var(--mint); background: #0f1815;
+      padding: 9px 14px; font-size: 11px; font-weight: 600; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--ink); background: var(--bg-app);
       border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center;
     }
 
-    /* Cards & Controls */
+    /* Cards & Controls (shadcn/ui anatomy) */
     .card {
       background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px;
-      padding: 10px; display: flex; flex-direction: column; gap: 8px;
+      padding: 12px; display: flex; flex-direction: column; gap: 9px;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
     }
     .card-title {
-      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px;
-      color: var(--cyan); display: flex; justify-content: space-between; align-items: center;
+      font-size: 11.5px; font-weight: 600; letter-spacing: -0.01em;
+      color: var(--ink); display: flex; justify-content: space-between; align-items: center;
     }
-    label { font-size: 11px; color: var(--text-dim); display: block; margin-bottom: 3px; }
+    label { font-size: 11.5px; font-weight: 500; color: var(--ink-secondary); display: block; margin-bottom: 4px; }
     input, select, textarea {
-      width: 100%; background: var(--bg-input); color: var(--text);
-      border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px;
-      font-family: var(--sans); font-size: 12px; outline: none;
+      width: 100%; background: var(--bg-input); color: var(--ink);
+      border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px;
+      font-family: var(--sans); font-size: 12.5px; outline: none;
+      transition: border-color 0.12s, box-shadow 0.12s;
     }
-    input:focus, select:focus, textarea:focus { border-color: var(--mint); }
-    textarea { resize: vertical; min-height: 58px; font-family: var(--sans); }
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--border-strong);
+      box-shadow: 0 0 0 2px #ffffff, 0 0 0 3.5px #0a0a0a;
+    }
+    input[type="file"] {
+      padding: 5px 7px; font-size: 11.5px; background: var(--bg-surface); cursor: pointer;
+    }
+    textarea { resize: vertical; min-height: 62px; font-family: var(--sans); line-height: 1.4; }
 
     .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
     button, .btn-link {
-      background: var(--forest); color: var(--text); border: 1px solid #396647;
-      border-radius: 5px; padding: 6px 10px; font-size: 12px; font-weight: 600;
+      background: var(--bg-app); color: var(--ink); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 11px; font-family: var(--sans); font-size: 12px; font-weight: 500;
       cursor: pointer; text-decoration: none; display: inline-flex; align-items: center;
-      justify-content: center; gap: 5px; transition: background 0.15s, border-color 0.15s;
+      justify-content: center; gap: 5px; transition: background 0.12s, border-color 0.12s, color 0.12s;
     }
-    button:hover, .btn-link:hover { background: var(--forest-hover); border-color: var(--mint); }
+    button:hover, .btn-link:hover { background: var(--bg-muted); border-color: #d4d4d8; }
     button.primary {
-      background: linear-gradient(135deg, var(--forest), #1e6b58);
-      border-color: var(--mint); color: #ecfdf5;
+      background: var(--primary); border-color: var(--primary); color: var(--primary-ink);
+      font-weight: 500;
     }
-    button.primary:hover { filter: brightness(1.12); }
-    button.ghost { background: var(--bg-input); border-color: var(--border); color: var(--text-dim); }
-    button.ghost.active { border-color: var(--cyan); color: var(--cyan); background: var(--cyan-soft); }
+    button.primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+    button.ghost { background: var(--bg-app); border-color: var(--border); color: var(--ink-secondary); }
+    button.ghost:hover { background: var(--bg-muted); color: var(--ink); }
+    button.ghost.active {
+      border-color: var(--primary); color: var(--primary-ink); background: var(--primary);
+    }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-sm { padding: 4px 8px; font-size: 11px; }
+    .btn-sm { padding: 4px 9px; font-size: 11.5px; }
 
     /* Param Grid */
     .param-grid {
-      display: grid; grid-template-columns: 1fr 1fr; gap: 7px;
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
       max-height: 270px; overflow-y: auto; padding-right: 3px;
     }
     .param-item label {
       font-family: var(--mono); font-size: 10.5px; white-space: nowrap;
-      overflow: hidden; text-overflow: ellipsis;
+      overflow: hidden; text-overflow: ellipsis; color: var(--ink-secondary);
     }
-    .param-item input { font-family: var(--mono); font-size: 11.5px; padding: 4px 6px; }
+    .param-item input { font-family: var(--mono); font-size: 11.5px; padding: 5px 7px; }
 
-    /* Center Viewport */
+    /* Center Pane: Light Toolbars + Dark Drawing Canvases ONLY */
     .center-pane { background: var(--bg-app); border-right: none; }
     .viewport-toolbar {
-      padding: 6px 10px; background: #0f1815; border-bottom: 1px solid var(--border);
+      padding: 7px 12px; background: var(--bg-app); border-bottom: 1px solid var(--border);
       display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
     }
     .toolbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .slider-wrap { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-dim); }
-    .slider-wrap input[type="range"] { width: 88px; padding: 0; accent-color: var(--mint); }
+    .slider-wrap { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ink-secondary); font-weight: 500; }
+    .slider-wrap input[type="range"] { width: 88px; padding: 0; accent-color: var(--primary); box-shadow: none; }
 
     .center-stage {
       flex: 1; display: grid; grid-template-rows: 1fr 1fr; overflow: hidden; min-height: 0;
@@ -142,67 +167,74 @@
     .center-stage.mode-3d { grid-template-rows: 1fr 0px; }
     .center-stage.mode-2d { grid-template-rows: 0px 1fr; }
 
-    .stage-3d { position: relative; overflow: hidden; background: radial-gradient(circle at center, #14221d 0%, #0a100e 100%); }
+    /* Dark Drawing Canvas 1: 3D WebGL Viewport */
+    .stage-3d { position: relative; overflow: hidden; background: var(--canvas-dark); }
     #three-container { width: 100%; height: 100%; }
     .hud-badge {
       position: absolute; left: 10px; bottom: 10px; z-index: 5;
-      background: rgba(12, 19, 17, 0.88); border: 1px solid var(--border);
-      border-left: 3px solid var(--mint); border-radius: 6px;
+      background: rgba(11, 14, 20, 0.88); border: 1px solid #27272a;
+      border-left: 3px solid #ffffff; border-radius: 6px; color: #f4f4f5;
       padding: 7px 10px; font-family: var(--mono); font-size: 11px;
       max-width: 440px; pointer-events: none;
     }
     .hud-top {
       position: absolute; right: 10px; top: 10px; z-index: 5;
-      background: rgba(12, 19, 17, 0.82); border: 1px solid var(--border);
-      border-radius: 6px; padding: 5px 8px; font-size: 11px; color: var(--text-dim);
+      background: rgba(11, 14, 20, 0.82); border: 1px solid #27272a;
+      border-radius: 6px; padding: 5px 8px; font-size: 11px; color: #a1a1aa;
       pointer-events: none;
     }
 
+    /* Dark Drawing Canvas 2: 2D Engineering Sheet Viewport */
     .stage-2d {
       position: relative; overflow: hidden; border-top: 1px solid var(--border);
-      background: #0d1512; display: flex; flex-direction: column;
+      background: var(--canvas-dark-deep); display: flex; flex-direction: column;
     }
     .sheet-bar {
-      padding: 5px 10px; background: #101a16; border-bottom: 1px solid var(--border);
+      padding: 6px 12px; background: var(--bg-app); border-bottom: 1px solid var(--border);
       display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
     }
     .sheet-canvas {
-      flex: 1; overflow: hidden; position: relative; display: grid; place-items: center; cursor: grab;
+      flex: 1; overflow: hidden; position: relative; display: grid; place-items: center;
+      cursor: grab; background: var(--canvas-dark-deep);
     }
     .sheet-canvas:active { cursor: grabbing; }
+    .sheet-canvas .log-line { color: #a1a1aa; }
     .sheet-canvas img {
       max-width: 96%; max-height: 96%; transform-origin: center center;
-      border: 1px solid var(--border); border-radius: 4px; background: #0f172a;
+      border: 1px solid #27272a; border-radius: 4px; background: var(--canvas-dark-deep);
       user-select: none; -webkit-user-drag: none;
     }
 
     /* Tables & Right Pane */
     table { width: 100%; border-collapse: collapse; font-size: 11px; font-family: var(--mono); }
     th, td {
-      text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--border);
-      vertical-align: top;
+      text-align: left; padding: 6px 7px; border-bottom: 1px solid var(--border);
+      vertical-align: top; color: var(--ink);
     }
-    th { color: var(--cyan); font-weight: 700; background: #101916; position: sticky; top: 0; }
-    .takeoff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    th {
+      color: var(--ink-secondary); font-weight: 600; background: var(--bg-surface);
+      position: sticky; top: 0; border-bottom: 1px solid var(--border);
+    }
+    .takeoff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
     .metric-box {
-      background: var(--bg-input); border: 1px solid var(--border); border-radius: 6px;
-      padding: 6px 8px;
+      background: var(--bg-surface); border: 1px solid var(--border); border-radius: 6px;
+      padding: 7px 9px;
     }
-    .metric-box .k { font-size: 10px; color: var(--text-dim); text-transform: uppercase; }
-    .metric-box .v { font-family: var(--mono); font-size: 13px; font-weight: 700; color: var(--mint); margin-top: 2px; }
+    .metric-box .k { font-size: 10px; font-weight: 600; color: var(--ink-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .metric-box .v { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--ink); margin-top: 2px; }
 
     .ckpt-item {
-      background: var(--bg-input); border: 1px solid var(--border); border-radius: 6px;
-      padding: 7px 9px; display: flex; flex-direction: column; gap: 4px;
+      background: var(--bg-surface); border: 1px solid var(--border); border-radius: 6px;
+      padding: 8px 10px; display: flex; flex-direction: column; gap: 5px;
     }
-    .ckpt-item.active { border-color: var(--mint); }
+    .ckpt-item.active { border-color: var(--border-strong); background: var(--bg-app); }
     .ckpt-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-    .log-line { font-family: var(--mono); font-size: 11px; color: var(--text-dim); }
+    .log-line { font-family: var(--mono); font-size: 11px; color: var(--ink-secondary); }
     .toast {
       position: fixed; right: 16px; bottom: 16px; z-index: 50;
-      background: #14251e; border: 1px solid var(--mint); color: var(--text);
-      padding: 8px 12px; border-radius: 6px; font-size: 12px; display: none;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      background: var(--primary); border: 1px solid var(--primary); color: var(--primary-ink);
+      padding: 8px 13px; border-radius: 6px; font-size: 12px; font-weight: 500; display: none;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
     }
   </style>
   <script type="importmap">
@@ -256,9 +288,9 @@
           <div class="btn-row">
             <button id="btn-parse-ir" class="primary">Parse Sketch / Brief (IR)</button>
           </div>
-          <div id="ir-gate" style="display:none; flex-direction:column; gap:6px; border-top:1px solid var(--border); padding-top:7px;">
-            <div id="ir-resolved-banner" class="log-line" style="display:none; color:var(--mint); background:var(--mint-soft); border:1px solid var(--mint); border-radius:4px; padding:5px 7px;"></div>
-            <div id="ir-image-badge" class="log-line" style="display:none; color:var(--cyan);"></div>
+          <div id="ir-gate" style="display:none; flex-direction:column; gap:6px; border-top:1px solid var(--border); padding-top:8px;">
+            <div id="ir-resolved-banner" class="log-line" style="display:none; color:var(--ink); background:var(--bg-muted); border:1px solid var(--border-strong); border-radius:6px; padding:6px 8px; font-weight:500;"></div>
+            <div id="ir-image-badge" class="log-line" style="display:none; color:var(--ink); font-weight:500;"></div>
             <div id="ir-summary" class="log-line"></div>
             <div id="ir-missing-fields" style="display:flex; flex-direction:column; gap:5px;"></div>
             <button id="btn-compile-ir" class="btn-sm">Apply Confirmed Values &rarr; Params</button>
@@ -278,7 +310,7 @@
         <div class="card">
           <div class="card-title">
             <span>SI Metric Parameters</span>
-            <span id="param-count" style="color:var(--text-dim); font-weight:500;">0 keys</span>
+            <span id="param-count" style="color:var(--ink-muted); font-weight:500;">0 keys</span>
           </div>
           <div id="param-grid" class="param-grid"></div>
           <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; align-items:end; border-top:1px solid var(--border); padding-top:8px;">
@@ -342,7 +374,7 @@
         <div class="stage-2d">
           <div class="sheet-bar">
             <div class="toolbar-group">
-              <strong style="font-size:11px; color:var(--mint);">2D ENGINEERING SHEET (mm)</strong>
+              <strong style="font-size:11px; color:var(--ink); letter-spacing:0.04em;">2D ENGINEERING SHEET (mm)</strong>
               <button id="btn-zoom-in" class="ghost btn-sm">+</button>
               <button id="btn-zoom-out" class="ghost btn-sm">&minus;</button>
               <button id="btn-zoom-reset" class="ghost btn-sm">Reset</button>
@@ -560,7 +592,7 @@
       const sz = d.bounds_mm.size;
       $("selection-hud").innerHTML =
         `<strong>${d.prim_path}</strong><br/>` +
-        `Category: <span style="color:var(--mint)">${d.category}</span> | ` +
+        `Category: <span style="color:#ffffff; font-weight:600;">${d.category}</span> | ` +
         `Size: ${sz[0]} &times; ${sz[1]} &times; ${sz[2]} mm | ` +
         `${d.measure_unit === "m3" ? "Vol" : "Len"}: ${d.volume_m3_or_length_mm} ${d.measure_unit}`;
     });
@@ -687,8 +719,9 @@
         const wrap = document.createElement("div");
         wrap.className = "param-item";
         const lbl = document.createElement("label");
-        lbl.textContent = k;
-        lbl.title = k;
+        const displayLabel = k === "menber_mark" ? "member_mark" : k;
+        lbl.textContent = displayLabel;
+        lbl.title = displayLabel;
         const inp = document.createElement("input");
         inp.value = String(val);
         inp.type = typeof val === "number" ? "number" : "text";
@@ -813,7 +846,8 @@
       (ir.ambiguities || []).forEach((a) => {
         const div = document.createElement("div");
         div.className = "log-line";
-        div.style.color = "var(--amber)";
+        div.style.color = "var(--ink)";
+        div.style.fontWeight = "600";
         div.textContent = `Ambiguity: ${a}`;
         mf.appendChild(div);
       });
@@ -929,11 +963,11 @@
         ...warns.map((w) => ({ ...w, sev: "WARN" })),
       ];
       if (!allFindings.length) {
-        rtb.innerHTML = `<tr><td colspan="3" style="color:var(--mint);">All applicable metric rules PASSED.</td></tr>`;
+        rtb.innerHTML = `<tr><td colspan="3" style="color:var(--ink); font-weight:600;">All applicable metric rules PASSED.</td></tr>`;
       } else {
         allFindings.forEach((f) => {
           const tr = document.createElement("tr");
-          tr.innerHTML = `<td>${f.rule_id}</td><td style="color:var(--amber)">${f.sev}</td><td>${f.detail || f.formula_or_threshold || ""}<br/><span style="color:var(--text-dim)">${f.repair_hint || ""}</span></td>`;
+          tr.innerHTML = `<td>${f.rule_id}</td><td style="color:var(--ink); font-weight:600;">${f.sev}</td><td>${f.detail || f.formula_or_threshold || ""}<br/><span style="color:var(--ink-secondary)">${f.repair_hint || ""}</span></td>`;
           rtb.appendChild(tr);
         });
       }
