@@ -28,6 +28,26 @@ def test_ui_index_returns_workbench_html() -> None:
     assert "Build &amp; Self-Repair" in res.text
 
 
+def test_ui_human_labels_and_tooltips_preserve_raw_keys() -> None:
+    res = client.get("/")
+    assert res.status_code == 200
+    html = res.text
+    assert "PARAM_META" in html
+    assert "humanizeParamKey" in html
+    assert 'role="tooltip"' in html
+    assert "dataset.paramKey" in html
+    for label in (
+        "Stem Base Thickness",
+        "Toe Width",
+        "Heel Width",
+        "Base Slab Thickness",
+        "Primary Stem Bar Dia (S1)",
+        "Concrete Strength (fck)",
+        "Allowable Bearing Pressure",
+    ):
+        assert label in html
+
+
 def test_ui_recipes_lists_all_six_metric_presets() -> None:
     res = client.get("/api/recipes")
     assert res.status_code == 200

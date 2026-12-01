@@ -143,13 +143,50 @@
     /* Param Grid */
     .param-grid {
       display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
-      max-height: 270px; overflow-y: auto; padding-right: 3px;
+      max-height: 290px; overflow-y: auto; padding-right: 3px;
     }
-    .param-item label {
-      font-family: var(--mono); font-size: 10.5px; white-space: nowrap;
-      overflow: hidden; text-overflow: ellipsis; color: var(--ink-secondary);
+    .param-item { display: flex; flex-direction: column; gap: 3px; }
+    .param-label-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 4px;
+      font-size: 11px; font-weight: 500; color: var(--ink-secondary);
+      cursor: help; outline: none; border-radius: 4px; padding: 1px 2px;
+    }
+    .param-label-row:hover, .param-label-row:focus-visible {
+      color: var(--ink); background: var(--bg-muted);
+    }
+    .param-label-text {
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-family: var(--sans); font-size: 11px; font-weight: 500;
+    }
+    .param-label-meta { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; }
+    .unit-pill {
+      font-family: var(--mono); font-size: 9.5px; font-weight: 600;
+      padding: 1px 5px; border-radius: 9999px;
+      background: var(--bg-muted); color: var(--ink-secondary); border: 1px solid var(--border);
+    }
+    .info-icon {
+      font-size: 10.5px; color: var(--ink-muted); line-height: 1; font-style: normal;
+    }
+    .param-label-row:hover .info-icon, .param-label-row:focus-visible .info-icon {
+      color: var(--ink);
     }
     .param-item input { font-family: var(--mono); font-size: 11.5px; padding: 5px 7px; }
+
+    /* shadcn/ui Tooltip */
+    .param-tooltip {
+      position: fixed; z-index: 100; display: none; pointer-events: none;
+      max-width: 288px; background: var(--primary); color: var(--primary-ink);
+      border: 1px solid var(--border-strong); border-radius: 6px;
+      padding: 8px 10px; font-family: var(--sans); font-size: 11.5px; line-height: 1.4;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
+    }
+    .param-tooltip-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      font-weight: 600; font-size: 12px; margin-bottom: 2px;
+    }
+    .param-tooltip-key {
+      font-family: var(--mono); font-size: 10px; color: #a1a1aa; margin-bottom: 4px;
+    }
 
     /* Center Pane: Light Toolbars + Dark Drawing Canvases ONLY */
     .center-pane { background: var(--bg-app); border-right: none; }
@@ -453,6 +490,7 @@
   </main>
 
   <div id="toast" class="toast"></div>
+  <div id="param-tooltip" role="tooltip" class="param-tooltip"></div>
 
   <script type="module">
     import * as THREE from "three";
@@ -709,6 +747,196 @@
     window.addEventListener("mousemove", (e) => { if (!state.pan2d.dragging) return; state.pan2d.x = e.clientX - state.pan2d.sx; state.pan2d.y = e.clientY - state.pan2d.sy; update2DTransform(); });
     window.addEventListener("mouseup", () => { state.pan2d.dragging = false; });
 
+    const PARAM_META = {
+      member_mark: { label: "Member Mark", unit: "id", tip: "Unique structural member tag (e.g. PF-10, B-04, C-01) shown on 2D plans and Bar Bending Schedules." },
+      pad_width_mm: { label: "Pad Width (B)", unit: "mm", tip: "Footing plan dimension along X. Sized per EN 1997-1 §6.5 so gross bearing pressure <= q_allow." },
+      pad_length_mm: { label: "Pad Length (L)", unit: "mm", tip: "Footing plan dimension along Y. Sized per EN 1997-1 §6.5 to limit soil bearing pressure." },
+      pad_depth_mm: { label: "Pad Depth (h)", unit: "mm", tip: "Overall structural footing thickness. Governs punching/one-way shear (KS EN 1992-1-1 §6.4) and dowel embedment." },
+      blinding_thickness_mm: { label: "Blinding Thickness", unit: "mm", tip: "15 MPa lean concrete blinding layer below pad soffit (typically 50 mm) providing a clean level casting base." },
+      blinding_projection_mm: { label: "Blinding Projection", unit: "mm", tip: "Horizontal projection of lean blinding beyond the structural pad footprint (typically 50 mm)." },
+      col_width_mm: { label: "Column Stub Width", unit: "mm", tip: "Supporting column/pedestal width along X; defines critical punching perimeter at 2d (EN 1992-1-1)." },
+      col_length_mm: { label: "Column Stub Length", unit: "mm", tip: "Supporting column/pedestal length along Y; governs partially loaded bearing area (EN 1992-1-1 §6.7)." },
+      col_stub_height_mm: { label: "Column Stub Height", unit: "mm", tip: "Height of starter column stub cast above the pad top face." },
+      eccentricity_x_mm: { label: "Eccentricity X", unit: "mm", tip: "Column centroid offset from pad centroid along X." },
+      eccentricity_y_mm: { label: "Eccentricity Y", unit: "mm", tip: "Column centroid offset from pad centroid along Y." },
+      pad_cover_mm: { label: "Pad Earth Cover", unit: "mm", tip: "Nominal cover to bottom mat bars. Minimum 75 mm cast against earth or 50 mm on blinding (KS EN 1992-1-1 §4.4.1)." },
+      col_cover_mm: { label: "Stub Link Cover", unit: "mm", tip: "Nominal concrete cover to outer column stub links (minimum 40 mm for exposed XC3/XC4)." },
+      mat_bar_dia_mm: { label: "Mat Bar Diameter", unit: "mm", tip: "Nominal diameter of bottom orthogonal pad reinforcement (B1, B2) per BS 8666." },
+      mat_spacing_mm: { label: "Mat Bar Spacing", unit: "mm", tip: "Target center-to-center spacing of bottom mat bars; maximum <= min(3h, 450 mm) per EN 1992-1-1 §9.3.1.1." },
+      dowel_count: { label: "Starter Dowel Count", unit: "count", tip: "Number of vertical column starter dowels (D1) anchored on the footing mat." },
+      dowel_dia_mm: { label: "Dowel Diameter", unit: "mm", tip: "Nominal diameter of starter dowels; sets required compression embedment and lap length l_0." },
+      dowel_top_proj_mm: { label: "Dowel Lap Projection", unit: "mm", tip: "Dowel projection above column stub top for compression lap splice (KS EN 1992-1-1 §8.7.3)." },
+      link_dia_mm: { label: "Link Diameter", unit: "mm", tip: "Nominal diameter of transverse shear stirrups or column starter links (BS 8666)." },
+      link_spacing_mm: { label: "Link Spacing", unit: "mm", tip: "Center-to-center vertical spacing of starter column links." },
+      fc_pad_mpa: { label: "Pad Concrete (fck)", unit: "MPa", tip: "Characteristic cylinder compressive strength of pad concrete (gamma_c = 1.50 per Kenya NA)." },
+      fc_col_mpa: { label: "Column Concrete (fck)", unit: "MPa", tip: "Characteristic cylinder compressive strength of column concrete (typically 30 MPa)." },
+      fc_mpa: { label: "Concrete Strength (fck)", unit: "MPa", tip: "Characteristic cylinder compressive strength f_ck (gamma_c = 1.50 per KS EN 1992-1-1)." },
+      fy_mpa: { label: "Steel Yield (fyk)", unit: "MPa", tip: "Characteristic yield strength f_yk of deformed reinforcement (gamma_s = 1.15 per KS EN 1992-1-1)." },
+      q_allow_kpa: { label: "Allowable Bearing Pressure", unit: "kPa", tip: "Presumed/geotechnical allowable soil bearing pressure q_allow under SLS loads (EN 1997-1 §6.5)." },
+      P_dead_kn: { label: "Permanent Axial Load (Gk)", unit: "kN", tip: "Unfactored characteristic permanent/dead axial load G_k (ULS factor 1.35 per EN 1990)." },
+      P_live_kn: { label: "Imposed Axial Load (Qk)", unit: "kN", tip: "Unfactored characteristic variable/live axial load Q_k (ULS factor 1.50 per EN 1990)." },
+      clear_span_mm: { label: "Clear Span", unit: "mm", tip: "Clear distance between support inner faces (or clear roof truss span)." },
+      support_width_left_mm: { label: "Left Support Width", unit: "mm", tip: "Width of left bearing support; must accommodate end anchorage l_bd (KS EN 1992-1-1 §9.2.1.4)." },
+      support_width_right_mm: { label: "Right Support Width", unit: "mm", tip: "Width of right bearing support; must accommodate end anchorage l_bd." },
+      width_mm: { label: "Section Width (b)", unit: "mm", tip: "Web/column width b. Governs clear bar spacing >= max(phi, d_g + 5, 25 mm) per EN 1992-1-1 §8.2." },
+      depth_mm: { label: "Section Depth (h)", unit: "mm", tip: "Overall member depth h. Governs effective depth d and shear link spacing limits." },
+      flange_type: { label: "Flange Profile", unit: "enum", tip: "Beam cross-section class: RECT, T_BEAM, or L_BEAM." },
+      flange_width_mm: { label: "Effective Flange Width", unit: "mm", tip: "Total effective top slab flange width b_eff for T/L-beams (0 for rectangular)." },
+      flange_thick_mm: { label: "Flange Thickness", unit: "mm", tip: "Top slab flange thickness h_f for T/L-beams." },
+      cover_mm: { label: "Nominal Cover (cnom)", unit: "mm", tip: "Nominal concrete cover to outer stirrup/tie surface (min 40 mm exposed XC3/XC4 per EN 1992-1-1 Table 4.4N)." },
+      end_condition: { label: "End Support Condition", unit: "enum", tip: "Support continuity: SIMPLY_SUPPORTED or CONTINUOUS." },
+      bot_bar_count: { label: "Bottom Bar Count", unit: "count", tip: "Number of primary tension bars (B1) at beam soffit." },
+      bot_bar_dia_mm: { label: "Bottom Bar Diameter", unit: "mm", tip: "Nominal diameter of bottom main tension bars (B1)." },
+      top_bar_count: { label: "Top Bar Count", unit: "count", tip: "Number of top hanger or hogging bars (T1)." },
+      top_bar_dia_mm: { label: "Top Bar Diameter", unit: "mm", tip: "Nominal diameter of top longitudinal bars (T1)." },
+      link_end_zone_mm: { label: "High-Shear End Zone", unit: "mm", tip: "Length of end confinement/shear zone L_z1 at each support (0 or >= 2h)." },
+      link_end_spacing_mm: { label: "End-Zone Link Spacing", unit: "mm", tip: "Target stirrup spacing in end high-shear zones." },
+      link_mid_spacing_mm: { label: "Mid-Span Link Spacing", unit: "mm", tip: "Target stirrup spacing in mid-span; <= 0.75d and 300 mm (EN 1992-1-1 §9.2.2)." },
+      shape_type: { label: "Column Shape", unit: "enum", tip: "Column cross-section geometry: RECT or CIRCULAR_SPIRAL." },
+      clear_height_mm: { label: "Clear Column Height", unit: "mm", tip: "Clear storey height between floor slab and soffit above." },
+      junction_depth_mm: { label: "Joint Core Depth", unit: "mm", tip: "Intersecting beam/slab depth at top of column." },
+      vert_bar_count: { label: "Vertical Bar Count", unit: "count", tip: "Number of longitudinal bars (V1); min 4 rectangular / 6 circular, 0.01 <= rho <= 0.04 (EN 1992-1-1 §9.5.2)." },
+      vert_bar_dia_mm: { label: "Vertical Bar Diameter", unit: "mm", tip: "Nominal diameter of vertical column bars (V1)." },
+      splice_mode: { label: "Top Splice Mode", unit: "enum", tip: "Top bar splice detail: STRAIGHT_LAP, CRANK (slope <= 1:6), or DOWEL." },
+      crank_offset_mm: { label: "Crank Offset", unit: "mm", tip: "Horizontal offset at column lift transition (< 75 mm for cranked bars; >= 75 mm requires dowels)." },
+      lap_projection_mm: { label: "Top Lap Projection", unit: "mm", tip: "Vertical starter projection above column top >= compression lap l_0 (EN 1992-1-1 §8.7.3)." },
+      confinement_len_mm: { label: "Confinement Zone Length", unit: "mm", tip: "End confinement height l_o >= max(h, H_clr/6, 450 mm) per EN 1992-1-1 / EN 1998-1." },
+      tie_dia_mm: { label: "Tie Diameter", unit: "mm", tip: "Nominal diameter of peripheral column links (L1) and crossties (L2)." },
+      tie_conf_spacing_mm: { label: "Confined Tie Spacing", unit: "mm", tip: "Tie spacing inside top/bottom confinement zones l_o." },
+      tie_mid_spacing_mm: { label: "Mid-Height Tie Spacing", unit: "mm", tip: "Ordinary tie spacing in central shaft <= min(20*phi_vert, b_min, 400 mm) (EN 1992-1-1 §9.5.3)." },
+      has_crossties: { label: "Interior Crossties (L2)", unit: "bool", tip: "Enable intermediate crossties so every bar is within 150 mm of a laterally restrained corner (EN 1992-1-1 §9.5.3)." },
+      length_x_mm: { label: "Slab Span X", unit: "mm", tip: "Slab panel length along X." },
+      length_y_mm: { label: "Slab Span Y", unit: "mm", tip: "Slab panel length along Y." },
+      thickness_mm: { label: "Slab Thickness (h)", unit: "mm", tip: "Overall slab depth; checked for span-to-depth deflection control (EN 1992-1-1 §7.4)." },
+      support_edge_width_mm: { label: "Edge Support Width", unit: "mm", tip: "Bearing width of perimeter supporting beams/walls." },
+      cover_top_mm: { label: "Top Cover", unit: "mm", tip: "Nominal cover to top anti-crack reinforcement (>= 20 mm XC1; 25 mm default)." },
+      cover_bot_mm: { label: "Bottom Cover", unit: "mm", tip: "Nominal cover to bottom main slab bars (>= 20 mm XC1; 25 mm default)." },
+      first_bar_edge_offset_mm: { label: "First Bar Edge Offset", unit: "mm", tip: "Clear edge distance to first slab bar centerline (typically 50 mm)." },
+      b1_dia_mm: { label: "Bottom Main Bar Dia (B1)", unit: "mm", tip: "Diameter of bottom short-span primary flexural bars." },
+      b1_spacing_mm: { label: "Bottom Main Spacing (B1)", unit: "mm", tip: "Spacing of B1 bars <= min(2h, 300 mm) per EN 1992-1-1 §9.3.1.1." },
+      b2_dia_mm: { label: "Distribution Bar Dia (B2)", unit: "mm", tip: "Diameter of bottom long-span secondary/distribution bars." },
+      b2_spacing_mm: { label: "Distribution Spacing (B2)", unit: "mm", tip: "Spacing of B2 bars <= min(3h, 450 mm) per EN 1992-1-1 §9.3.1.1." },
+      has_top_strips: { label: "Top Edge Strips (T1)", unit: "bool", tip: "Include perimeter top anti-crack reinforcement strips." },
+      t1_dia_mm: { label: "Top Strip Bar Dia (T1)", unit: "mm", tip: "Diameter of top edge anti-crack bars." },
+      t1_spacing_mm: { label: "Top Strip Spacing (T1)", unit: "mm", tip: "Spacing of top edge strips <= min(3h, 450 mm)." },
+      t1_extension_ratio: { label: "Top Strip Span Ratio", unit: "ratio", tip: "Top strip projection ratio into slab panel (typically 0.25 of short span)." },
+      chair_max_grid_mm: { label: "Support Chair Grid", unit: "mm", tip: "Maximum grid spacing for top-steel bar chairs (900-1200 mm)." },
+      wall_length_mm: { label: "Wall Run Length", unit: "mm", tip: "Longitudinal length of cantilever retaining wall segment along Y." },
+      stem_height_mm: { label: "Stem Height (Hs)", unit: "mm", tip: "Vertical height of retaining wall stem above base slab top." },
+      stem_top_thick_mm: { label: "Stem Top Thickness", unit: "mm", tip: "Wall thickness at stem crest (>= 200 mm)." },
+      stem_base_thick_mm: { label: "Stem Base Thickness", unit: "mm", tip: "Wall thickness at stem-base junction (>= stem top thickness)." },
+      toe_width_mm: { label: "Toe Width", unit: "mm", tip: "Front base projection beyond stem face; reduces peak toe bearing pressure (EN 1997-1)." },
+      heel_width_mm: { label: "Heel Width", unit: "mm", tip: "Rear base projection into backfill; mobilizes stabilizing soil weight against overturning and sliding." },
+      base_thick_mm: { label: "Base Slab Thickness", unit: "mm", tip: "Thickness of retaining wall footing base slab." },
+      shear_key_width_mm: { label: "Shear Key Width", unit: "mm", tip: "Width of optional concrete shear key below base soffit." },
+      shear_key_depth_mm: { label: "Shear Key Depth", unit: "mm", tip: "Depth of shear key (>= 300 mm when active) to mobilize passive resistance for FoS_SL >= 1.50 (EN 1997-1)." },
+      blinding_thick_mm: { label: "Blinding Thickness", unit: "mm", tip: "15 MPa lean concrete blinding depth beneath wall base." },
+      blinding_proj_mm: { label: "Blinding Projection", unit: "mm", tip: "Horizontal projection of blinding beyond toe and heel edges." },
+      cover_earth_mm: { label: "Earth-Face Cover", unit: "mm", tip: "Nominal cover on earth-contact faces (rear stem, base soffit, key; min 75 mm per EN 1992-1-1 §4.4.1)." },
+      cover_exposed_mm: { label: "Exposed-Face Cover", unit: "mm", tip: "Nominal cover on exposed front stem and toe top (min 40 mm XC3/XC4)." },
+      s1_dia_mm: { label: "Primary Stem Bar Dia (S1)", unit: "mm", tip: "Diameter of main rear-face vertical flexural bars in retaining wall stem." },
+      s1_spacing_mm: { label: "Primary Stem Spacing (S1)", unit: "mm", tip: "Spacing of S1 stem bars <= min(3h, 450 mm)." },
+      dist_dia_mm: { label: "Distribution Bar Dia", unit: "mm", tip: "Diameter of horizontal distribution/shrinkage bars." },
+      dist_spacing_mm: { label: "Distribution Spacing", unit: "mm", tip: "Spacing of horizontal distribution bars." },
+      gamma_soil_kn_m3: { label: "Soil Unit Weight", unit: "kN/m³", tip: "Bulk unit weight of retained backfill soil (typically 18-20 kN/m³ per EN 1997-1)." },
+      phi_deg: { label: "Friction Angle (φ')", unit: "deg", tip: "Effective angle of internal friction of retained soil (determines K_a = tan²(45° - φ'/2))." },
+      q_surcharge_kpa: { label: "Backfill Surcharge", unit: "kPa", tip: "Uniform vertical surcharge load behind retaining wall." },
+      mu_base_friction: { label: "Base Friction Coeff (μ)", unit: "ratio", tip: "Soil-concrete base sliding friction coefficient (<= tan φ')." },
+      story_height_mm: { label: "Storey Height", unit: "mm", tip: "Clear floor-to-beam soffit height of building frame." },
+      wall_thickness_mm: { label: "Masonry Wall Thickness", unit: "mm", tip: "Infill/load-bearing masonry wall thickness." },
+      door_width_mm: { label: "Door Opening Width", unit: "mm", tip: "Standard door opening width for lintel sizing." },
+      window_width_mm: { label: "Window Opening Width", unit: "mm", tip: "Standard window opening width for lintel sizing." },
+      lintel_bearing_mm: { label: "Lintel End Bearing", unit: "mm", tip: "Minimum masonry bearing length at each end of lintel." },
+      roof_type: { label: "Roof Geometry", unit: "enum", tip: "Roof framing configuration: GABLE, HIP, or MONO." },
+      pitch_deg: { label: "Roof Pitch", unit: "deg", tip: "Roof slope angle in degrees." },
+      eaves_overhang_mm: { label: "Eaves Overhang", unit: "mm", tip: "Horizontal roof overhang beyond outer wall/ring-beam line." },
+      overhang_offset_mm: { label: "Ridge Offset", unit: "mm", tip: "Optional asymmetric ridge offset from span centerline." },
+      truss_spacing_mm: { label: "Truss Spacing", unit: "mm", tip: "Center-to-center spacing of roof trusses along building length." },
+      purlin_spacing_mm: { label: "Purlin Spacing", unit: "mm", tip: "Center-to-center spacing of roof purlins along rafter slope." },
+      wall_plate_mm: { label: "Wall Plate Section", unit: "mm", tip: "Timber/steel wall plate section (width x depth in mm)." },
+      ridge_board_mm: { label: "Ridge Board Section", unit: "mm", tip: "Timber/steel ridge board section (width x depth in mm)." },
+      anchor_bolt_dia_mm: { label: "Anchor Bolt Diameter", unit: "mm", tip: "Holding-down bolt diameter anchoring wall plate to RC ring beam." },
+      anchor_spacing_mm: { label: "Anchor Bolt Spacing", unit: "mm", tip: "Center-to-center spacing of holding-down anchor bolts." },
+    };
+
+    function humanizeParamKey(rawKey) {
+      const k = rawKey === "menber_mark" ? "member_mark" : rawKey;
+      let unit = "val";
+      let base = k;
+      if (k.endsWith("_kn_m3")) { unit = "kN/m³"; base = k.slice(0, -6); }
+      else if (k.endsWith("_mm")) { unit = "mm"; base = k.slice(0, -3); }
+      else if (k.endsWith("_mpa")) { unit = "MPa"; base = k.slice(0, -4); }
+      else if (k.endsWith("_kpa")) { unit = "kPa"; base = k.slice(0, -4); }
+      else if (k.endsWith("_kn")) { unit = "kN"; base = k.slice(0, -3); }
+      else if (k.endsWith("_deg")) { unit = "deg"; base = k.slice(0, -4); }
+      else if (k.endsWith("_ratio")) { unit = "ratio"; base = k.slice(0, -6); }
+      else if (k.includes("count")) { unit = "count"; }
+      const words = base.split("_").map((w) => {
+        const rep = {
+          thick: "Thickness", proj: "Projection", spc: "Spacing", dia: "Diameter",
+          conf: "Confinement", col: "Column", bot: "Bottom", vert: "Vertical",
+          dist: "Distribution", clr: "Clear", len: "Length", min: "Minimum",
+          max: "Maximum", fc: "Concrete (fck)", fy: "Steel (fyk)",
+        }[w.toLowerCase()];
+        return rep || (w.charAt(0).toUpperCase() + w.slice(1));
+      });
+      return { label: words.join(" "), unit, tip: `SI metric parameter (${unit}) for ${words.join(" ").toLowerCase()} per KS EN 1992-1-1 / Kenya Building Code 2024.` };
+    }
+
+    function getParamMeta(rawKey) {
+      const norm = rawKey === "menber_mark" ? "member_mark" : rawKey;
+      return PARAM_META[norm] || humanizeParamKey(norm);
+    }
+
+    const tooltipEl = $("param-tooltip");
+    function showParamTooltip(targetEl, rawKey) {
+      const meta = getParamMeta(rawKey);
+      tooltipEl.innerHTML = `
+        <div class="param-tooltip-head">
+          <span>${meta.label}</span>
+          <span class="unit-pill" style="background:#27272a; color:#f4f4f5; border-color:#3f3f46;">${meta.unit}</span>
+        </div>
+        <div class="param-tooltip-key">Key: ${rawKey}</div>
+        <div>${meta.tip}</div>
+      `;
+      tooltipEl.style.display = "block";
+      const r = targetEl.getBoundingClientRect();
+      const tw = tooltipEl.offsetWidth || 260;
+      const th = tooltipEl.offsetHeight || 80;
+      const left = Math.max(10, Math.min(r.left, 346 - tw));
+      let top = r.bottom + 6;
+      if (top + th > window.innerHeight - 10) {
+        top = Math.max(10, r.top - th - 6);
+      }
+      tooltipEl.style.left = `${left}px`;
+      tooltipEl.style.top = `${top}px`;
+    }
+    function hideParamTooltip() {
+      tooltipEl.style.display = "none";
+    }
+    document.querySelectorAll(".pane-scroll, .param-grid").forEach((el) => {
+      el.addEventListener("scroll", hideParamTooltip, { passive: true });
+    });
+
+    function buildParamLabelRow(rawKey) {
+      const meta = getParamMeta(rawKey);
+      const row = document.createElement("div");
+      row.className = "param-label-row";
+      row.tabIndex = 0;
+      row.innerHTML = `
+        <span class="param-label-text">${meta.label}</span>
+        <span class="param-label-meta">
+          <span class="unit-pill">${meta.unit}</span>
+          <i class="info-icon" aria-label="Parameter info">&#9432;</i>
+        </span>
+      `;
+      row.addEventListener("mouseenter", () => showParamTooltip(row, rawKey));
+      row.addEventListener("mouseleave", hideParamTooltip);
+      row.addEventListener("focus", () => showParamTooltip(row, rawKey));
+      row.addEventListener("blur", hideParamTooltip);
+      return row;
+    }
+
     function renderParamInputs(params) {
       state.params = structuredClone(params);
       const gridEl = $("param-grid");
@@ -720,11 +948,9 @@
         if (typeof val === "object" && val !== null) return;
         const wrap = document.createElement("div");
         wrap.className = "param-item";
-        const lbl = document.createElement("label");
-        const displayLabel = k === "menber_mark" ? "member_mark" : k;
-        lbl.textContent = displayLabel;
-        lbl.title = displayLabel;
+        const labelRow = buildParamLabelRow(k);
         const inp = document.createElement("input");
+        inp.dataset.paramKey = k;
         inp.value = String(val);
         inp.type = typeof val === "number" ? "number" : "text";
         if (typeof val === "number") inp.step = "any";
@@ -736,7 +962,7 @@
           else if (typeof val === "number") state.params[k] = Number(inp.value);
           else state.params[k] = inp.value;
         });
-        wrap.appendChild(lbl);
+        wrap.appendChild(labelRow);
         wrap.appendChild(inp);
         gridEl.appendChild(wrap);
       });
@@ -855,7 +1081,14 @@
       });
       (ir.missing_params || []).forEach((p) => {
         const row = document.createElement("div");
-        row.innerHTML = `<label>${p} (confirm SI metric)</label><input data-ir-param="${p}" type="number" step="any" placeholder="Leave blank for default" />`;
+        row.className = "param-item";
+        row.appendChild(buildParamLabelRow(p));
+        const inp = document.createElement("input");
+        inp.dataset.irParam = p;
+        inp.type = "number";
+        inp.step = "any";
+        inp.placeholder = "Leave blank for default";
+        row.appendChild(inp);
         mf.appendChild(row);
       });
 
