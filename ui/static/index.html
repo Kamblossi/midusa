@@ -968,11 +968,12 @@
         ...warns.map((w) => ({ ...w, sev: "WARN" })),
       ];
       if (!allFindings.length) {
-        rtb.innerHTML = `<tr><td colspan="3" style="color:var(--ink); font-weight:600;">All applicable metric rules PASSED.</td></tr>`;
+        rtb.innerHTML = `<tr><td colspan="3" style="color:var(--ink); font-weight:600;">All applicable Kenya Building Code 2024 / KS EN 1992-1-1 / EN 1997-1 rules PASSED.</td></tr>`;
       } else {
         allFindings.forEach((f) => {
           const tr = document.createElement("tr");
-          tr.innerHTML = `<td>${f.rule_id}</td><td style="color:var(--ink); font-weight:600;">${f.sev}</td><td>${f.detail || f.formula_or_threshold || ""}<br/><span style="color:var(--ink-secondary)">${f.repair_hint || ""}</span></td>`;
+          const cref = f.code_ref ? `<div style="margin-top:3px;"><span class="pill" style="font-size:9.5px; padding:1px 6px;">${f.code_ref}</span></div>` : "";
+          tr.innerHTML = `<td><strong>${f.rule_id}</strong>${cref}</td><td style="color:var(--ink); font-weight:600;">${f.sev}</td><td>${f.detail || f.formula_or_threshold || ""}<br/><span style="color:var(--ink-secondary)">${f.repair_hint || ""}</span></td>`;
           rtb.appendChild(tr);
         });
       }
@@ -1006,14 +1007,37 @@
       (data.history || []).forEach((h) => {
         const div = document.createElement("div");
         div.className = `ckpt-item ${h.checkpoint === state.activeCheckpoint ? "active" : ""}`;
-        const repairs = (h.applied_repairs || []).length ? `Repairs: ${h.applied_repairs.join("; ")}` : "No repairs needed / terminal";
+        const explanations = h.correction_explanations || [];
+        let reasoningHtml = "";
+        if (explanations.length) {
+          reasoningHtml = explanations
+            .map(
+              (ex) => `
+              <div style="background:var(--bg-muted); border:1px solid var(--border); border-radius:6px; padding:6px 8px; margin-top:4px; display:flex; flex-direction:column; gap:3px;">
+                <div style="display:flex; flex-wrap:wrap; align-items:center; gap:5px;">
+                  <span class="pill pass" style="font-size:10px; padding:1px 6px;">${ex.rule_id}</span>
+                  <span class="pill" style="font-size:10px; padding:1px 6px;">${ex.code_reference}</span>
+                </div>
+                <div style="font-family:var(--mono); font-size:11px; font-weight:600; color:var(--ink);">
+                  ${ex.param_changed}: ${ex.before_value} &rarr; ${ex.after_value}
+                </div>
+                <div style="font-size:11px; color:var(--ink-secondary); line-height:1.35;">
+                  ${ex.reasoning}
+                </div>
+              </div>`
+            )
+            .join("");
+        } else {
+          const repairs = (h.applied_repairs || []).length ? `Repairs: ${h.applied_repairs.join("; ")}` : "No repairs needed / terminal";
+          reasoningHtml = `<div class="log-line">${repairs}</div>`;
+        }
         div.innerHTML = `
           <div class="ckpt-head">
             <span><strong>v${h.checkpoint}</strong> (attempt ${h.attempt})</span>
             <span class="pill ${h.status === "PASS" ? "pass" : "warn"}">${h.status}</span>
           </div>
-          <div class="log-line">${repairs}</div>
-          <div class="btn-row">
+          ${reasoningHtml}
+          <div class="btn-row" style="margin-top:2px;">
             <button class="ghost btn-sm" data-restore="${h.checkpoint}">Restore v${h.checkpoint}</button>
           </div>
         `;

@@ -180,6 +180,7 @@ def evaluate_rules(
             entry = {
                 "rule_id": rid,
                 "category": rule["category"],
+                "code_ref": rule.get("code_ref", ""),
                 "severity": rule["severity"],
                 "detail": detail,
                 "repair_hint": rule["repair_hint"],

@@ -202,3 +202,33 @@ def test_verify_kenya_codes_online_and_offline_cache_fallback(tmp_path: Path) ->
     assert offline["source_status"] == "cached_offline"
     assert offline["verified_at_utc"] == online["verified_at_utc"]
     assert offline["jurisdiction"] == "Kenya"
+
+
+def test_pf10_brief_self_repairs_to_pass_with_code_reasoning(tmp_path: Path) -> None:
+    brief = (
+        "PF-10: 1400 mm x 1400 mm plan by 400 mm deep with 50 mm blinding, "
+        "bottom reinforcement T16 at 150 mm spacing both ways, column 300 x 300 mm, "
+        "axial load 420 kN, allowable bearing pressure 150 kPa, fc 25 MPa, fy 460 MPa"
+    )
+    ir = parse_sketch_brief(brief)
+    params = compile_ir_to_params(ir, fill_defaults=True)
+
+    prov = run_bounded_repair(
+        recipe_name="rc_pad_footing",
+        initial_params=params,
+        workspace_root=tmp_path / "pf10_repair",
+        max_retries=3,
+        sketch_ir=ir,
+    )
+    assert prov["final_status"] == "PASS"
+    assert prov["attempts_used"] >= 1
+    first_step = prov["history"][0]
+    assert first_step["status"] == "FAIL"
+    explanations = first_step["correction_explanations"]
+    assert len(explanations) >= 1
+    for ex in explanations:
+        assert ex["rule_id"]
+        assert "Kenya" in ex["code_reference"] or "EN " in ex["code_reference"]
+        assert ex["before_value"]
+        assert ex["after_value"]
+        assert ex["reasoning"]

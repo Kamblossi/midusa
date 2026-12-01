@@ -228,3 +228,44 @@ def test_ui_codes_status_and_verify_endpoints() -> None:
     ver = ver_res.json()
     assert ver["jurisdiction"] == "Kenya"
     assert ver["source_status"] in {"verified_online", "cached_offline"}
+
+
+def test_ui_pf10_brief_build_returns_correction_explanations() -> None:
+    brief = (
+        "PF-10: 1400 mm x 1400 mm plan by 400 mm deep with 50 mm blinding, "
+        "bottom reinforcement T16 at 150 mm spacing both ways, column 300 x 300 mm, "
+        "axial load 420 kN, allowable bearing pressure 150 kPa, fc 25 MPa, fy 460 MPa"
+    )
+    ir = client.post("/api/parse-ir", json={"text_or_notes": brief}).json()
+    comp = client.post(
+        "/api/compile-ir",
+        json={"ir_payload": ir, "confirmed_updates": {}, "fill_defaults": True},
+    ).json()
+
+    ws_id = "pytest_ui_pf10_autocorrect"
+    ws_dir = WORKSPACES_ROOT / ws_id
+    if ws_dir.exists():
+        shutil.rmtree(ws_dir)
+
+    try:
+        res = client.post(
+            "/api/build",
+            json={
+                "recipe_name": comp["target_template"],
+                "params": comp["params"],
+                "max_retries": 3,
+                "strict_warnings": False,
+                "sketch_ir": ir,
+                "workspace_id": ws_id,
+            },
+        )
+        assert res.status_code == 200, res.text
+        payload = res.json()
+        assert payload["final_status"] == "PASS"
+        explanations = payload["history"][0]["correction_explanations"]
+        assert len(explanations) >= 1
+        assert any(ex["rule_id"] in {"R-BRG-01", "R-DEV-03"} for ex in explanations)
+        assert all(ex["code_reference"] and ex["reasoning"] for ex in explanations)
+    finally:
+        if ws_dir.exists():
+            shutil.rmtree(ws_dir, ignore_errors=True)
