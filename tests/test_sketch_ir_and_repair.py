@@ -13,6 +13,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import engine  # noqa: F401
+from engine.code_registry import verify_kenya_codes_online
 from engine.repair_loop import run_bounded_repair
 from engine.sketch_ir import compile_ir_to_params, make_env_vision_extractor, parse_sketch_brief
 import server
@@ -136,3 +137,68 @@ def test_make_env_vision_extractor_returns_none_when_unconfigured(monkeypatch: p
     for key in ("MIDUSA_VISION_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     assert make_env_vision_extractor() is None
+
+
+def test_pf10_full_brief_extracts_all_stated_parameters() -> None:
+    brief = (
+        "PF-10: 1400 mm x 1400 mm plan by 400 mm deep with 50 mm blinding, "
+        "bottom reinforcement T16 at 150 mm spacing both ways, column 300 x 300 mm, "
+        "axial load 420 kN, allowable bearing pressure 150 kPa, fc 25 MPa, fy 460 MPa"
+    )
+    ir = parse_sketch_brief(brief)
+    assert ir["target_template"] == "rc_pad_footing"
+    assert ir["explicit_params"]["member_mark"] == "PF-10"
+    dims = ir["explicit_dimensions_mm"]
+    assert dims["pad_width_mm"] == pytest.approx(1400.0)
+    assert dims["pad_length_mm"] == pytest.approx(1400.0)
+    assert dims["pad_depth_mm"] == pytest.approx(400.0)
+    assert dims["blinding_thickness_mm"] == pytest.approx(50.0)
+    assert dims["mat_bar_dia_mm"] == pytest.approx(16.0)
+    assert dims["mat_spacing_mm"] == pytest.approx(150.0)
+    assert dims["col_width_mm"] == pytest.approx(300.0)
+    assert dims["col_length_mm"] == pytest.approx(300.0)
+    assert dims["P_dead_kn"] == pytest.approx(420.0)
+    assert dims["P_live_kn"] == pytest.approx(0.0)
+    assert dims["q_allow_kpa"] == pytest.approx(150.0)
+    assert dims["fc_pad_mpa"] == pytest.approx(25.0)
+    assert dims["fy_mpa"] == pytest.approx(460.0)
+
+    for key in ("pad_depth_mm", "col_width_mm", "col_length_mm", "mat_bar_dia_mm", "mat_spacing_mm"):
+        assert key not in ir["missing_params"]
+
+    compiled = compile_ir_to_params(ir, fill_defaults=True)
+    assert compiled["member_mark"] == "PF-10"
+    assert compiled["pad_width_mm"] == 1400.0
+    assert compiled["pad_depth_mm"] == 400.0
+    assert compiled["P_dead_kn"] == 420.0
+
+
+def test_verify_kenya_codes_online_and_offline_cache_fallback(tmp_path: Path) -> None:
+    cache_file = tmp_path / "kenya_eurocode_cache.json"
+
+    class _OkResp:
+        status_code = 200
+
+    online = verify_kenya_codes_online(
+        timeout_s=2.0,
+        http_get=lambda url, timeout: _OkResp(),
+        cache_path=cache_file,
+    )
+    assert online["jurisdiction"] == "Kenya"
+    assert online["source_status"] == "verified_online"
+    assert online["verified_at_utc"] is not None
+    assert online["ndp_values"]["gamma_c"] == 1.50
+    assert online["ndp_values"]["gamma_s"] == 1.15
+    assert cache_file.is_file()
+
+    def _fail_get(url: str, timeout: float):
+        raise ConnectionError("offline")
+
+    offline = verify_kenya_codes_online(
+        timeout_s=2.0,
+        http_get=_fail_get,
+        cache_path=cache_file,
+    )
+    assert offline["source_status"] == "cached_offline"
+    assert offline["verified_at_utc"] == online["verified_at_utc"]
+    assert offline["jurisdiction"] == "Kenya"

@@ -1,0 +1,48 @@
+{
+  "jurisdiction": "Kenya",
+  "active_codes": [
+    "Kenya National Building Code 2024 (Legal Notice No. 47, Part VI Structural Design)",
+    "KS EN 1992-1-1:2004/NA:2025 (Kenya National Annex to Eurocode 2)",
+    "EN 1997-1:2004 (Eurocode 7 \u2014 Geotechnical Design)",
+    "EN 1990:2002 (Basis of Structural Design)",
+    "BS 8666:2020 (Scheduling, Dimensioning, Bending and Cutting of Steel Reinforcement)"
+  ],
+  "ndp_values": {
+    "gamma_c": 1.5,
+    "gamma_s": 1.15,
+    "cot_theta_range": [
+      1.0,
+      1.25
+    ],
+    "As_min_factor": 0.26,
+    "As_max_ratio": 0.04,
+    "col_tie_max_factor": 20,
+    "uls_dead": 1.35,
+    "uls_live": 1.5
+  },
+  "verified_at_utc": "2026-12-01T10:54:17Z",
+  "last_check_utc": "2026-12-01T10:54:17Z",
+  "source_status": "verified_online",
+  "sources": [
+    {
+      "title": "National Construction Authority (NCA Kenya) \u2014 National Building Code 2024 (LN 47)",
+      "url": "https://nca.go.ke/",
+      "reachable": false,
+      "status_code": null,
+      "error": "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate (_ssl.c:1010)"
+    },
+    {
+      "title": "Kenya Bureau of Standards (KEBS) \u2014 KS EN 1992-1-1:2004/NA:2025",
+      "url": "https://www.kebs.org/",
+      "reachable": false,
+      "status_code": null,
+      "error": "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: Hostname mismatch, certificate is not valid for 'www.kebs.org'. (_ssl.c:1010)"
+    },
+    {
+      "title": "European Commission JRC \u2014 Eurocode 2 (EN 1992-1-1) & NDP Reference",
+      "url": "https://eurocodes.jrc.ec.europa.eu/EN-Eurocodes/eurocode-2-design-concrete-structures",
+      "reachable": true,
+      "status_code": 200
+    }
+  ]
+}

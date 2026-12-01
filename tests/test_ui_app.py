@@ -108,6 +108,7 @@ def test_ui_build_repairs_rc_column_v1_and_serves_mesh_and_files() -> None:
         assert len(payload["history"]) >= 2
         assert payload["bbs"]
         assert payload["takeoff"]["structural_concrete_m3"] > 0
+        assert payload["code_provenance"]["jurisdiction"] == "Kenya"
 
         # Validate 3D tessellated mesh endpoint (concrete + rebar primitives)
         mesh_res = client.get(payload["mesh_url"])
@@ -131,6 +132,7 @@ def test_ui_build_repairs_rc_column_v1_and_serves_mesh_and_files() -> None:
         assert prov_res.status_code == 200
         prov_json = json.loads(prov_res.content.decode("utf-8"))
         assert prov_json["final_status"] == "PASS"
+        assert prov_json["code_provenance"]["jurisdiction"] == "Kenya"
 
         # Validate DWG export endpoint and download URL
         dwg_res = client.post(f"/api/workspace/{ws_id}/export-dwg")
@@ -211,3 +213,18 @@ def test_ui_brief_to_build_switches_across_multiple_recipes() -> None:
         for d in created_dirs:
             if d.exists():
                 shutil.rmtree(d, ignore_errors=True)
+
+
+def test_ui_codes_status_and_verify_endpoints() -> None:
+    st_res = client.get("/api/codes/status")
+    assert st_res.status_code == 200
+    st = st_res.json()
+    assert st["jurisdiction"] == "Kenya"
+    assert st["ndp_values"]["gamma_c"] == 1.50
+    assert any("Kenya National Building Code 2024" in c for c in st["active_codes"])
+
+    ver_res = client.post("/api/codes/verify")
+    assert ver_res.status_code == 200
+    ver = ver_res.json()
+    assert ver["jurisdiction"] == "Kenya"
+    assert ver["source_status"] in {"verified_online", "cached_offline"}

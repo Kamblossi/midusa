@@ -80,6 +80,7 @@ class SketchIR(BaseModel):
 
     target_template: str | None = None
     explicit_dimensions_mm: dict[str, float] = Field(default_factory=dict)
+    explicit_params: dict[str, Any] = Field(default_factory=dict)
     inferred_constraints: list[dict[str, Any]] = Field(default_factory=list)
     missing_params: list[str] = Field(default_factory=list)
     ambiguities: list[str] = Field(default_factory=list)
@@ -236,6 +237,7 @@ def parse_sketch_brief(
         source_image = _inspect_source_image(image_path)
 
     explicit_dims: dict[str, float] = {}
+    explicit_params: dict[str, Any] = {}
     inferred: list[dict[str, Any]] = []
     ambiguities: list[str] = []
 
@@ -264,6 +266,11 @@ def parse_sketch_brief(
     target_template, tmpl_inferred = _detect_template(text, template_hint)
     inferred.extend(tmpl_inferred)
 
+    # Extract member_mark (e.g. PF-10, B-04, C-01, S-01, RW-03, LR-01)
+    mark_m = re.search(r"\b((?:PF|B|C|S|RW|LR)-\d+)\b", text, flags=re.I)
+    if mark_m:
+        explicit_params["member_mark"] = mark_m.group(1).upper()
+
     # Check for non-SI / ambiguous units
     non_si_matches = re.findall(r"\b\d+(?:\.\d+)?\s*(ft|feet|in|inch|inches|psi|ksi|psf|kip|kips)\b", text, flags=re.I)
     if non_si_matches:
@@ -272,10 +279,30 @@ def parse_sketch_brief(
             "Midusa requires strict SI metric (mm, m, MPa, kN, kPa)."
         )
 
+    # For pad footings, extract column stub dimensions first so they don't collide with pad plan dimensions
+    scan_text = text
+    if target_template == "rc_pad_footing":
+        col_pair = re.search(
+            r"(?:column|col\.?|stub)\s*(?:of|size|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)?\s*[x×]\s*(\d+(?:\.\d+)?)\s*(mm|m)\b",
+            scan_text,
+            flags=re.I,
+        )
+        if not col_pair:
+            col_pair = re.search(
+                r"(\d+(?:\.\d+)?)\s*(mm|m)?\s*[x×]\s*(\d+(?:\.\d+)?)\s*(mm|m)\s*(?:column|col\.?|stub)\b",
+                scan_text,
+                flags=re.I,
+            )
+        if col_pair:
+            cv1, cu1, cv2, cu2 = col_pair.groups()
+            explicit_dims.setdefault("col_width_mm", _to_mm(float(cv1), cu1 or cu2))
+            explicit_dims.setdefault("col_length_mm", _to_mm(float(cv2), cu2))
+            scan_text = scan_text[: col_pair.start()] + " " + scan_text[col_pair.end() :]
+
     # Extract 3-axis dimensions like 2400x2400x600mm or 2.4m x 2.4m x 0.6m
     triple_re = re.search(
         r"(\d+(?:\.\d+)?)\s*(mm|m)?\s*[x×]\s*(\d+(?:\.\d+)?)\s*(mm|m)?\s*[x×]\s*(\d+(?:\.\d+)?)\s*(mm|m)\b",
-        text,
+        scan_text,
         flags=re.I,
     )
     if triple_re:
@@ -301,7 +328,7 @@ def parse_sketch_brief(
     if not triple_re:
         pair_re = re.search(
             r"(\d+(?:\.\d+)?)\s*(mm|m)?\s*[x×]\s*(\d+(?:\.\d+)?)\s*(mm|m)\b",
-            text,
+            scan_text,
             flags=re.I,
         )
         if pair_re:
@@ -318,15 +345,17 @@ def parse_sketch_brief(
                 explicit_dims.setdefault("width_mm", d1)
                 explicit_dims.setdefault("depth_mm", d2)
 
-    # Named scalar dimensions (span, height, depth, width, cover, thickness)
+    # Named scalar dimensions (span, height, depth, width, cover, thickness, blinding)
     named_patterns = [
         (r"(?:clear\s*span|span)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "clear_span_mm"),
-        (r"(?:clear\s*height|height|stem\s*height)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "height_mm"),
+        (r"(?:clear\s*height|story\s*height|stem\s*height|height)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "height_mm"),
         (r"(?:cover)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "cover_mm"),
+        (r"(\d+(?:\.\d+)?)\s*(mm|m)\s*(?:cover)\b", "cover_mm"),
         (r"(?:depth|thickness)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "depth_mm"),
+        (r"(\d+(?:\.\d+)?)\s*(mm|m)\s*(?:deep|thick)\b", "depth_mm"),
     ]
     for pat, key in named_patterns:
-        m = re.search(pat, text, flags=re.I)
+        m = re.search(pat, scan_text, flags=re.I)
         if m:
             val = _to_mm(float(m.group(1)), m.group(2))
             if key == "height_mm":
@@ -355,43 +384,94 @@ def parse_sketch_brief(
             else:
                 explicit_dims.setdefault(key, val)
 
+    # Blinding thickness
+    bl_m = re.search(r"(\d+(?:\.\d+)?)\s*(mm|m)\s*blinding\b", text, flags=re.I) or re.search(
+        r"blinding\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", text, flags=re.I
+    )
+    if bl_m and target_template in {"rc_pad_footing", "retaining_wall"}:
+        bval = _to_mm(float(bl_m.group(1)), bl_m.group(2))
+        if target_template == "rc_pad_footing":
+            explicit_dims.setdefault("blinding_thickness_mm", bval)
+        else:
+            explicit_dims.setdefault("blinding_thick_mm", bval)
+
     # Retaining wall & layout roof specific SI scalars
     if target_template == "retaining_wall":
         for pat, rkey in [
             (r"(?:wall\s*length|length)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "wall_length_mm"),
             (r"(?:toe(?:\s*width)?)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "toe_width_mm"),
             (r"(?:heel(?:\s*width)?)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "heel_width_mm"),
+            (r"(?:stem\s*base(?:\s*thick(?:ness)?)?)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "stem_base_thick_mm"),
         ]:
             rm = re.search(pat, text, flags=re.I)
             if rm:
                 explicit_dims.setdefault(rkey, _to_mm(float(rm.group(1)), rm.group(2)))
+        phi_m = re.search(r"(?:phi|friction\s*angle)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:deg|degree|degrees|°)\b", text, flags=re.I)
+        if phi_m:
+            explicit_dims.setdefault("phi_deg", float(phi_m.group(1)))
+        gam_m = re.search(r"(?:gamma|unit\s*weight)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*kN/m[3³]\b", text, flags=re.I)
+        if gam_m:
+            explicit_dims.setdefault("gamma_soil_kn_m3", float(gam_m.group(1)))
+
     if target_template == "layout_roof_spec":
         pm = re.search(r"pitch\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:deg|degree|degrees|°)\b", text, flags=re.I)
         if pm:
             explicit_dims.setdefault("pitch_deg", float(pm.group(1)))
-    q_m = re.search(r"(?:bearing|q_allow)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*kPa\b", text, flags=re.I)
+        for pat, lkey in [
+            (r"(?:eaves?\s*overhang)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "eaves_overhang_mm"),
+            (r"(?:truss\s*spacing)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "truss_spacing_mm"),
+            (r"(?:purlin\s*spacing)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "purlin_spacing_mm"),
+        ]:
+            lm = re.search(pat, text, flags=re.I)
+            if lm:
+                explicit_dims.setdefault(lkey, _to_mm(float(lm.group(1)), lm.group(2)))
+
+    q_m = re.search(r"(?:allowable\s*bearing(?:\s*pressure)?|bearing(?:\s*pressure)?|q_allow)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*kPa\b", text, flags=re.I)
     if q_m and target_template in {"rc_pad_footing", "retaining_wall"}:
         explicit_dims.setdefault("q_allow_kpa", float(q_m.group(1)))
 
+    # Loads (kN)
+    dl_m = re.search(r"dead\s*load\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*kN\b", text, flags=re.I)
+    if dl_m and target_template == "rc_pad_footing":
+        explicit_dims.setdefault("P_dead_kn", float(dl_m.group(1)))
+    ll_m = re.search(r"live\s*load\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*kN\b", text, flags=re.I)
+    if ll_m and target_template == "rc_pad_footing":
+        explicit_dims.setdefault("P_live_kn", float(ll_m.group(1)))
+    ax_m = re.search(r"axial\s*load\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*kN\b", text, flags=re.I)
+    if ax_m and target_template == "rc_pad_footing" and "P_dead_kn" not in explicit_dims:
+        ax_val = float(ax_m.group(1))
+        explicit_dims["P_dead_kn"] = ax_val
+        explicit_dims.setdefault("P_live_kn", 0.0)
+        inferred.append(
+            {
+                "constraint": f"P_dead_kn={ax_val}, P_live_kn=0.0",
+                "reason": f"mapped single axial load {ax_val} kN to P_dead_kn (P_live_kn=0)",
+                "confidence": 0.95,
+            }
+        )
+
     # Material strengths (MPa)
-    fc_m = re.search(r"f'?c\s*(?:=|of)?\s*(\d+(?:\.\d+)?)\s*MPa", text, flags=re.I)
+    fc_m = re.search(r"f'?c[k]?\s*(?:=|of|:)?\s*(\d+(?:\.\d+)?)\s*MPa", text, flags=re.I)
     if fc_m:
         fc_val = float(fc_m.group(1))
         if target_template == "rc_pad_footing":
             explicit_dims.setdefault("fc_pad_mpa", fc_val)
         else:
             explicit_dims.setdefault("fc_mpa", fc_val)
-    fy_m = re.search(r"fy\s*(?:=|of)?\s*(\d+(?:\.\d+)?)\s*MPa", text, flags=re.I)
+    fy_m = re.search(r"fy[k]?\s*(?:=|of|:)?\s*(\d+(?:\.\d+)?)\s*MPa", text, flags=re.I)
     if fy_m:
         explicit_dims.setdefault("fy_mpa", float(fy_m.group(1)))
 
-    # Rebar callouts: T16@150 or R10@200
-    at_m = re.search(r"\b([TR])(\d{1,2})\s*@\s*(\d+(?:\.\d+)?)\s*(mm)?", text, flags=re.I)
-    if at_m:
+    # Rebar callouts: T16@150, T16 at 150 mm, R10@200, R10 at 200 mm
+    for at_m in re.finditer(r"\b([TR])(\d{1,2})\s*(?:@|\bat\b)\s*(\d+(?:\.\d+)?)\s*(mm)?", text, flags=re.I):
         grade, dia, spc = at_m.group(1).upper(), float(at_m.group(2)), float(at_m.group(3))
         if target_template == "rc_pad_footing":
-            explicit_dims.setdefault("mat_bar_dia_mm", dia)
-            explicit_dims.setdefault("mat_spacing_mm", spc)
+            if grade == "R":
+                explicit_dims.setdefault("link_dia_mm", dia)
+                explicit_dims.setdefault("link_spacing_mm", spc)
+            else:
+                explicit_dims.setdefault("mat_bar_dia_mm", dia)
+                explicit_dims.setdefault("mat_spacing_mm", spc)
         elif target_template == "rc_slab":
             explicit_dims.setdefault("b1_dia_mm", dia)
             explicit_dims.setdefault("b1_spacing_mm", spc)
@@ -436,6 +516,7 @@ def parse_sketch_brief(
     ir = SketchIR(
         target_template=target_template,
         explicit_dimensions_mm=explicit_dims,
+        explicit_params=explicit_params,
         inferred_constraints=inferred,
         missing_params=missing,
         ambiguities=ambiguities,
@@ -459,6 +540,9 @@ def compile_ir_to_params(
         default_path = RECIPES_DIR / target / "params.json"
         if default_path.is_file():
             params.update(json.loads(default_path.read_text(encoding="utf-8")))
+
+    for k, v in (ir_payload.get("explicit_params") or {}).items():
+        params[k] = v
 
     for k, v in (ir_payload.get("explicit_dimensions_mm") or {}).items():
         if k in {"vert_bar_count", "bot_bar_count", "top_bar_count", "dowel_count"} or k.endswith("_dia_mm"):

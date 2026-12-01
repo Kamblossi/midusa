@@ -256,6 +256,8 @@
       </div>
     </div>
     <div class="topbar-meta">
+      <span id="hdr-ke-codes" class="pill">KE Codes: cached</span>
+      <button id="btn-verify-codes" class="btn-sm" type="button">Verify KE Codes Online</button>
       <span id="hdr-recipe" class="pill">recipe: rc_column</span>
       <span id="hdr-ws" class="pill">workspace: —</span>
       <span id="hdr-ckpt" class="pill">ckpt: —</span>
@@ -410,7 +412,7 @@
         </div>
 
         <div class="card">
-          <div class="card-title">31-Rule Metric Compliance Inspector</div>
+          <div class="card-title">31-Rule Eurocode / KE Compliance Inspector</div>
           <div style="max-height:190px; overflow:auto;">
             <table>
               <thead>
@@ -870,7 +872,10 @@
           $("recipe-select").value = out.target_template;
           $("hdr-recipe").textContent = `recipe: ${out.target_template}`;
           renderParamInputs(out.params);
-          const appliedPairs = Object.entries(ir.explicit_dimensions_mm || {})
+          const appliedPairs = [
+            ...Object.entries(ir.explicit_params || {}),
+            ...Object.entries(ir.explicit_dimensions_mm || {}),
+          ]
             .map(([k, v]) => `${k}=${v}`)
             .join(", ");
           banner.textContent = `Resolved Recipe: ${out.target_template}${appliedPairs ? ` | Applied: ${appliedPairs}` : " (defaults loaded)"}`;
@@ -1092,6 +1097,44 @@
       }
     });
 
+    function updateCodeStatusBadge(info) {
+      const pill = $("hdr-ke-codes");
+      if (!info) return;
+      const online = info.source_status === "verified_online";
+      const ts = info.verified_at_utc ? ` (${info.verified_at_utc.slice(0, 10)})` : "";
+      pill.textContent = online ? `KE Codes: Verified${ts}` : `KE Codes: Cached Offline${ts}`;
+      pill.className = `pill ${online ? "pass" : ""}`;
+    }
+
+    async function loadCodeStatus() {
+      try {
+        const res = await fetch("/api/codes/status");
+        if (res.ok) updateCodeStatusBadge(await res.json());
+      } catch (_) {}
+    }
+
+    $("btn-verify-codes").addEventListener("click", async () => {
+      const btn = $("btn-verify-codes");
+      btn.disabled = true;
+      btn.textContent = "Verifying KE Codes...";
+      try {
+        const res = await fetch("/api/codes/verify", { method: "POST" });
+        const info = await res.json();
+        updateCodeStatusBadge(info);
+        toast(
+          info.source_status === "verified_online"
+            ? `Kenya Building Code 2024 & KS EN 1992-1-1 verified online`
+            : `Offline fallback: using cached Kenya Building Code 2024 / Eurocode 2 registry`
+        );
+      } catch (err) {
+        toast(`Code verification error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Verify KE Codes Online";
+      }
+    });
+
+    loadCodeStatus();
     loadRecipes();
   </script>
 </body>

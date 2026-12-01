@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 import uvicorn
 
+from engine.code_registry import get_kenya_code_status, verify_kenya_codes_online
 from engine.dwg_bridge import DwgBridge
 from engine.repair_loop import run_bounded_repair
 from engine.sketch_ir import (
@@ -188,6 +189,16 @@ def index() -> HTMLResponse:
     return HTMLResponse(content=index_path.read_text(encoding="utf-8"))
 
 
+@app.get("/api/codes/status")
+def api_codes_status() -> dict[str, Any]:
+    return get_kenya_code_status()
+
+
+@app.post("/api/codes/verify")
+def api_codes_verify() -> dict[str, Any]:
+    return verify_kenya_codes_online()
+
+
 @app.get("/api/recipes")
 def list_recipes() -> dict[str, Any]:
     recipes: list[dict[str, Any]] = []
@@ -317,6 +328,7 @@ def api_build(req: BuildRequest) -> dict[str, Any]:
         "attempts_used": provenance["attempts_used"],
         "max_retries": provenance["max_retries"],
         "history": provenance["history"],
+        "code_provenance": provenance.get("code_provenance"),
         "sketch_ir": provenance.get("sketch_ir"),
         "params": active_params,
         "bbs": summary.get("bar_bending_schedule", []),

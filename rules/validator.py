@@ -1,4 +1,4 @@
-"""Deterministic 31-rule ACI/BS/EC2 metric compliance validator."""
+"""Deterministic 31-rule Kenyan Building Code 2024 / Eurocode (KS EN 1992-1-1 / EN 1997-1 / BS 8666) validator."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 
-RULES_PATH = Path(__file__).resolve().parent / "aci_metric_rules.json"
+RULES_PATH = Path(__file__).resolve().parent / "kenya_eurocode_rules.json"
 
 
 def load_rules() -> list[dict[str, Any]]:
@@ -162,7 +162,7 @@ def evaluate_rules(
     params: dict[str, Any],
     metrics: dict[str, Any],
 ) -> dict[str, Any]:
-    """Evaluate all applicable rules from aci_metric_rules.json and return PASS/FAIL report."""
+    """Evaluate all applicable rules from kenya_eurocode_rules.json and return PASS/FAIL report."""
     rules = load_rules()
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []

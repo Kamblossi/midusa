@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
+from engine.code_registry import get_kenya_code_status
 from engine.workspace import WorkspaceManager
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -79,6 +80,9 @@ def _propose_repairs(
             l_sc = float(metrics.get("l_sc_mm", 720.0))
             updates["lap_projection_mm"] = float(math.ceil(l_sc / 5.0) * 5.0)
             applied.append(f"{rid}: lap_projection_mm={updates['lap_projection_mm']}")
+        elif rid == "R-DEV-03" and recipe_name == "rc_pad_footing":
+            updates["pad_depth_mm"] = float(params.get("pad_depth_mm", 400.0)) + 50.0
+            applied.append(f"{rid}: pad_depth_mm={updates['pad_depth_mm']}")
         elif rid == "R-GEO-02" and recipe_name == "retaining_wall":
             cur_dk = float(params.get("shear_key_depth_mm", 0.0))
             updates["shear_key_width_mm"] = max(300.0, float(params.get("shear_key_width_mm", 0.0)))
@@ -226,6 +230,7 @@ def run_bounded_repair(
         "final_status": final_status,
         "best_checkpoint": best_checkpoint,
         "restored_checkpoint": restored_checkpoint,
+        "code_provenance": get_kenya_code_status(),
         "sketch_ir": sketch_ir,
         "history": history,
         "outputs": last_outputs,
