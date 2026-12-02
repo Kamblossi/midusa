@@ -15,7 +15,7 @@ import httpx
 DEFAULT_LLM_TIMEOUT_S: float | None = None
 DEFAULT_CONNECT_TIMEOUT_S = 30.0
 DEFAULT_TEST_TIMEOUT_S: float | None = None
-DEFAULT_MAX_TOKENS = 2048
+DEFAULT_MAX_TOKENS = 16384
 TRANSIENT_HTTP_STATUSES = {502, 503, 504}
 
 
@@ -127,9 +127,70 @@ def _extract_json_from_text(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _parse_chat_completion_stream(lines: Any) -> dict[str, Any]:
+    content: list[str] = []
+    finish_reason: str | None = None
+    usage: dict[str, Any] | None = None
+    event_data: list[str] = []
+
+    def consume_event(data: str) -> bool:
+        nonlocal finish_reason, usage
+        if not data or data == "[DONE]":
+            return data == "[DONE]"
+        try:
+            event = json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Provider returned malformed chat-completion stream data.") from exc
+        if not isinstance(event, dict):
+            return False
+        if isinstance(event.get("error"), dict):
+            detail = event["error"].get("message") or event["error"].get("type") or "unknown provider error"
+            raise RuntimeError(f"Provider stream error: {detail}")
+        choices = event.get("choices") or []
+        choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+        delta = choice.get("delta") or {}
+        chunk = delta.get("content")
+        if isinstance(chunk, str):
+            content.append(chunk)
+        elif isinstance(chunk, list):
+            content.extend(
+                str(part["text"])
+                for part in chunk
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+        if choice.get("finish_reason") is not None:
+            finish_reason = str(choice["finish_reason"])
+        if isinstance(event.get("usage"), dict):
+            usage = event["usage"]
+        return False
+
+    for line in lines:
+        if not line:
+            if consume_event("\n".join(event_data)):
+                break
+            event_data.clear()
+        elif line.startswith("data:"):
+            event_data.append(line[5:].lstrip())
+    if event_data:
+        consume_event("\n".join(event_data))
+
+    return {
+        "choices": [{"message": {"content": "".join(content)}, "finish_reason": finish_reason}],
+        "usage": usage,
+    }
+
+
 def _default_http_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float | None) -> Any:
     connect_t = min(DEFAULT_CONNECT_TIMEOUT_S, timeout_s) if timeout_s is not None else DEFAULT_CONNECT_TIMEOUT_S
     timeout = httpx.Timeout(connect=connect_t, read=timeout_s, write=30.0, pool=30.0)
+    if payload.get("stream"):
+        with httpx.Client(timeout=timeout) as client:
+            with client.stream("POST", url, headers=headers, json=payload) as response:
+                if response.status_code < 200 or response.status_code >= 300:
+                    response.read()
+                    return response
+                body = _parse_chat_completion_stream(response.iter_lines())
+                return httpx.Response(response.status_code, headers=response.headers, json=body)
     return httpx.post(url, headers=headers, json=payload, timeout=timeout)
 
 
@@ -144,7 +205,7 @@ def call_llm_json(
     timeout_s: float | None = None,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     retry_delay_s: float = 1.5,
-    http_post: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
+    http_post: Callable[[str, dict[str, str], dict[str, Any], float | None], Any] | None = None,
 ) -> dict[str, Any]:
     """Invoke a BYOK LLM provider expecting a JSON object response.
 
@@ -236,6 +297,7 @@ def call_llm_json(
                     {"role": "user", "content": user_prompt},
                 ],
                 "response_format": {"type": "json_object"},
+                "stream": True,
             }
             resp = _post_with_retry(url, headers, payload)
             status = int(getattr(resp, "status_code", 0) or 0)
@@ -257,18 +319,27 @@ def call_llm_json(
                 }
             body = resp.json()
             choices = body.get("choices") or []
-            msg = (choices[0] if choices else {}).get("message") or {}
+            choice = choices[0] if choices else {}
+            msg = choice.get("message") or {}
             raw_text = str(msg.get("content", ""))
 
         parsed = _extract_json_from_text(raw_text)
         if parsed is None:
+            choice = (body.get("choices") or [{}])[0]
+            finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+            detail = (
+                f" (finish_reason={finish_reason}; max_tokens={max_tokens})"
+                if finish_reason
+                else ""
+            )
             return {
                 "ok": False,
                 "mode": "deterministic_fallback",
                 "provider": prov,
                 "model": resolved_model,
                 "data": None,
-                "error": "LLM response was not valid JSON; using deterministic fallback.",
+                "endpoint_url": url,
+                "error": f"LLM response was not valid JSON{detail}; using deterministic fallback.",
             }
 
         return {
@@ -280,13 +351,15 @@ def call_llm_json(
             "error": None,
         }
     except Exception as exc:
+        safe_error = str(exc).replace(resolved_key, "<redacted>") if resolved_key else str(exc)
         return {
             "ok": False,
             "mode": "deterministic_fallback",
             "provider": prov,
             "model": resolved_model,
             "data": None,
-            "error": f"LLM request failed ({type(exc).__name__}): {exc}",
+            "endpoint_url": url if "url" in locals() else None,
+            "error": f"LLM request failed ({type(exc).__name__}): {safe_error}",
         }
 
 
@@ -386,5 +459,5 @@ def test_llm_connection(
             "status_code": None,
             "latency_ms": latency_ms,
             "message": f"Connection error ({type(exc).__name__}) at {safe_url}",
-            "detail": str(exc)[:220],
+            "detail": (str(exc).replace(resolved_key, "<redacted>") if resolved_key else str(exc))[:220],
         }

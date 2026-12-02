@@ -19,6 +19,7 @@ from engine.llm_provider import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_TEST_TIMEOUT_S,
     _build_chat_completions_url,
+    _parse_chat_completion_stream,
     call_llm_json,
     get_configured_llm_timeout_s,
     test_llm_connection as check_llm_connection,
@@ -116,6 +117,24 @@ def test_eurocode_rag_indexes_md_txt_json_incrementally_and_queries(tmp_path: Pa
     assert "9.81" in hits[0]["excerpt"]
 
 
+def test_llm_stream_accumulates_content_without_reasoning() -> None:
+    lines = [
+        'data: {"choices":[{"delta":{"reasoning_content":"private reasoning","content":""},"finish_reason":null}]}',
+        "",
+        'data: {"choices":[{"delta":{"content":"{\\"ok\\":"},"finish_reason":null}]}',
+        "",
+        'data: {"choices":[{"delta":{"content":" true}"},"finish_reason":"stop"}]}',
+        "",
+        "data: [DONE]",
+        "",
+    ]
+
+    body = _parse_chat_completion_stream(lines)
+
+    assert body["choices"][0]["message"]["content"] == '{"ok": true}'
+    assert body["choices"][0]["finish_reason"] == "stop"
+
+
 def test_byok_llm_provider_routing_and_fallback() -> None:
     # 1. No API key -> deterministic_fallback
     no_key = call_llm_json("sys", "user", provider="openai", api_key="")
@@ -145,6 +164,8 @@ def test_byok_llm_provider_routing_and_fallback() -> None:
     assert res_qwen["provider"] == "qwen"
     assert "dashscope" in captured[-1][0]
     assert captured[-1][1]["Authorization"] == "Bearer sk-qwen-test"
+    assert captured[-1][2]["stream"] is True
+    assert captured[-1][2]["max_tokens"] == DEFAULT_MAX_TOKENS
 
     res_local = call_llm_json(
         "sys",
@@ -243,13 +264,13 @@ def test_byok_llm_provider_routing_and_fallback() -> None:
     assert live_test["endpoint_url"] == "https://ap-southeast-1.qwencloudapi.com/v1/chat/completions"
     assert "Confirmed: Live LLM Ready" in live_test["message"]
 
-    # 6. Unbounded read timeout (None) by default, MIDUSA_LLM_READ_TIMEOUT_S override, max_tokens=2048, and transient ReadTimeout retry
+    # 6. Unbounded read timeout (None) by default, configured override, reasoning token budget, and transient ReadTimeout retry
     import os
     import httpx
 
     assert DEFAULT_LLM_TIMEOUT_S is None
     assert DEFAULT_TEST_TIMEOUT_S is None
-    assert DEFAULT_MAX_TOKENS == 2048
+    assert DEFAULT_MAX_TOKENS == 16384
     assert get_configured_llm_timeout_s() is None
 
     os.environ["MIDUSA_LLM_READ_TIMEOUT_S"] = "240"
@@ -262,7 +283,7 @@ def test_byok_llm_provider_routing_and_fallback() -> None:
 
     def mock_retry_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float | None) -> _MockResponse:
         retry_calls["n"] += 1
-        assert payload["max_tokens"] == 2048
+        assert payload["max_tokens"] == DEFAULT_MAX_TOKENS
         assert timeout_s is None
         if retry_calls["n"] == 1:
             raise httpx.ReadTimeout("simulated read timeout")
