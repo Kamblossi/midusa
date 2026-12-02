@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -307,3 +308,62 @@ def test_ui_pf10_brief_build_returns_correction_explanations() -> None:
     finally:
         if ws_dir.exists():
             shutil.rmtree(ws_dir, ignore_errors=True)
+
+
+def test_ui_has_byok_provider_and_dynamic_inquiry_controls() -> None:
+    res = client.get("/")
+    assert res.status_code == 200
+    html = res.text
+    for marker in (
+        "LLM &amp; Eurocodes",
+        "llm-provider",
+        "llm-api-key",
+        "Index Eurocodes",
+        "Ask Eurocode Engineer",
+        "Dynamic Eurocode Inquiry &amp; Design Basis",
+        "Promote SI Params",
+    ):
+        assert marker in html
+
+
+def test_ui_eurocode_corpus_status_index_and_inquire_endpoints(tmp_path: Path, monkeypatch) -> None:
+    import engine.eurocode_rag as rag
+
+    cdir = tmp_path / "Eurocodes"
+    idir = tmp_path / ".eurocode_index"
+    cdir.mkdir()
+    (cdir / "EN 1991-4 Silos and tanks.md").write_text(
+        "# EN 1991-4\nClause 2.1: Elevated water tank towers require hydrostatic and wind checks.\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(rag, "DEFAULT_CORPUS_DIR", cdir)
+    monkeypatch.setattr(rag, "DEFAULT_INDEX_DIR", idir)
+
+    st = client.get("/api/codes/corpus-status")
+    assert st.status_code == 200
+    assert st.json()["corpus_file_count"] == 1
+
+    idx = client.post("/api/codes/index")
+    assert idx.status_code == 200
+    idx_data = idx.json()
+    assert idx_data["status"] == "ok"
+    assert idx_data["indexed_files"] == 1
+    assert idx_data["total_chunks"] >= 1
+
+    inq = client.post(
+        "/api/agent/inquire",
+        json={
+            "brief": "design a water tank tower for our six-person house in Isinya",
+            "answers": {"q_allow_kpa": 160},
+            "provider": "openai",
+            "api_key": "",
+        },
+    )
+    assert inq.status_code == 200, inq.text
+    data = inq.json()
+    assert data["mode"] == "deterministic_fallback"
+    assert len(data["questions"]) >= 4
+    assert data["design_basis"]["governing_codes"]
+    assert data["citations"]
+    assert not re.search(r"\bACI\b", json.dumps(data), re.IGNORECASE)

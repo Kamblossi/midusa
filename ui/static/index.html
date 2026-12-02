@@ -335,6 +335,39 @@
       padding: 8px 13px; border-radius: 6px; font-size: 12px; font-weight: 500; display: none;
       box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
     }
+
+    /* BYOK LLM & Eurocode Corpus Popover */
+    .byok-popover {
+      position: fixed; top: 54px; right: 16px; z-index: 60; width: 380px; max-width: calc(100vw - 32px);
+      background: var(--bg-app); border: 1px solid var(--border-strong); border-radius: 8px;
+      padding: 12px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.12);
+      display: none; flex-direction: column; gap: 9px;
+    }
+    .byok-popover.open { display: flex; }
+    .byok-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+    /* Dynamic Eurocode Inquiry Card */
+    .inquiry-q {
+      background: var(--bg-surface); border: 1px solid var(--border); border-radius: 6px;
+      padding: 8px 9px; display: flex; flex-direction: column; gap: 5px;
+    }
+    .inquiry-q-head {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 6px;
+      font-size: 12px; font-weight: 500; color: var(--ink); line-height: 1.35;
+    }
+    .inquiry-q-meta { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .inquiry-chip-row { display: flex; flex-wrap: wrap; gap: 4px; }
+    .chip-btn {
+      padding: 2px 7px; font-size: 10.5px; border-radius: 9999px; font-family: var(--mono);
+      background: var(--bg-app); border: 1px solid var(--border); color: var(--ink-secondary);
+    }
+    .chip-btn:hover, .chip-btn.active {
+      background: var(--primary); color: var(--primary-ink); border-color: var(--primary);
+    }
+    .citation-item {
+      font-size: 11px; line-height: 1.35; padding: 6px 8px; border-radius: 6px;
+      background: var(--bg-surface); border: 1px solid var(--border);
+    }
   </style>
   <script type="importmap">
     {
@@ -357,6 +390,8 @@
     <div class="topbar-meta">
       <span id="hdr-ke-codes" class="pill">KE Codes: cached</span>
       <button id="btn-verify-codes" class="btn-sm" type="button">Verify KE Codes Online</button>
+      <span id="hdr-corpus-pill" class="pill">Eurocodes: —</span>
+      <button id="btn-toggle-byok" class="btn-sm" type="button">LLM &amp; Eurocodes</button>
       <span id="hdr-recipe" class="pill">recipe: rc_column</span>
       <span id="hdr-ws" class="pill">workspace: —</span>
       <span id="hdr-ckpt" class="pill">ckpt: —</span>
@@ -365,6 +400,40 @@
       <button id="btn-popout-cad" class="btn-sm" type="button">Pop-Out CAD Studio &#8599;</button>
     </div>
   </header>
+
+  <div id="byok-popover" class="byok-popover" aria-label="LLM Provider and Eurocode Corpus Settings">
+    <div class="card-title">
+      <span>LLM Provider (BYOK · Session Only) &amp; Eurocode Corpus</span>
+      <button id="btn-close-byok" class="ghost btn-sm" type="button">&times;</button>
+    </div>
+    <div class="byok-grid">
+      <div>
+        <label for="llm-provider">Provider</label>
+        <select id="llm-provider">
+          <option value="openai">OpenAI</option>
+          <option value="qwen">Qwen (DashScope)</option>
+          <option value="gemini">Gemini</option>
+          <option value="openai_compatible">Local / OpenAI-Compatible</option>
+        </select>
+      </div>
+      <div>
+        <label for="llm-model">Model</label>
+        <input id="llm-model" type="text" placeholder="e.g. gpt-4o-mini" />
+      </div>
+    </div>
+    <div>
+      <label for="llm-api-key">API Key (kept in browser memory only — never saved to repo)</label>
+      <input id="llm-api-key" type="password" autocomplete="off" placeholder="Optional — blank uses deterministic Eurocode fallback" />
+    </div>
+    <div>
+      <label for="llm-base-url">Base URL (optional / required for Ollama or custom endpoint)</label>
+      <input id="llm-base-url" type="text" placeholder="e.g. http://127.0.0.1:11434/v1" />
+    </div>
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; border-top:1px solid var(--border); padding-top:8px;">
+      <span id="byok-corpus-detail" class="log-line">Corpus: checking...</span>
+      <button id="btn-index-eurocodes" class="primary btn-sm" type="button">Index Eurocodes</button>
+    </div>
+  </div>
 
   <main class="workbench">
     <!-- LEFT PANE: IR Brief + Confirmation Gate + Parametric Controls -->
@@ -390,6 +459,7 @@
           </div>
           <div class="btn-row">
             <button id="btn-parse-ir" class="primary">Parse Sketch / Brief (IR)</button>
+            <button id="btn-inquire-eurocode" class="ghost">Ask Eurocode Engineer</button>
           </div>
           <div id="ir-gate" style="display:none; flex-direction:column; gap:6px; border-top:1px solid var(--border); padding-top:8px;">
             <div id="ir-resolved-banner" class="log-line" style="display:none; color:var(--ink); background:var(--bg-muted); border:1px solid var(--border-strong); border-radius:6px; padding:6px 8px; font-weight:500;"></div>
@@ -397,6 +467,28 @@
             <div id="ir-summary" class="log-line"></div>
             <div id="ir-missing-fields" style="display:flex; flex-direction:column; gap:5px;"></div>
             <button id="btn-compile-ir" class="btn-sm">Apply Confirmed Values &rarr; Params</button>
+          </div>
+        </div>
+
+        <div id="eurocode-inquiry-card" class="card">
+          <div class="card-title">
+            <span>Dynamic Eurocode Inquiry &amp; Design Basis</span>
+            <span id="inquiry-mode-pill" class="pill">idle</span>
+          </div>
+          <div id="inquiry-empty" class="log-line">
+            Describe any structure in the brief (e.g. "design a water tank tower for our six-person house in Isinya") and click <strong>Ask Eurocode Engineer</strong>.
+          </div>
+          <div id="inquiry-body" style="display:none; flex-direction:column; gap:8px;">
+            <div id="inquiry-summary" class="log-line" style="color:var(--ink); line-height:1.4;"></div>
+            <div id="inquiry-codes" style="display:flex; flex-wrap:wrap; gap:4px;"></div>
+            <div id="inquiry-questions" style="display:flex; flex-direction:column; gap:6px;"></div>
+            <div class="btn-row">
+              <button id="btn-accept-si-defaults" class="ghost btn-sm" type="button">Accept SI Defaults</button>
+              <button id="btn-reinquire" class="btn-sm" type="button">Update Design Basis</button>
+              <button id="btn-promote-si-params" class="primary btn-sm" type="button">Promote SI Params &rarr; Workbench</button>
+            </div>
+            <div id="inquiry-si-params" style="display:flex; flex-direction:column; gap:4px;"></div>
+            <div id="inquiry-citations" style="display:flex; flex-direction:column; gap:4px;"></div>
           </div>
         </div>
 
@@ -1630,6 +1722,285 @@
 
     loadCodeStatus();
     loadRecipes();
+
+    // ---- Phase 2: BYOK LLM Provider, Eurocode Corpus Indexer & Dynamic Inquiry ----
+    const PROVIDER_DEFAULT_MODELS = {
+      openai: "gpt-4o-mini",
+      qwen: "qwen-plus",
+      gemini: "gemini-2.5-flash",
+      openai_compatible: "llama3.1:8b",
+    };
+
+    state.inquiry = {
+      answers: {},
+      lastResult: null,
+    };
+
+    function getByokConfig() {
+      return {
+        provider: $("llm-provider").value,
+        model: $("llm-model").value.trim(),
+        api_key: $("llm-api-key").value.trim(),
+        base_url: $("llm-base-url").value.trim(),
+      };
+    }
+
+    $("llm-provider").addEventListener("change", () => {
+      const p = $("llm-provider").value;
+      $("llm-model").placeholder = `e.g. ${PROVIDER_DEFAULT_MODELS[p] || "gpt-4o-mini"}`;
+      if (p === "openai_compatible") {
+        $("llm-base-url").placeholder = "http://127.0.0.1:11434/v1 (Ollama / llama.cpp)";
+      } else if (p === "qwen") {
+        $("llm-base-url").placeholder = "Optional (default DashScope compatible-mode)";
+      } else {
+        $("llm-base-url").placeholder = "Optional custom endpoint";
+      }
+    });
+
+    $("btn-toggle-byok").addEventListener("click", () => {
+      $("byok-popover").classList.toggle("open");
+    });
+    $("btn-close-byok").addEventListener("click", () => {
+      $("byok-popover").classList.remove("open");
+    });
+
+    function updateCorpusBadge(info) {
+      if (!info) return;
+      const files = info.indexed_files ?? info.corpus_file_count ?? 0;
+      const chunks = info.total_chunks ?? 0;
+      const pill = $("hdr-corpus-pill");
+      pill.textContent = chunks > 0 ? `Eurocodes: ${files} files · ${chunks} chunks` : `Eurocodes: ${info.corpus_file_count || 0} files (unindexed)`;
+      pill.className = `pill ${chunks > 0 ? "pass" : ""}`;
+      $("byok-corpus-detail").textContent =
+        chunks > 0
+          ? `Indexed ${files} file(s), ${chunks} chunk(s) (${info.pdf_backend || "text"})`
+          : `Found ${info.corpus_file_count || 0} file(s) in docs/Eurocodes`;
+    }
+
+    async function loadCorpusStatus() {
+      try {
+        const res = await fetch("/api/codes/corpus-status");
+        if (res.ok) updateCorpusBadge(await res.json());
+      } catch (_) {}
+    }
+
+    $("btn-index-eurocodes").addEventListener("click", async () => {
+      const btn = $("btn-index-eurocodes");
+      btn.disabled = true;
+      btn.textContent = "Indexing...";
+      try {
+        const res = await fetch("/api/codes/index", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force: false }),
+        });
+        const info = await res.json();
+        updateCorpusBadge(info);
+        toast(`Indexed ${info.indexed_files} Eurocode file(s) (${info.total_chunks} chunks)`);
+      } catch (err) {
+        toast(`Eurocode indexing error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Index Eurocodes";
+      }
+    });
+
+    function showEurocodeTooltip(targetEl, q) {
+      tooltipEl.innerHTML = `
+        <div class="param-tooltip-head">
+          <span>${q.eurocode_basis || "Eurocode Basis"}</span>
+          <span class="unit-pill" style="background:#27272a; color:#f4f4f5; border-color:#3f3f46;">${q.unit || "SI"}</span>
+        </div>
+        <div class="param-tooltip-key">Question ID: ${q.id}</div>
+        <div>${q.why_it_matters || "Governs Eurocode structural sizing and compliance."}</div>
+      `;
+      tooltipEl.style.display = "block";
+      const r = targetEl.getBoundingClientRect();
+      const tw = tooltipEl.offsetWidth || 260;
+      const th = tooltipEl.offsetHeight || 80;
+      const left = Math.max(10, Math.min(r.left, 346 - tw));
+      let top = r.bottom + 6;
+      if (top + th > window.innerHeight - 10) top = Math.max(10, r.top - th - 6);
+      tooltipEl.style.left = `${left}px`;
+      tooltipEl.style.top = `${top}px`;
+    }
+
+    function renderInquiryResult(data) {
+      state.inquiry.lastResult = data;
+      $("inquiry-empty").style.display = "none";
+      $("inquiry-body").style.display = "flex";
+
+      const modePill = $("inquiry-mode-pill");
+      const isLlm = data.mode === "llm";
+      modePill.textContent = isLlm ? `LLM (${data.provider})` : "Deterministic Fallback";
+      modePill.className = `pill ${isLlm ? "pass" : ""}`;
+
+      const basis = data.design_basis || {};
+      $("inquiry-summary").textContent = basis.project_summary || "";
+
+      const codesEl = $("inquiry-codes");
+      codesEl.innerHTML = "";
+      (basis.governing_codes || []).slice(0, 6).forEach((c) => {
+        const sp = document.createElement("span");
+        sp.className = "pill";
+        sp.style.fontSize = "10px";
+        sp.textContent = c;
+        codesEl.appendChild(sp);
+      });
+
+      const qWrap = $("inquiry-questions");
+      qWrap.innerHTML = "";
+      (data.questions || []).forEach((q) => {
+        const card = document.createElement("div");
+        card.className = "inquiry-q";
+
+        const head = document.createElement("div");
+        head.className = "inquiry-q-head";
+        head.innerHTML = `
+          <span>${q.question}</span>
+          <span class="inquiry-q-meta">
+            <span class="unit-pill">${q.unit || "SI"}</span>
+            <i class="info-icon" tabindex="0" aria-label="Eurocode rationale">&#9432;</i>
+          </span>
+        `;
+        const icon = head.querySelector(".info-icon");
+        icon.addEventListener("mouseenter", () => showEurocodeTooltip(icon, q));
+        icon.addEventListener("mouseleave", hideParamTooltip);
+        icon.addEventListener("focus", () => showEurocodeTooltip(icon, q));
+        icon.addEventListener("blur", hideParamTooltip);
+        card.appendChild(head);
+
+        const basisLine = document.createElement("div");
+        basisLine.className = "log-line";
+        basisLine.style.fontSize = "10.5px";
+        basisLine.textContent = `${q.eurocode_basis || ""} · ${q.why_it_matters || ""}`;
+        card.appendChild(basisLine);
+
+        const inp = document.createElement("input");
+        inp.dataset.inquiryQ = q.id;
+        inp.value = state.inquiry.answers[q.id] ?? (q.suggested_si_default ?? "");
+        inp.placeholder = q.suggested_si_default !== undefined ? `Suggested SI: ${q.suggested_si_default} ${q.unit || ""}` : "";
+        inp.addEventListener("change", () => {
+          const raw = inp.value.trim();
+          state.inquiry.answers[q.id] = raw === "" ? "" : (!Number.isNaN(Number(raw)) && q.unit !== "enum" ? Number(raw) : raw);
+        });
+
+        if (Array.isArray(q.options) && q.options.length) {
+          const chips = document.createElement("div");
+          chips.className = "inquiry-chip-row";
+          q.options.forEach((opt) => {
+            const cb = document.createElement("button");
+            cb.type = "button";
+            cb.className = "chip-btn";
+            cb.textContent = opt;
+            cb.addEventListener("click", () => {
+              inp.value = opt;
+              state.inquiry.answers[q.id] = !Number.isNaN(Number(opt)) && q.unit !== "enum" ? Number(opt) : opt;
+              chips.querySelectorAll(".chip-btn").forEach((b) => b.classList.remove("active"));
+              cb.classList.add("active");
+            });
+            chips.appendChild(cb);
+          });
+          card.appendChild(chips);
+        }
+        card.appendChild(inp);
+        qWrap.appendChild(card);
+      });
+
+      const siWrap = $("inquiry-si-params");
+      siWrap.innerHTML = "";
+      (basis.si_parameters || []).forEach((p) => {
+        const row = document.createElement("div");
+        row.className = "log-line";
+        row.style.display = "flex";
+        row.style.justifyContent = "space-between";
+        row.style.gap = "6px";
+        row.innerHTML = `<span><strong>${p.label}</strong> (${p.key})</span><span>${p.value} ${p.unit}</span>`;
+        siWrap.appendChild(row);
+      });
+
+      const citWrap = $("inquiry-citations");
+      citWrap.innerHTML = "";
+      (data.citations || []).slice(0, 3).forEach((c) => {
+        const div = document.createElement("div");
+        div.className = "citation-item";
+        div.innerHTML = `<strong>${c.doc_name}</strong> · <span class="unit-pill">${c.clause_hint}</span> (p.${c.page})<div class="log-line" style="margin-top:3px;">${c.excerpt}</div>`;
+        citWrap.appendChild(div);
+      });
+    }
+
+    async function runEurocodeInquiryCall() {
+      const brief = $("ir-brief").value.trim();
+      const cfg = getByokConfig();
+      const btn = $("btn-inquire-eurocode");
+      btn.disabled = true;
+      btn.textContent = "Consulting Eurocodes...";
+      try {
+        const res = await fetch("/api/agent/inquire", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            brief,
+            answers: state.inquiry.answers,
+            provider: cfg.provider,
+            model: cfg.model || null,
+            api_key: cfg.api_key || null,
+            base_url: cfg.base_url || null,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Inquiry failed");
+        renderInquiryResult(data);
+        toast(data.mode === "llm" ? `Eurocode inquiry complete (${data.provider})` : "Eurocode inquiry complete (deterministic fallback)");
+      } catch (err) {
+        toast(`Inquiry error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Ask Eurocode Engineer";
+      }
+    }
+
+    $("btn-inquire-eurocode").addEventListener("click", runEurocodeInquiryCall);
+    $("btn-reinquire").addEventListener("click", runEurocodeInquiryCall);
+
+    $("btn-accept-si-defaults").addEventListener("click", () => {
+      const data = state.inquiry.lastResult;
+      if (!data) return;
+      (data.questions || []).forEach((q) => {
+        if (q.suggested_si_default !== undefined) {
+          state.inquiry.answers[q.id] = q.suggested_si_default;
+          const inp = document.querySelector(`[data-inquiry-q="${q.id}"]`);
+          if (inp) inp.value = String(q.suggested_si_default);
+        }
+      });
+      toast("Accepted suggested SI Eurocode defaults");
+    });
+
+    $("btn-promote-si-params").addEventListener("click", () => {
+      const data = state.inquiry.lastResult;
+      if (!data || !data.design_basis) return;
+      const basis = data.design_basis;
+      const target = basis.recommended_recipe;
+      if (target && state.recipes.some((r) => r.name === target) && target !== state.activeRecipe) {
+        state.activeRecipe = target;
+        $("recipe-select").value = target;
+        $("hdr-recipe").textContent = `recipe: ${target}`;
+        const r = state.recipes.find((x) => x.name === target);
+        if (r) state.params = structuredClone(r.params);
+      }
+      let updatedCount = 0;
+      (basis.si_parameters || []).forEach((p) => {
+        if (p.key in state.params && p.value !== null && p.value !== undefined) {
+          state.params[p.key] = p.value;
+          updatedCount += 1;
+        }
+      });
+      renderParamInputs(state.params);
+      broadcastStudioState();
+      toast(`Promoted ${updatedCount} SI parameter(s) into ${state.activeRecipe}`);
+    });
+
+    loadCorpusStatus();
   </script>
 </body>
 </html>

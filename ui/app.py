@@ -25,6 +25,8 @@ import uvicorn
 
 from engine.code_registry import get_kenya_code_status, verify_kenya_codes_online
 from engine.dwg_bridge import DwgBridge
+from engine.engineering_agent import run_eurocode_inquiry
+from engine.eurocode_rag import get_corpus_status, index_eurocodes
 from engine.repair_loop import run_bounded_repair
 from engine.sketch_ir import (
     TEMPLATE_REQUIRED_PARAMS,
@@ -107,6 +109,19 @@ class BuildRequest(BaseModel):
     strict_warnings: bool = False
     sketch_ir: dict[str, Any] | None = None
     workspace_id: str | None = None
+
+
+class IndexCodesRequest(BaseModel):
+    force: bool = False
+
+
+class AgentInquireRequest(BaseModel):
+    brief: str = ""
+    answers: dict[str, Any] = Field(default_factory=dict)
+    provider: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    base_url: str | None = None
 
 
 def _resolve_workspace_dir(workspace_id: str) -> Path:
@@ -220,6 +235,36 @@ def api_codes_status() -> dict[str, Any]:
 @app.post("/api/codes/verify")
 def api_codes_verify() -> dict[str, Any]:
     return verify_kenya_codes_online()
+
+
+@app.get("/api/codes/corpus-status")
+def api_codes_corpus_status() -> dict[str, Any]:
+    return get_corpus_status()
+
+
+@app.post("/api/codes/index")
+async def api_codes_index(request: Request) -> dict[str, Any]:
+    force = False
+    try:
+        raw = await request.body()
+        if raw.strip():
+            payload = IndexCodesRequest(**json.loads(raw))
+            force = payload.force
+    except Exception:
+        force = False
+    return index_eurocodes(force=force)
+
+
+@app.post("/api/agent/inquire")
+def api_agent_inquire(req: AgentInquireRequest) -> dict[str, Any]:
+    return run_eurocode_inquiry(
+        brief=req.brief,
+        answers=req.answers,
+        provider=req.provider,
+        model=req.model,
+        api_key=req.api_key,
+        base_url=req.base_url,
+    )
 
 
 @app.get("/api/recipes")
