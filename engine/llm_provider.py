@@ -4,12 +4,30 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 import re
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import httpx
+
+DEFAULT_LLM_TIMEOUT_S = 180.0
+DEFAULT_TEST_TIMEOUT_S = 25.0
+DEFAULT_MAX_TOKENS = 2048
+TRANSIENT_HTTP_STATUSES = {502, 503, 504}
+
+
+def get_configured_llm_timeout_s() -> float:
+    raw = os.environ.get("MIDUSA_LLM_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_LLM_TIMEOUT_S
 
 SUPPORTED_PROVIDERS = ("openai", "qwen", "gemini", "openai_compatible")
 
@@ -34,7 +52,8 @@ class LLMConfig:
     model: str = ""
     api_key: str = ""
     base_url: str = ""
-    timeout_s: float = 120.0
+    timeout_s: float = DEFAULT_LLM_TIMEOUT_S
+    max_tokens: int = DEFAULT_MAX_TOKENS
 
 
 def normalize_provider(provider: str | None) -> str:
@@ -84,7 +103,7 @@ def _extract_http_error_detail(resp: Any) -> str:
 
 
 def _extract_json_from_text(text: str) -> dict[str, Any] | None:
-    stripped = text.strip()
+    stripped = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
     if not stripped:
         return None
     # Strip markdown code fences if present
@@ -119,23 +138,20 @@ def call_llm_json(
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
-    timeout_s: float = 120.0,
+    timeout_s: float | None = None,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    retry_delay_s: float = 1.5,
     http_post: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
 ) -> dict[str, Any]:
     """Invoke a BYOK LLM provider expecting a JSON object response.
 
-    Never persists API keys to disk. Returns a dict with:
-      - ok: bool
-      - mode: "llm" | "deterministic_fallback"
-      - provider: normalized provider id
-      - model: resolved model name
-      - data: parsed JSON dict (when ok=True)
-      - error: optional error reason (when ok=False)
+    Never persists API keys to disk. Retries once on transient timeout or 502/503/504.
     """
     prov = normalize_provider(provider)
     resolved_model = (model or "").strip() or DEFAULT_MODELS[prov]
     resolved_key = (api_key or "").strip()
     resolved_base = (base_url or "").strip().rstrip("/") or DEFAULT_BASE_URLS[prov]
+    resolved_timeout = float(timeout_s) if timeout_s is not None else get_configured_llm_timeout_s()
 
     # Require API key for cloud providers; allow local openai_compatible if a custom base_url is provided
     has_credentials = bool(resolved_key) or (prov == "openai_compatible" and bool((base_url or "").strip()))
@@ -151,6 +167,28 @@ def call_llm_json(
 
     poster = http_post or _default_http_post
 
+    def _post_with_retry(url: str, headers: dict[str, str], payload: dict[str, Any]) -> Any:
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                resp = poster(url, headers, payload, resolved_timeout)
+                code = int(getattr(resp, "status_code", 0) or 0)
+                if code in TRANSIENT_HTTP_STATUSES and attempt == 0:
+                    if retry_delay_s > 0:
+                        time.sleep(retry_delay_s)
+                    continue
+                return resp
+            except (httpx.TimeoutException, TimeoutError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    if retry_delay_s > 0:
+                        time.sleep(retry_delay_s)
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Unexpected retry exit")
+
     try:
         if prov == "gemini":
             url = f"{resolved_base}/models/{resolved_model}:generateContent?key={resolved_key}"
@@ -160,10 +198,11 @@ def call_llm_json(
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
                 "generationConfig": {
                     "temperature": 0.2,
+                    "maxOutputTokens": max_tokens,
                     "responseMimeType": "application/json",
                 },
             }
-            resp = poster(url, headers, payload, timeout_s)
+            resp = _post_with_retry(url, headers, payload)
             status = int(getattr(resp, "status_code", 0) or 0)
             if status < 200 or status >= 300:
                 detail = _extract_http_error_detail(resp)
@@ -188,18 +227,19 @@ def call_llm_json(
             payload = {
                 "model": resolved_model,
                 "temperature": 0.2,
+                "max_tokens": max_tokens,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
                 "response_format": {"type": "json_object"},
             }
-            resp = poster(url, headers, payload, timeout_s)
+            resp = _post_with_retry(url, headers, payload)
             status = int(getattr(resp, "status_code", 0) or 0)
             if status == 400:
                 # Some QwenCloud / DeepSeek / local endpoints reject response_format=json_object
                 payload_no_rf = {k: v for k, v in payload.items() if k != "response_format"}
-                resp = poster(url, headers, payload_no_rf, timeout_s)
+                resp = _post_with_retry(url, headers, payload_no_rf)
                 status = int(getattr(resp, "status_code", 0) or 0)
             if status < 200 or status >= 300:
                 detail = _extract_http_error_detail(resp)
@@ -253,7 +293,7 @@ def test_llm_connection(
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
-    timeout_s: float = 20.0,
+    timeout_s: float = DEFAULT_TEST_TIMEOUT_S,
     http_post: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
 ) -> dict[str, Any]:
     """Verify BYOK LLM provider connectivity without persisting or returning raw API keys."""

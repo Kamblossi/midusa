@@ -15,8 +15,12 @@ if str(REPO_ROOT) not in sys.path:
 from engine.engineering_agent import run_eurocode_inquiry
 from engine.eurocode_rag import get_corpus_status, index_eurocodes, query_eurocodes
 from engine.llm_provider import (
+    DEFAULT_LLM_TIMEOUT_S,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_TEST_TIMEOUT_S,
     _build_chat_completions_url,
     call_llm_json,
+    get_configured_llm_timeout_s,
     test_llm_connection as check_llm_connection,
 )
 
@@ -239,6 +243,41 @@ def test_byok_llm_provider_routing_and_fallback() -> None:
     assert live_test["endpoint_url"] == "https://ap-southeast-1.qwencloudapi.com/v1/chat/completions"
     assert "Confirmed: Live LLM Ready" in live_test["message"]
 
+    # 6. 180s timeout, MIDUSA_LLM_TIMEOUT_S override, max_tokens=2048, and transient ReadTimeout retry
+    import httpx
+
+    assert DEFAULT_LLM_TIMEOUT_S == 180.0
+    assert DEFAULT_TEST_TIMEOUT_S == 25.0
+    assert DEFAULT_MAX_TOKENS == 2048
+    assert get_configured_llm_timeout_s() == 180.0
+
+    retry_calls = {"n": 0}
+
+    def mock_retry_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float) -> _MockResponse:
+        retry_calls["n"] += 1
+        assert payload["max_tokens"] == 2048
+        assert timeout_s == 180.0
+        if retry_calls["n"] == 1:
+            raise httpx.ReadTimeout("simulated read timeout")
+        return _MockResponse(
+            200,
+            {"choices": [{"message": {"content": "<think>reasoning</think>```json\n{\"project_summary\": \"Recovered\", \"questions\": [], \"si_parameters\": []}\n```"}}]},
+        )
+
+    retried = call_llm_json(
+        "sys",
+        "user",
+        provider="qwen",
+        model="deepseek-v4.1-flash",
+        api_key="sk-retry",
+        retry_delay_s=0.0,
+        http_post=mock_retry_post,
+    )
+    assert retry_calls["n"] == 2
+    assert retried["ok"] is True
+    assert retried["mode"] == "llm"
+    assert retried["data"]["project_summary"] == "Recovered"
+
 
 def test_dynamic_eurocode_inquiry_water_tank_tower_fallback_and_llm(tmp_path: Path) -> None:
     cdir = tmp_path / "Eurocodes"
@@ -349,3 +388,29 @@ def test_dynamic_eurocode_inquiry_water_tank_tower_fallback_and_llm(tmp_path: Pa
     )
     assert any("EN 1991-2" in c for c in culv["design_basis"]["governing_codes"])
     assert not re.search(r"\bACI\b", json.dumps(culv), re.IGNORECASE)
+
+    # Compact excerpt formatting in prompt sent to LLM
+    long_doc = cdir / "EN 1990 Long.txt"
+    long_doc.write_text("EN 1990 Clause 6.4.3.2: " + ("load combination " * 60), encoding="utf-8")
+    index_eurocodes(corpus_dir=cdir, index_dir=idir, force=True)
+
+    captured_prompt: dict[str, str] = {}
+
+    def mock_capture_prompt(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float) -> _MockResponse:
+        captured_prompt["user"] = payload["messages"][1]["content"]
+        return _MockResponse(
+            200,
+            {"choices": [{"message": {"content": json.dumps({"project_summary": "OK", "questions": [], "si_parameters": []})}}]},
+        )
+
+    run_eurocode_inquiry(
+        brief="EN 1990 load combination check",
+        provider="openai",
+        api_key="sk-cap",
+        corpus_dir=cdir,
+        index_dir=idir,
+        http_post=mock_capture_prompt,
+    )
+    excerpt_lines = [ln for ln in captured_prompt["user"].splitlines() if ln.startswith("- [")]
+    assert excerpt_lines
+    assert all(len(ln) <= 620 for ln in excerpt_lines)

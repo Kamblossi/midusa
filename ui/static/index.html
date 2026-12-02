@@ -479,6 +479,7 @@
             <span>Dynamic Eurocode Inquiry &amp; Design Basis</span>
             <span id="inquiry-mode-pill" class="pill">idle</span>
           </div>
+          <div id="inquiry-progress-banner" class="log-line" style="display:none; color:var(--ink); background:var(--bg-muted); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:500;"></div>
           <div id="inquiry-empty" class="log-line">
             Describe any structure in the brief (e.g. "design a water tank tower for our six-person house in Isinya") and click <strong>Ask Eurocode Engineer</strong>.
           </div>
@@ -1764,6 +1765,8 @@
       answers: {},
       lastResult: null,
       debounceTimer: null,
+      abortController: null,
+      inFlight: false,
     };
 
     state.llm = {
@@ -2037,26 +2040,55 @@
     }
 
     function scheduleLiveInquiryFeedback() {
-      if (!state.inquiry.lastResult) return;
+      if (!state.inquiry.lastResult || state.inquiry.inFlight) return;
       clearTimeout(state.inquiry.debounceTimer);
       state.inquiry.debounceTimer = setTimeout(() => {
-        runEurocodeInquiryCall({ quiet: true });
+        if (!state.inquiry.inFlight) {
+          runEurocodeInquiryCall({ quiet: true, source: "live_edit" });
+        }
       }, 650);
     }
 
     async function runEurocodeInquiryCall(opts = {}) {
       const quiet = Boolean(opts.quiet);
+      const source = opts.source || "inquire";
       const brief = $("ir-brief").value.trim();
       const cfg = getByokConfig();
-      const btn = $("btn-inquire-eurocode");
-      if (!quiet) {
-        btn.disabled = true;
-        btn.textContent = "Consulting Eurocodes...";
+      const hasLlmKey = Boolean(cfg.api_key) || (cfg.provider === "openai_compatible" && Boolean(cfg.base_url));
+      const askBtn = $("btn-inquire-eurocode");
+      const updateBtn = $("btn-reinquire");
+      const progressBanner = $("inquiry-progress-banner");
+      const modePill = $("inquiry-mode-pill");
+
+      if (state.inquiry.abortController) {
+        try { state.inquiry.abortController.abort(); } catch (_) {}
       }
+      const controller = new AbortController();
+      state.inquiry.abortController = controller;
+      state.inquiry.inFlight = true;
+
+      const actionLabel = source === "update"
+        ? (hasLlmKey ? `Updating Design Basis — Querying ${cfg.provider} (${cfg.model || "default"}, up to 180s)...` : "Updating Design Basis (Deterministic Eurocode Engine)...")
+        : (hasLlmKey ? `Querying LLM (${cfg.provider} · ${cfg.model || "default"}, up to 180s)...` : "Consulting Eurocodes (Deterministic Fallback)...");
+
+      progressBanner.textContent = actionLabel;
+      progressBanner.style.display = "block";
+      modePill.textContent = hasLlmKey ? "Querying LLM..." : "Synthesizing...";
+      modePill.className = "pill";
+
+      if (!quiet) {
+        askBtn.disabled = true;
+        updateBtn.disabled = true;
+        askBtn.textContent = "Querying (up to 180s)...";
+        updateBtn.textContent = "Updating...";
+        toast(actionLabel);
+      }
+
       try {
         const res = await fetch("/api/agent/inquire", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
           body: JSON.stringify({
             brief,
             answers: state.inquiry.answers,
@@ -2079,11 +2111,19 @@
           }
         }
       } catch (err) {
+        if (err && err.name === "AbortError") return;
         if (!quiet) toast(`Inquiry error: ${err.message}`);
       } finally {
+        if (state.inquiry.abortController === controller) {
+          state.inquiry.abortController = null;
+          state.inquiry.inFlight = false;
+          progressBanner.style.display = "none";
+        }
         if (!quiet) {
-          btn.disabled = false;
-          btn.textContent = "Ask Eurocode Engineer";
+          askBtn.disabled = false;
+          updateBtn.disabled = false;
+          askBtn.textContent = "Ask Eurocode Engineer";
+          updateBtn.textContent = "Update Design Basis";
         }
       }
     }
@@ -2152,8 +2192,8 @@
       el.addEventListener("blur", hideParamTooltip);
     });
 
-    $("btn-inquire-eurocode").addEventListener("click", runEurocodeInquiryCall);
-    $("btn-reinquire").addEventListener("click", runEurocodeInquiryCall);
+    $("btn-inquire-eurocode").addEventListener("click", () => runEurocodeInquiryCall({ source: "inquire" }));
+    $("btn-reinquire").addEventListener("click", () => runEurocodeInquiryCall({ source: "update" }));
 
     $("btn-accept-si-defaults").addEventListener("click", () => {
       const data = state.inquiry.lastResult;

@@ -13,15 +13,19 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from engine.calc_engine import run_eurocode_calculations
-from engine.llm_provider import LLMConfig, call_llm_json, test_llm_connection as check_llm_connection
+from engine.llm_provider import (
+    DEFAULT_LLM_TIMEOUT_S,
+    DEFAULT_TEST_TIMEOUT_S,
+    LLMConfig,
+    get_configured_llm_timeout_s,
+)
 
 
 def test_llm_timeout_defaults_are_increased() -> None:
-    assert LLMConfig().timeout_s >= 120.0
-    sig_call = inspect.signature(call_llm_json)
-    assert sig_call.parameters["timeout_s"].default >= 120.0
-    sig_test = inspect.signature(check_llm_connection)
-    assert sig_test.parameters["timeout_s"].default >= 20.0
+    assert LLMConfig().timeout_s >= 180.0
+    assert DEFAULT_LLM_TIMEOUT_S >= 180.0
+    assert get_configured_llm_timeout_s() >= 180.0
+    assert DEFAULT_TEST_TIMEOUT_S >= 25.0
 
 
 def test_calc_engine_water_tank_tower_composite_breakdown_and_steps() -> None:

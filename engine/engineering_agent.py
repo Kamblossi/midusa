@@ -560,7 +560,7 @@ def run_eurocode_inquiry(
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
-    top_k: int = 5,
+    top_k: int = 4,
     corpus_dir: Path | str | None = None,
     index_dir: Path | str | None = None,
     http_post: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
@@ -583,10 +583,10 @@ def run_eurocode_inquiry(
         total_chars = 0
         for c in citations:
             snippet = str(c.get("excerpt", "")).strip()
-            if len(snippet) > 240:
-                snippet = snippet[:237].rstrip() + "..."
+            if len(snippet) > 500:
+                snippet = snippet[:497].rstrip() + "..."
             line = f"- [{c['doc_name']} | {c['clause_hint']} | p.{c['page']}]: {snippet}"
-            if total_chars + len(line) > 1500:
+            if total_chars + len(line) > 2200:
                 break
             lines.append(line)
             total_chars += len(line) + 1
