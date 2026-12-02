@@ -42,10 +42,23 @@ def test_ui_human_labels_and_tooltips_preserve_raw_keys() -> None:
         "Heel Width",
         "Base Slab Thickness",
         "Primary Stem Bar Dia (S1)",
-        "Concrete Strength (fck)",
-        "Allowable Bearing Pressure",
+        "Concrete Characteristic Strength (fck)",
+        "Allowable Soil Bearing Pressure",
+        "Shear Link Spacing",
     ):
         assert label in html
+
+
+def test_ui_two_pane_and_studio_broadcast_channel() -> None:
+    res = client.get("/?mode=studio")
+    assert res.status_code == 200
+    html = res.text
+    assert "Full-Screen CAD" in html
+    assert "Pop-Out CAD Studio" in html
+    assert 'BroadcastChannel("midusa_cad_studio")' in html
+    assert "studio-fullscreen" in html
+    assert "MIDUSA CAD STUDIO" in html
+    assert 'addEventListener("storage"' in html
 
 
 def test_ui_recipes_lists_all_six_metric_presets() -> None:
