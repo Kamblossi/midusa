@@ -323,6 +323,8 @@ def test_ui_has_byok_provider_and_dynamic_inquiry_controls() -> None:
         "Ask Eurocode Engineer",
         "Dynamic Eurocode Inquiry &amp; Design Basis",
         "Promote SI Params",
+        "Run Engineering Calculations",
+        "calc-sheet-card",
         "scheduleLiveInquiryFeedback",
         "BUTTON_EXPLAINERS",
     ):
@@ -366,6 +368,28 @@ def test_ui_llm_test_endpoint_keyless_and_mocked(monkeypatch) -> None:
     assert ok_res.status_code == 200
     assert ok_res.json()["ok"] is True
     assert "Confirmed: Live LLM Ready" in ok_res.json()["message"]
+
+
+def test_ui_calc_run_endpoint_returns_step_by_step_eurocode_sheet() -> None:
+    res = client.post(
+        "/api/calc/run",
+        json={
+            "brief": "design a water tank tower for our six-person house in Isinya",
+            "si_parameters": {
+                "tank_volume_m3": 3.0,
+                "tower_height_mm": 6000,
+                "q_allow_kpa": 150,
+                "vb0_m_s": 24,
+            },
+        },
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["typology"] == "water_tank_tower"
+    assert len(data["subsystems"]) == 3
+    assert len(data["steps"]) == 6
+    assert data["actions_si"]["Q_k_kn"] == 29.43
+    assert not re.search(r"\bACI\b", json.dumps(data), re.IGNORECASE)
 
 
 def test_ui_eurocode_corpus_status_index_and_inquire_endpoints(tmp_path: Path, monkeypatch) -> None:

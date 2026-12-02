@@ -491,6 +491,7 @@
               <button id="btn-accept-si-defaults" class="ghost btn-sm" type="button" title="Fill all open Eurocode inquiry questions with their suggested SI metric defaults.">Accept SI Defaults</button>
               <button id="btn-reinquire" class="btn-sm" type="button" title="Re-run Eurocode synthesis using your latest answers to recompute SI loads and governing checks.">Update Design Basis</button>
               <button id="btn-promote-si-params" class="primary btn-sm" type="button" title="Copy synthesized SI parameters into the CAD Parameter Grid and switch to the recommended structural recipe.">Promote SI Params &rarr; Workbench</button>
+              <button id="btn-run-calc" class="btn-sm" type="button" title="Run deterministic Eurocode ULS/SLS calculations and frame analysis from the synthesized Design Basis.">Run Engineering Calculations</button>
             </div>
             <div id="inquiry-next-steps" style="display:flex; flex-direction:column; gap:3px;"></div>
             <div id="inquiry-si-params" style="display:flex; flex-direction:column; gap:4px;"></div>
@@ -615,6 +616,28 @@
         <span id="rule-summary-pill" class="pill">0 errors</span>
       </div>
       <div class="pane-scroll">
+        <div id="calc-sheet-card" class="card">
+          <div class="card-title">
+            <span>Eurocode Calculation Sheet &amp; Frame Analysis (SI)</span>
+            <span id="calc-status-pill" class="pill">idle</span>
+          </div>
+          <div id="calc-empty" class="log-line">
+            Synthesize a Design Basis and click <strong>Run Engineering Calculations</strong> for step-by-step EN 1990–1998 checks &amp; frame analysis.
+          </div>
+          <div id="calc-body" style="display:none; flex-direction:column; gap:8px;">
+            <div id="calc-backend-note" class="log-line" style="color:var(--ink); background:var(--bg-muted); border:1px solid var(--border); border-radius:6px; padding:6px 8px;"></div>
+            <div id="calc-subsystems" style="display:flex; flex-direction:column; gap:5px;"></div>
+            <div style="max-height:240px; overflow:auto;">
+              <table>
+                <thead>
+                  <tr><th>Check</th><th>Equation &amp; Clause</th><th>Result / Limit</th><th>Util</th><th>Status</th></tr>
+                </thead>
+                <tbody id="calc-steps-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-title">Checkpoint &amp; Self-Repair Timeline</div>
           <div id="checkpoint-list" style="display:flex; flex-direction:column; gap:6px;">
@@ -2082,6 +2105,10 @@
         title: "Promote SI Params -> Workbench",
         body: "Transfers synthesized SI parameters into the CAD Parameter Grid and selects the recommended structural recipe for 3D/2D generation.",
       },
+      "btn-run-calc": {
+        title: "Run Engineering Calculations",
+        body: "Executes EN 1990/1991/1992/1993/1997 SI calculations and frame analysis (OpenSeesPy when installed, else analytical solver) with step-by-step audit.",
+      },
       "btn-save-llm": {
         title: "Save & Confirm Settings",
         body: "Stores your BYOK provider settings in browser memory only and runs a live connection test against the configured endpoint.",
@@ -2167,6 +2194,71 @@
     });
 
     loadCorpusStatus();
+
+    function renderCalcSheet(calc) {
+      $("calc-empty").style.display = "none";
+      $("calc-body").style.display = "flex";
+      const pill = $("calc-status-pill");
+      pill.textContent = `${calc.status} · max util ${calc.max_utilization}`;
+      pill.className = `pill ${calc.status === "PASS" ? "pass" : "warn"}`;
+
+      const an = calc.analysis || {};
+      const disp = an.nodal_displacements_mm || {};
+      const react = an.base_reactions_si || {};
+      $("calc-backend-note").textContent =
+        `Backend: ${an.backend || "analytical"} | Top Drift: ${disp.top_lateral_mm ?? "—"} mm | ` +
+        `Base Moment: ${react.moment_Mz_knm ?? "—"} kN·m | ${an.note || ""}`;
+
+      const subWrap = $("calc-subsystems");
+      subWrap.innerHTML = "";
+      (calc.subsystems || []).forEach((sub) => {
+        const div = document.createElement("div");
+        div.className = "citation-item";
+        const kvs = Object.entries(sub.key_outputs_si || {}).map(([k, v]) => `${k}=${v}`).join(" · ");
+        div.innerHTML = `<strong>${sub.name}</strong> <span class="unit-pill">${(sub.codes || []).join(", ")}</span><div class="log-line" style="margin-top:2px;">${kvs}</div>`;
+        subWrap.appendChild(div);
+      });
+
+      const tb = $("calc-steps-tbody");
+      tb.innerHTML = "";
+      (calc.steps || []).forEach((st) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML =
+          `<td><strong>${st.id}</strong><br/><span style="color:var(--ink-secondary)">${st.title}</span></td>` +
+          `<td><code>${st.equation}</code><br/><span class="unit-pill">${st.clause}</span></td>` +
+          `<td>${st.result_si}<br/><span style="color:var(--ink-muted)">Limit: ${st.limit_si}</span></td>` +
+          `<td>${st.utilization}</td>` +
+          `<td><span class="pill ${st.status === "PASS" ? "pass" : "warn"}">${st.status}</span></td>`;
+        tb.appendChild(tr);
+      });
+    }
+
+    $("btn-run-calc").addEventListener("click", async () => {
+      const btn = $("btn-run-calc");
+      btn.disabled = true;
+      btn.textContent = "Calculating...";
+      try {
+        const basis = state.inquiry.lastResult ? state.inquiry.lastResult.design_basis : null;
+        const res = await fetch("/api/calc/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            design_basis: basis,
+            si_parameters: state.params,
+            brief: $("ir-brief").value.trim(),
+          }),
+        });
+        const calc = await res.json();
+        if (!res.ok) throw new Error(calc.detail || "Calculation failed");
+        renderCalcSheet(calc);
+        toast(`Calculations ${calc.status} (max utilization ${calc.max_utilization})`);
+      } catch (err) {
+        toast(`Calculation error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Run Engineering Calculations";
+      }
+    });
   </script>
 </body>
 </html>

@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 import uvicorn
 
+from engine.calc_engine import run_eurocode_calculations
 from engine.code_registry import get_kenya_code_status, verify_kenya_codes_online
 from engine.dwg_bridge import DwgBridge
 from engine.engineering_agent import run_eurocode_inquiry
@@ -130,6 +131,13 @@ class LLMTestRequest(BaseModel):
     model: str | None = None
     api_key: str | None = None
     base_url: str | None = None
+
+
+class CalcRunRequest(BaseModel):
+    design_basis: dict[str, Any] | None = None
+    si_parameters: dict[str, Any] | list[dict[str, Any]] | None = None
+    brief: str = ""
+    typology: str | None = None
 
 
 def _resolve_workspace_dir(workspace_id: str) -> Path:
@@ -282,6 +290,16 @@ def api_llm_test(req: LLMTestRequest) -> dict[str, Any]:
         model=req.model,
         api_key=req.api_key,
         base_url=req.base_url,
+    )
+
+
+@app.post("/api/calc/run")
+def api_calc_run(req: CalcRunRequest) -> dict[str, Any]:
+    return run_eurocode_calculations(
+        design_basis=req.design_basis,
+        si_parameters=req.si_parameters,
+        brief=req.brief,
+        typology=req.typology,
     )
 
 

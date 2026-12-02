@@ -578,14 +578,21 @@ def run_eurocode_inquiry(
         auto_index=True,
     )
 
-    citations_block = (
-        "\n".join(
-            f"- [{c['doc_name']} | {c['clause_hint']} | p.{c['page']}]: {c['excerpt']}"
-            for c in citations
-        )
-        if citations
-        else "No local Eurocode PDFs/docs indexed yet; rely on EN 1990–EN 1998 and Kenya National Building Code 2024."
-    )
+    if citations:
+        lines: list[str] = []
+        total_chars = 0
+        for c in citations:
+            snippet = str(c.get("excerpt", "")).strip()
+            if len(snippet) > 240:
+                snippet = snippet[:237].rstrip() + "..."
+            line = f"- [{c['doc_name']} | {c['clause_hint']} | p.{c['page']}]: {snippet}"
+            if total_chars + len(line) > 1500:
+                break
+            lines.append(line)
+            total_chars += len(line) + 1
+        citations_block = "\n".join(lines)
+    else:
+        citations_block = "No local Eurocode PDFs/docs indexed yet; rely on EN 1990–EN 1998 and Kenya National Building Code 2024."
 
     user_prompt = (
         f"USER BRIEF:\n{clean_brief or '(No brief provided)'}\n\n"

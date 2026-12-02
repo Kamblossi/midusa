@@ -34,7 +34,7 @@ class LLMConfig:
     model: str = ""
     api_key: str = ""
     base_url: str = ""
-    timeout_s: float = 35.0
+    timeout_s: float = 120.0
 
 
 def normalize_provider(provider: str | None) -> str:
@@ -107,7 +107,8 @@ def _extract_json_from_text(text: str) -> dict[str, Any] | None:
 
 
 def _default_http_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float) -> Any:
-    return httpx.post(url, headers=headers, json=payload, timeout=timeout_s)
+    timeout = httpx.Timeout(timeout_s, connect=min(15.0, timeout_s))
+    return httpx.post(url, headers=headers, json=payload, timeout=timeout)
 
 
 def call_llm_json(
@@ -118,7 +119,7 @@ def call_llm_json(
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
-    timeout_s: float = 35.0,
+    timeout_s: float = 120.0,
     http_post: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
 ) -> dict[str, Any]:
     """Invoke a BYOK LLM provider expecting a JSON object response.
@@ -252,7 +253,7 @@ def test_llm_connection(
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
-    timeout_s: float = 15.0,
+    timeout_s: float = 20.0,
     http_post: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
 ) -> dict[str, Any]:
     """Verify BYOK LLM provider connectivity without persisting or returning raw API keys."""
