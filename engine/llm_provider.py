@@ -12,21 +12,23 @@ from urllib.parse import urlsplit
 
 import httpx
 
-DEFAULT_LLM_TIMEOUT_S = 180.0
-DEFAULT_TEST_TIMEOUT_S = 25.0
+DEFAULT_LLM_TIMEOUT_S: float | None = None
+DEFAULT_CONNECT_TIMEOUT_S = 30.0
+DEFAULT_TEST_TIMEOUT_S: float | None = None
 DEFAULT_MAX_TOKENS = 2048
 TRANSIENT_HTTP_STATUSES = {502, 503, 504}
 
 
-def get_configured_llm_timeout_s() -> float:
-    raw = os.environ.get("MIDUSA_LLM_TIMEOUT_S", "").strip()
-    if raw:
-        try:
-            val = float(raw)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
+def get_configured_llm_timeout_s() -> float | None:
+    for env_key in ("MIDUSA_LLM_READ_TIMEOUT_S", "MIDUSA_LLM_TIMEOUT_S"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
     return DEFAULT_LLM_TIMEOUT_S
 
 SUPPORTED_PROVIDERS = ("openai", "qwen", "gemini", "openai_compatible")
@@ -52,7 +54,7 @@ class LLMConfig:
     model: str = ""
     api_key: str = ""
     base_url: str = ""
-    timeout_s: float = DEFAULT_LLM_TIMEOUT_S
+    timeout_s: float | None = DEFAULT_LLM_TIMEOUT_S
     max_tokens: int = DEFAULT_MAX_TOKENS
 
 
@@ -125,8 +127,9 @@ def _extract_json_from_text(text: str) -> dict[str, Any] | None:
     return None
 
 
-def _default_http_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float) -> Any:
-    timeout = httpx.Timeout(timeout_s, connect=min(15.0, timeout_s))
+def _default_http_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float | None) -> Any:
+    connect_t = min(DEFAULT_CONNECT_TIMEOUT_S, timeout_s) if timeout_s is not None else DEFAULT_CONNECT_TIMEOUT_S
+    timeout = httpx.Timeout(connect=connect_t, read=timeout_s, write=30.0, pool=30.0)
     return httpx.post(url, headers=headers, json=payload, timeout=timeout)
 
 
@@ -293,8 +296,8 @@ def test_llm_connection(
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
-    timeout_s: float = DEFAULT_TEST_TIMEOUT_S,
-    http_post: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
+    timeout_s: float | None = DEFAULT_TEST_TIMEOUT_S,
+    http_post: Callable[[str, dict[str, str], dict[str, Any], float | None], Any] | None = None,
 ) -> dict[str, Any]:
     """Verify BYOK LLM provider connectivity without persisting or returning raw API keys."""
     t0 = time.perf_counter()

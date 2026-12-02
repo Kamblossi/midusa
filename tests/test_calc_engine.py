@@ -22,10 +22,10 @@ from engine.llm_provider import (
 
 
 def test_llm_timeout_defaults_are_increased() -> None:
-    assert LLMConfig().timeout_s >= 180.0
-    assert DEFAULT_LLM_TIMEOUT_S >= 180.0
-    assert get_configured_llm_timeout_s() >= 180.0
-    assert DEFAULT_TEST_TIMEOUT_S >= 25.0
+    assert LLMConfig().timeout_s is None
+    assert DEFAULT_LLM_TIMEOUT_S is None
+    assert get_configured_llm_timeout_s() is None
+    assert DEFAULT_TEST_TIMEOUT_S is None
 
 
 def test_calc_engine_water_tank_tower_composite_breakdown_and_steps() -> None:

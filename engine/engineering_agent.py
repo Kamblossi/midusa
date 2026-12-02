@@ -99,6 +99,7 @@ def _extract_si_hints(brief: str) -> dict[str, Any]:
         val = float(m_height.group(1))
         if 1.0 <= val <= 60.0:
             hints["height_m"] = val
+            hints["span_mm"] = int(round(val * 1000.0))
 
     m_fc = re.search(r"(?:c|fck|f'?c)\s*[-:]?\s*(\d{2})\b", brief, re.IGNORECASE)
     if m_fc:
@@ -223,61 +224,68 @@ def _deterministic_inquiry(
             "EN 1991-2:2003 (Traffic Loads on Bridges)",
             "EN 1992-2:2005 (Concrete Bridges — Design and Detailing)",
         ])
-        recommended_recipe = "rc_slab"
-        span_val, span_src = _ans("clear_span_mm", 3000)
-        h_val, h_src = _ans("clear_height_mm", 2000)
-        fill_val, fill_src = _ans("earth_cover_mm", 600)
+        is_stream_bridge = "bridge" in brief.lower() or "stream" in brief.lower()
+        recommended_recipe = None
+        default_span = hints.get("span_mm", 3000)
+        span_val, span_src = _ans("clear_span_mm", default_span)
+        width_val, width_src = _ans("carriageway_width_mm", 4500 if is_stream_bridge else 6000)
+        h_val, h_src = _ans("clear_height_mm", 2200 if is_stream_bridge else 2000)
+        freeboard_val, freeboard_src = _ans("freeboard_mm", 600)
+        traffic_val, traffic_src = _ans("traffic_load_model", "EN 1991-2 LM1 (300 kN Tandem + 9.0 kPa)")
         soil_val, soil_src = _ans("q_allow_kpa", 180)
         fc_val, fc_src = _ans("fc_mpa", hints.get("fc_mpa", 30))
         project_summary = (
-            f"Reinforced concrete box culvert ({span_val} mm span × {h_val} mm height, "
-            f"{fill_val} mm fill cover, q_allow = {soil_val} kPa) designed for EN 1991-2 LM1 traffic loads, "
-            f"EN 1997-1 lateral earth pressure, and KS EN 1992-1-1/EN 1992-2 durability."
+            f"{'Stream road bridge' if is_stream_bridge else 'RC box culvert'} "
+            f"({span_val} mm clear span × {width_val} mm carriageway width × {h_val} mm clearance, "
+            f"{freeboard_val} mm flood freeboard, q_allow = {soil_val} kPa) designed for {traffic_val}, "
+            f"EN 1997-1 abutment bearing/scour, and KS EN 1992-1-1 / EN 1992-2 durability."
         )
         questions = [
             {
                 "id": "clear_span_mm",
-                "question": "What clear hydraulic barrel span (mm) is required?",
+                "question": "What clear hydraulic span (mm) is required between abutment faces?",
                 "eurocode_basis": "EN 1992-2 & EN 1991-2 §4.3 (LM1 axle load distribution)",
-                "why_it_matters": "Controls top slab bending moment, shear, and wall-to-slab haunch sizing.",
-                "suggested_si_default": 3000,
+                "why_it_matters": "Controls deck slab/girder bending moment, shear, and abutment spacing.",
+                "suggested_si_default": default_span,
                 "unit": "mm",
-                "options": ["2000", "3000", "4000", "5000"],
+                "options": ["3000", "4500", "6000", "9000"],
+            },
+            {
+                "id": "carriageway_width_mm",
+                "question": "What overall carriageway / deck width (mm) is required (single-lane 4500 mm vs. two-lane 7000 mm)?",
+                "eurocode_basis": "EN 1991-2 §4.2.3 (Notional traffic lanes) & Kenya Roads Design Manual",
+                "why_it_matters": "Sets the number of notional LM1 traffic lanes and transverse deck distribution.",
+                "suggested_si_default": 4500 if is_stream_bridge else 6000,
+                "unit": "mm",
+                "options": ["3500", "4500", "6000", "7000"],
             },
             {
                 "id": "clear_height_mm",
-                "question": "What internal clear waterway height (mm) is required?",
-                "eurocode_basis": "EN 1997-1 §9 (Lateral earth pressure on culvert walls)",
-                "why_it_matters": "Determines side wall slenderness and lateral earth pressure bending.",
-                "suggested_si_default": 2000,
+                "question": "What vertical waterway clearance (mm) is required from stream bed to soffit?",
+                "eurocode_basis": "EN 1997-1 §9 (Abutment wall lateral earth pressure & hydraulic opening)",
+                "why_it_matters": "Determines abutment stem height, overturning moment, and flood capacity.",
+                "suggested_si_default": 2200 if is_stream_bridge else 2000,
                 "unit": "mm",
-                "options": ["1500", "2000", "2500", "3000"],
-            },
-            {
-                "id": "earth_cover_mm",
-                "question": "What compacted fill depth (mm) sits above the culvert top slab?",
-                "eurocode_basis": "EN 1991-2 §4.9 & EN 1991-1-1 (Fill surcharge + wheel dispersion)",
-                "why_it_matters": "Sets dead surcharge load and 45-degree axle load dispersion onto the deck.",
-                "suggested_si_default": 600,
-                "unit": "mm",
-                "options": ["300", "600", "1000", "1500"],
+                "options": ["1500", "2200", "3000", "3500"],
             },
             {
                 "id": "q_allow_kpa",
-                "question": "What is the founding bed allowable bearing pressure (kPa)?",
-                "eurocode_basis": "EN 1997-1 §6.5 (Invert slab bearing & settlement)",
-                "why_it_matters": "Verifies invert slab bearing under combined fill, water, and LM1 traffic.",
+                "question": "What is the stream-bed founding allowable soil bearing pressure (kPa)?",
+                "eurocode_basis": "EN 1997-1 §6.5 (Abutment footing bearing & scour protection)",
+                "why_it_matters": "Verifies abutment footing bearing under combined dead, LM1 traffic, and earth pressure.",
                 "suggested_si_default": 180,
                 "unit": "kPa",
                 "options": ["120", "150", "180", "250"],
             },
         ]
         si_parameters = [
-            {"key": "clear_span_mm", "label": "Clear Barrel Span", "unit": "mm", "value": span_val, "source": span_src, "rationale": "EN 1992-2 top/bottom slab design span."},
-            {"key": "clear_height_mm", "label": "Clear Barrel Height", "unit": "mm", "value": h_val, "source": h_src, "rationale": "Hydraulic opening height."},
-            {"key": "earth_cover_mm", "label": "Earth Fill Cover", "unit": "mm", "value": fill_val, "source": fill_src, "rationale": "EN 1991-2 wheel load dispersion depth."},
-            {"key": "q_allow_kpa", "label": "Allowable Bearing Pressure", "unit": "kPa", "value": soil_val, "source": soil_src, "rationale": "EN 1997-1 §6.5 invert bearing check."},
+            {"key": "clear_span_mm", "label": "Clear Bridge Span", "unit": "mm", "value": span_val, "source": "brief" if "span_mm" in hints else span_src, "rationale": "EN 1992-2 deck design span."},
+            {"key": "carriageway_width_mm", "label": "Carriageway Width", "unit": "mm", "value": width_val, "source": width_src, "rationale": "EN 1991-2 §4.2.3 notional lane width."},
+            {"key": "clear_height_mm", "label": "Waterway Clearance", "unit": "mm", "value": h_val, "source": h_src, "rationale": "Hydraulic opening height above stream bed."},
+            {"key": "freeboard_mm", "label": "Flood Freeboard", "unit": "mm", "value": freeboard_val, "source": freeboard_src, "rationale": "Clearance above design flood level."},
+            {"key": "q_allow_kpa", "label": "Allowable Bearing Pressure", "unit": "kPa", "value": soil_val, "source": soil_src, "rationale": "EN 1997-1 §6.5 abutment bearing check."},
             {"key": "fc_mpa", "label": "Concrete Strength (fck)", "unit": "MPa", "value": fc_val, "source": fc_src, "rationale": "KS EN 1992-1-1 / EN 1992-2 minimum C30/37 for XC4/XS1 exposure."},
+            {"key": "traffic_load_model", "label": "Traffic Load Model", "unit": "enum", "value": traffic_val, "source": traffic_src, "rationale": "EN 1991-2 Load Model 1 (LM1) highway/rural bridge loading."},
         ]
 
     elif typology == "warehouse_steel":

@@ -384,7 +384,6 @@
       <div class="brand-mark">M</div>
       <div>
         <div>MIDUSA CAD WORKBENCH</div>
-        <div class="brand-sub">SI Metric (mm · MPa · kN · kg · m³) · PlaneGCS + usd-brep + ezdxf</div>
       </div>
     </div>
     <div class="topbar-meta">
@@ -392,10 +391,6 @@
       <button id="btn-verify-codes" class="btn-sm" type="button">Verify KE Codes Online</button>
       <span id="hdr-corpus-pill" class="pill">Eurocodes: —</span>
       <button id="btn-toggle-byok" class="btn-sm" type="button">LLM &amp; Eurocodes</button>
-      <span id="hdr-recipe" class="pill">recipe: rc_column</span>
-      <span id="hdr-ws" class="pill">workspace: —</span>
-      <span id="hdr-ckpt" class="pill">ckpt: —</span>
-      <span id="hdr-status" class="pill">READY</span>
       <button id="btn-fullscreen-cad" class="primary btn-sm" type="button">Full-Screen CAD</button>
       <button id="btn-popout-cad" class="btn-sm" type="button">Pop-Out CAD Studio &#8599;</button>
     </div>
@@ -725,16 +720,18 @@
 
     function syncStudioStatusPills(recipeName, wsId, ckpt, statusText) {
       if (recipeName) {
-        $("hdr-recipe").textContent = `recipe: ${recipeName}`;
+        if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${recipeName}`;
         $("studio-recipe").textContent = `recipe: ${recipeName}`;
       }
-      $("hdr-ws").textContent = `workspace: ${wsId || "—"}`;
+      if ($("hdr-ws")) $("hdr-ws").textContent = `workspace: ${wsId || "—"}`;
       $("studio-ws").textContent = `workspace: ${wsId || "—"}`;
-      $("hdr-ckpt").textContent = `ckpt: v${ckpt || "—"}`;
+      if ($("hdr-ckpt")) $("hdr-ckpt").textContent = `ckpt: v${ckpt || "—"}`;
       $("studio-ckpt").textContent = `ckpt: v${ckpt || "—"}`;
       const cls = `pill ${statusText === "PASS" ? "pass" : statusText === "READY" ? "" : "warn"}`;
-      $("hdr-status").textContent = statusText || "READY";
-      $("hdr-status").className = cls;
+      if ($("hdr-status")) {
+        $("hdr-status").textContent = statusText || "READY";
+        $("hdr-status").className = cls;
+      }
       $("studio-status").textContent = statusText || "READY";
       $("studio-status").className = cls;
     }
@@ -1346,17 +1343,17 @@
         state.activeRecipe = def.name;
         sel.value = def.name;
         renderParamInputs(def.v1_params);
-        $("hdr-recipe").textContent = `recipe: ${def.name}`;
+        if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${def.name}`;
       }
     }
 
     $("recipe-select").addEventListener("change", (e) => {
       state.activeRecipe = e.target.value;
       state.briefDirty = false;
-      $("hdr-recipe").textContent = `recipe: ${state.activeRecipe}`;
+      if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${state.activeRecipe}`;
       const r = state.recipes.find((x) => x.name === state.activeRecipe);
       if (r) renderParamInputs(r.params);
-      syncStudioStatusPills(state.activeRecipe, state.workspaceId, state.activeCheckpoint, $("hdr-status").textContent);
+      syncStudioStatusPills(state.activeRecipe, state.workspaceId, state.activeCheckpoint, $("studio-status").textContent);
       broadcastStudioState();
     });
     $("btn-load-v1").addEventListener("click", () => {
@@ -1466,7 +1463,7 @@
         if (cRes.ok && out.target_template) {
           state.activeRecipe = out.target_template;
           $("recipe-select").value = out.target_template;
-          $("hdr-recipe").textContent = `recipe: ${out.target_template}`;
+          if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${out.target_template}`;
           renderParamInputs(out.params);
           const appliedPairs = [
             ...Object.entries(ir.explicit_params || {}),
@@ -1476,7 +1473,7 @@
             .join(", ");
           banner.textContent = `Resolved Recipe: ${out.target_template}${appliedPairs ? ` | Applied: ${appliedPairs}` : " (defaults loaded)"}`;
           banner.style.display = "block";
-          syncStudioStatusPills(out.target_template, state.workspaceId, state.activeCheckpoint, $("hdr-status").textContent);
+          syncStudioStatusPills(out.target_template, state.workspaceId, state.activeCheckpoint, $("studio-status").textContent);
           broadcastStudioState();
         }
       } else {
@@ -1514,7 +1511,7 @@
       if (out.target_template) {
         state.activeRecipe = out.target_template;
         $("recipe-select").value = out.target_template;
-        $("hdr-recipe").textContent = `recipe: ${out.target_template}`;
+        if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${out.target_template}`;
       }
       state.briefDirty = false;
       renderParamInputs(out.params);
@@ -2074,8 +2071,8 @@
       state.inquiry.inFlight = true;
 
       const actionLabel = source === "update"
-        ? (hasLlmKey ? `Updating Design Basis — Querying ${cfg.provider} (${cfg.model || "default"}, up to 180s)...` : "Updating Design Basis (Deterministic Eurocode Engine)...")
-        : (hasLlmKey ? `Querying LLM (${cfg.provider} · ${cfg.model || "default"}, up to 180s)...` : "Consulting Eurocodes (Deterministic Fallback)...");
+        ? (hasLlmKey ? `Updating Design Basis — Querying ${cfg.provider} (${cfg.model || "default"})...` : "Updating Design Basis (Deterministic Eurocode Engine)...")
+        : (hasLlmKey ? `Querying LLM (${cfg.provider} · ${cfg.model || "default"})...` : "Consulting Eurocodes (Deterministic Fallback)...");
 
       progressBanner.textContent = actionLabel;
       progressBanner.style.display = "block";
@@ -2085,7 +2082,7 @@
       if (!quiet) {
         askBtn.disabled = true;
         updateBtn.disabled = true;
-        askBtn.textContent = "Querying (up to 180s)...";
+        askBtn.textContent = "Querying LLM...";
         updateBtn.textContent = "Updating...";
         toast(actionLabel);
       }
@@ -2135,9 +2132,17 @@
     }
 
     const BUTTON_EXPLAINERS = {
+      "btn-parse-ir": {
+        title: "Parse Sketch / Brief (IR)",
+        body: "Extracts explicit SI dimensions from a single-member note or uploaded sketch image into the optional single-member recipe gate.",
+      },
+      "btn-build": {
+        title: "Build & Self-Repair",
+        body: "Runs the single-member parametric recipe (from Template & Presets or Parse IR) through PlaneGCS, usd-brep, ezdxf, and bounded Eurocode self-repair.",
+      },
       "btn-inquire-eurocode": {
         title: "Ask Eurocode Engineer",
-        body: "Searches the indexed Eurocode PDFs and generates tailored SI engineering questions plus a Design Basis for your brief.",
+        body: "Searches the indexed Eurocode PDFs and generates tailored SI engineering questions plus a dynamic Design Basis for any structure.",
       },
       "btn-accept-si-defaults": {
         title: "Accept SI Defaults",
@@ -2228,23 +2233,25 @@
       if (!data || !data.design_basis) return;
       const basis = data.design_basis;
       const target = basis.recommended_recipe;
-      if (target && state.recipes.some((r) => r.name === target) && target !== state.activeRecipe) {
+      const nextParams = {};
+      if (target && state.recipes.some((r) => r.name === target)) {
         state.activeRecipe = target;
         $("recipe-select").value = target;
-        $("hdr-recipe").textContent = `recipe: ${target}`;
+        if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${target}`;
         const r = state.recipes.find((x) => x.name === target);
-        if (r) state.params = structuredClone(r.params);
+        if (r) Object.assign(nextParams, structuredClone(r.params));
       }
       let updatedCount = 0;
       (basis.si_parameters || []).forEach((p) => {
-        if (p.key in state.params && p.value !== null && p.value !== undefined) {
-          state.params[p.key] = p.value;
+        if (p.key && p.value !== null && p.value !== undefined) {
+          nextParams[p.key] = p.value;
           updatedCount += 1;
         }
       });
+      state.params = nextParams;
       renderParamInputs(state.params);
       broadcastStudioState();
-      toast(`Promoted ${updatedCount} SI parameter(s) into ${state.activeRecipe}`);
+      toast(`Promoted ${updatedCount} dynamic SI parameter(s) into Workbench`);
     });
 
     loadCorpusStatus();

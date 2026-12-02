@@ -243,20 +243,27 @@ def test_byok_llm_provider_routing_and_fallback() -> None:
     assert live_test["endpoint_url"] == "https://ap-southeast-1.qwencloudapi.com/v1/chat/completions"
     assert "Confirmed: Live LLM Ready" in live_test["message"]
 
-    # 6. 180s timeout, MIDUSA_LLM_TIMEOUT_S override, max_tokens=2048, and transient ReadTimeout retry
+    # 6. Unbounded read timeout (None) by default, MIDUSA_LLM_READ_TIMEOUT_S override, max_tokens=2048, and transient ReadTimeout retry
+    import os
     import httpx
 
-    assert DEFAULT_LLM_TIMEOUT_S == 180.0
-    assert DEFAULT_TEST_TIMEOUT_S == 25.0
+    assert DEFAULT_LLM_TIMEOUT_S is None
+    assert DEFAULT_TEST_TIMEOUT_S is None
     assert DEFAULT_MAX_TOKENS == 2048
-    assert get_configured_llm_timeout_s() == 180.0
+    assert get_configured_llm_timeout_s() is None
+
+    os.environ["MIDUSA_LLM_READ_TIMEOUT_S"] = "240"
+    try:
+        assert get_configured_llm_timeout_s() == 240.0
+    finally:
+        os.environ.pop("MIDUSA_LLM_READ_TIMEOUT_S", None)
 
     retry_calls = {"n": 0}
 
-    def mock_retry_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float) -> _MockResponse:
+    def mock_retry_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float | None) -> _MockResponse:
         retry_calls["n"] += 1
         assert payload["max_tokens"] == 2048
-        assert timeout_s == 180.0
+        assert timeout_s is None
         if retry_calls["n"] == 1:
             raise httpx.ReadTimeout("simulated read timeout")
         return _MockResponse(

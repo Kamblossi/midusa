@@ -129,3 +129,27 @@ def test_ui_synthesize_and_run_endpoint_and_collapsed_templates() -> None:
     finally:
         if ws_dir.exists():
             shutil.rmtree(ws_dir, ignore_errors=True)
+
+
+def test_rongo_3m_stream_bridge_dynamic_si_and_graph_pipeline(tmp_path: Path) -> None:
+    from engine.engineering_agent import run_eurocode_inquiry
+
+    brief = "Design a 3 m stream road bridge in Rongo"
+    inq = run_eurocode_inquiry(brief=brief, answers={"carriageway_width_mm": 4500, "q_allow_kpa": 180})
+    si_map = {p["key"]: p for p in inq["design_basis"]["si_parameters"]}
+    assert si_map["clear_span_mm"]["value"] == 3000
+    assert si_map["carriageway_width_mm"]["value"] == 4500
+    assert "traffic_load_model" in si_map
+
+    synth = synthesize_structural_graph(brief=brief, design_basis=inq["design_basis"])
+    graph = StructuralGraph.model_validate(synth["graph"])
+    assert graph.metadata["clear_span_mm"] == 3000.0
+    assert graph.metadata["width_mm"] == 4500.0
+
+    calc = run_graph_analysis_and_checks(graph, design_basis=inq["design_basis"], auto_repair=True)
+    assert calc["status"] == "PASS"
+    assert calc["analysis"]["backend"] == "openseespy_3d"
+
+    cad = generate_cad_from_graph(calc["repaired_graph"], calc, tmp_path / "rongo_bridge")
+    assert Path(cad["dxf_path"]).is_file()
+    assert Path(cad["png_2d_path"]).is_file()

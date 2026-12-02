@@ -318,8 +318,8 @@ def _build_water_tank_tower_graph(brief: str, params: dict[str, Any]) -> Structu
 
 
 def _build_pedestrian_footbridge_graph(brief: str, params: dict[str, Any]) -> StructuralGraph:
-    span_mm = max(6000.0, _num(params.get("clear_span_mm"), 12000.0))
-    width_mm = 2200.0
+    span_mm = max(3000.0, _num(params.get("clear_span_mm"), 12000.0))
+    width_mm = max(1800.0, _num(params.get("carriageway_width_mm"), 2200.0))
     truss_h_mm = 1600.0
     q_allow = max(80.0, _num(params.get("q_allow_kpa"), 150.0))
     panels = 4

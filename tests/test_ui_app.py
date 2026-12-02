@@ -327,8 +327,12 @@ def test_ui_has_byok_provider_and_dynamic_inquiry_controls() -> None:
         "calc-sheet-card",
         "scheduleLiveInquiryFeedback",
         "BUTTON_EXPLAINERS",
+        '"btn-parse-ir"',
+        '"btn-build"',
     ):
         assert marker in html
+    for clutter in ('id="hdr-recipe"', 'id="hdr-ws"', 'id="hdr-ckpt"', 'id="hdr-status"', 'class="brand-sub"'):
+        assert clutter not in html
 
 
 def test_ui_llm_test_endpoint_keyless_and_mocked(monkeypatch) -> None:
