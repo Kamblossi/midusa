@@ -72,6 +72,45 @@ TEMPLATE_REQUIRED_PARAMS: dict[str, list[str]] = {
         "pitch_deg",
         "clear_span_mm",
     ],
+    "rc_strip_footing": [
+        "run_length_mm",
+        "footing_width_mm",
+        "footing_depth_mm",
+        "wall_thick_mm",
+        "cover_mm",
+        "trans_bar_dia_mm",
+        "trans_bar_spacing_mm",
+    ],
+    "rc_combined_footing": [
+        "pad_width_mm",
+        "pad_length_mm",
+        "pad_depth_mm",
+        "col1_x_mm",
+        "col2_x_mm",
+        "cover_mm",
+        "bot_bar_dia_mm",
+        "bot_spacing_mm",
+    ],
+    "rc_staircase": [
+        "going_mm",
+        "riser_mm",
+        "num_risers",
+        "flight_width_mm",
+        "waist_thick_mm",
+        "landing_length_mm",
+        "cover_mm",
+        "main_bar_dia_mm",
+        "main_spacing_mm",
+    ],
+    "steel_base_plate": [
+        "plate_width_mm",
+        "plate_length_mm",
+        "plate_thick_mm",
+        "col_depth_mm",
+        "col_width_mm",
+        "bolt_dia_mm",
+        "axial_kn",
+    ],
 }
 
 
@@ -105,6 +144,10 @@ def _detect_template(text: str, template_hint: str | None) -> tuple[str | None, 
     low = text.lower()
     keyword_map = [
         ("retaining_wall", ["retaining wall", "cantilever wall", "shear key", "backfill", "heel", "toe"]),
+        ("rc_strip_footing", ["strip footing", "strip foundation", "wall footing"]),
+        ("rc_combined_footing", ["combined footing", "combined pad", "two-column footing"]),
+        ("rc_staircase", ["staircase", "stair flight", "stairs", "waist slab", "riser", "going"]),
+        ("steel_base_plate", ["base plate", "baseplate", "anchor bolt", "pedestal", "steel column"]),
         ("layout_roof_spec", ["layout_roof_spec", "roof framing", "gable roof", "building layout", "roof", "truss", "purlin", "gable", "bays", "pitch"]),
         ("rc_pad_footing", ["pad footing", "isolated footing", "stepped footing", "footing", "blinding", "starter dowel", "soil bearing"]),
         ("rc_beam", ["ring beam", "beam", "lintel", "spandrel", "stirrup", "clear span"]),
@@ -266,8 +309,8 @@ def parse_sketch_brief(
     target_template, tmpl_inferred = _detect_template(text, template_hint)
     inferred.extend(tmpl_inferred)
 
-    # Extract member_mark (e.g. PF-10, B-04, C-01, S-01, RW-03, LR-01)
-    mark_m = re.search(r"\b((?:PF|B|C|S|RW|LR)-\d+)\b", text, flags=re.I)
+    # Extract member_mark (e.g. PF-10, SF-01, CF-01, ST-01, BP-01, B-04, C-01, S-01, RW-03, LR-01)
+    mark_m = re.search(r"\b((?:PF|SF|CF|ST|BP|B|C|S|RW|LR)-\d+)\b", text, flags=re.I)
     if mark_m:
         explicit_params["member_mark"] = mark_m.group(1).upper()
 
@@ -311,10 +354,18 @@ def parse_sketch_brief(
         d1 = _to_mm(float(v1), u1 or u_def)
         d2 = _to_mm(float(v2), u2 or u_def)
         d3 = _to_mm(float(v3), u3)
-        if target_template == "rc_pad_footing":
+        if target_template in {"rc_pad_footing", "rc_combined_footing"}:
             explicit_dims.setdefault("pad_width_mm", d1)
             explicit_dims.setdefault("pad_length_mm", d2)
             explicit_dims.setdefault("pad_depth_mm", d3)
+        elif target_template == "rc_strip_footing":
+            explicit_dims.setdefault("footing_width_mm", d1)
+            explicit_dims.setdefault("footing_depth_mm", d2)
+            explicit_dims.setdefault("run_length_mm", d3)
+        elif target_template == "steel_base_plate":
+            explicit_dims.setdefault("plate_width_mm", d1)
+            explicit_dims.setdefault("plate_length_mm", d2)
+            explicit_dims.setdefault("plate_thick_mm", d3)
         elif target_template == "rc_slab":
             explicit_dims.setdefault("length_x_mm", d1)
             explicit_dims.setdefault("length_y_mm", d2)
@@ -335,9 +386,15 @@ def parse_sketch_brief(
             v1, u1, v2, u2 = pair_re.groups()
             d1 = _to_mm(float(v1), u1 or u2)
             d2 = _to_mm(float(v2), u2)
-            if target_template == "rc_pad_footing":
+            if target_template in {"rc_pad_footing", "rc_combined_footing"}:
                 explicit_dims.setdefault("pad_width_mm", d1)
                 explicit_dims.setdefault("pad_length_mm", d2)
+            elif target_template == "rc_strip_footing":
+                explicit_dims.setdefault("footing_width_mm", d1)
+                explicit_dims.setdefault("footing_depth_mm", d2)
+            elif target_template == "steel_base_plate":
+                explicit_dims.setdefault("plate_width_mm", d1)
+                explicit_dims.setdefault("plate_length_mm", d2)
             elif target_template == "rc_slab":
                 explicit_dims.setdefault("length_x_mm", d1)
                 explicit_dims.setdefault("length_y_mm", d2)
@@ -375,15 +432,27 @@ def parse_sketch_brief(
                 else:
                     explicit_dims.setdefault("cover_mm", val)
             elif key == "width_mm":
-                if target_template == "rc_pad_footing":
+                if target_template in {"rc_pad_footing", "rc_combined_footing"}:
                     explicit_dims.setdefault("pad_width_mm", val)
+                elif target_template == "rc_strip_footing":
+                    explicit_dims.setdefault("footing_width_mm", val)
+                elif target_template == "rc_staircase":
+                    explicit_dims.setdefault("flight_width_mm", val)
+                elif target_template == "steel_base_plate":
+                    explicit_dims.setdefault("plate_width_mm", val)
                 elif target_template == "rc_slab":
                     explicit_dims.setdefault("length_x_mm", val)
                 else:
                     explicit_dims.setdefault("width_mm", val)
             elif key == "depth_mm":
-                if target_template == "rc_pad_footing":
+                if target_template in {"rc_pad_footing", "rc_combined_footing"}:
                     explicit_dims.setdefault("pad_depth_mm", val)
+                elif target_template == "rc_strip_footing":
+                    explicit_dims.setdefault("footing_depth_mm", val)
+                elif target_template == "rc_staircase":
+                    explicit_dims.setdefault("waist_thick_mm", val)
+                elif target_template == "steel_base_plate":
+                    explicit_dims.setdefault("plate_thick_mm", val)
                 elif target_template == "rc_slab":
                     explicit_dims.setdefault("thickness_mm", val)
                 elif target_template == "retaining_wall":
@@ -436,8 +505,37 @@ def parse_sketch_brief(
                 explicit_dims.setdefault(lkey, _to_mm(float(lm.group(1)), lm.group(2)))
 
     q_m = re.search(r"(?:allowable\s*bearing(?:\s*pressure)?|bearing(?:\s*pressure)?|q_allow)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*kPa\b", text, flags=re.I)
-    if q_m and target_template in {"rc_pad_footing", "retaining_wall"}:
+    if q_m and target_template in {"rc_pad_footing", "rc_strip_footing", "rc_combined_footing", "retaining_wall"}:
         explicit_dims.setdefault("q_allow_kpa", float(q_m.group(1)))
+
+    # Staircase & Baseplate specific scalars
+    if target_template == "rc_staircase":
+        for pat, skey in [
+            (r"going\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "going_mm"),
+            (r"riser\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "riser_mm"),
+            (r"waist\s*(?:thick(?:ness)?)?\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "waist_thick_mm"),
+            (r"landing\s*(?:length)?\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", "landing_length_mm"),
+        ]:
+            sm = re.search(pat, text, flags=re.I)
+            if sm:
+                explicit_dims.setdefault(skey, _to_mm(float(sm.group(1)), sm.group(2)))
+        nr_m = re.search(r"(\d+)\s*risers\b", text, flags=re.I)
+        if nr_m:
+            explicit_dims.setdefault("num_risers", float(nr_m.group(1)))
+    if target_template == "steel_base_plate":
+        bm = re.search(r"\bM(\d{2})\b", text)
+        if bm:
+            explicit_dims.setdefault("bolt_dia_mm", float(bm.group(1)))
+        am = re.search(r"(?:axial\s*load|axial|load)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*kN\b", text, flags=re.I)
+        if am:
+            explicit_dims.setdefault("axial_kn", float(am.group(1)))
+    if target_template == "rc_strip_footing":
+        llm = re.search(r"(?:line\s*load|load)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*kN/m\b", text, flags=re.I)
+        if llm:
+            explicit_dims.setdefault("line_load_kn_m", float(llm.group(1)))
+        rlm = re.search(r"(?:run\s*length|length)\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*(mm|m)\b", text, flags=re.I)
+        if rlm:
+            explicit_dims.setdefault("run_length_mm", _to_mm(float(rlm.group(1)), rlm.group(2)))
 
     # Loads (kN)
     dl_m = re.search(r"dead\s*load\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)\s*kN\b", text, flags=re.I)
@@ -482,13 +580,30 @@ def parse_sketch_brief(
             else:
                 explicit_dims.setdefault("mat_bar_dia_mm", dia)
                 explicit_dims.setdefault("mat_spacing_mm", spc)
-        elif target_template == "rc_slab":
-            if "b1_dia_mm" not in explicit_dims:
+        elif target_template in {"rc_slab", "rc_staircase"}:
+            if target_template == "rc_staircase":
+                if "main_bar_dia_mm" not in explicit_dims:
+                    explicit_dims["main_bar_dia_mm"] = dia
+                    explicit_dims["main_spacing_mm"] = spc
+                else:
+                    explicit_dims.setdefault("dist_bar_dia_mm", dia)
+                    explicit_dims.setdefault("dist_spacing_mm", spc)
+            elif "b1_dia_mm" not in explicit_dims:
                 explicit_dims["b1_dia_mm"] = dia
                 explicit_dims["b1_spacing_mm"] = spc
             else:
                 explicit_dims.setdefault("b2_dia_mm", dia)
                 explicit_dims.setdefault("b2_spacing_mm", spc)
+        elif target_template == "rc_strip_footing":
+            explicit_dims.setdefault("trans_bar_dia_mm", dia)
+            explicit_dims.setdefault("trans_bar_spacing_mm", spc)
+        elif target_template == "rc_combined_footing":
+            if "bot_bar_dia_mm" not in explicit_dims:
+                explicit_dims["bot_bar_dia_mm"] = dia
+                explicit_dims["bot_spacing_mm"] = spc
+            else:
+                explicit_dims.setdefault("top_bar_dia_mm", dia)
+                explicit_dims.setdefault("top_spacing_mm", spc)
         elif target_template == "retaining_wall":
             explicit_dims.setdefault("s1_dia_mm", dia)
             explicit_dims.setdefault("s1_spacing_mm", spc)

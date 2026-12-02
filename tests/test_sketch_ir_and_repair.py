@@ -270,3 +270,31 @@ def test_rc_beam_b04_brief_extracts_all_stated_parameters() -> None:
     assert compiled["link_mid_spacing_mm"] == 150.0
     assert compiled["fc_mpa"] == 30.0
     assert compiled["fy_mpa"] == 460.0
+
+
+@pytest.mark.parametrize(
+    ("expected_recipe", "brief"),
+    [
+        ("rc_strip_footing", "RC strip footing SF-02, 1200 mm wide by 350 mm deep, line load 120 kN/m, T12 at 150 mm"),
+        ("rc_combined_footing", "Combined footing CF-02, 1800 mm x 4200 mm x 600 mm, T16 at 150 mm"),
+        ("rc_staircase", "RC staircase flight ST-02, going 275 mm, riser 165 mm, 10 risers, waist 175 mm, T12 at 150 mm"),
+        ("steel_base_plate", "Steel base plate BP-02, 400 mm x 400 mm x 22 mm, M20 anchor bolts, axial load 850 kN"),
+    ],
+)
+def test_new_recipe_briefs_route_and_extract(expected_recipe: str, brief: str) -> None:
+    ir = parse_sketch_brief(brief)
+    assert ir["target_template"] == expected_recipe
+
+
+@pytest.mark.parametrize("recipe_name", ["rc_strip_footing", "rc_combined_footing", "rc_staircase", "steel_base_plate"])
+def test_new_recipes_bounded_repair_to_pass(tmp_path: Path, recipe_name: str) -> None:
+    v1_params = json.loads((RECIPES_DIR / recipe_name / "v1_params.json").read_text(encoding="utf-8"))
+    prov = run_bounded_repair(
+        recipe_name=recipe_name,
+        initial_params=v1_params,
+        workspace_root=tmp_path / f"repair_{recipe_name}",
+        max_retries=4,
+    )
+    assert prov["final_status"] == "PASS"
+    assert prov["attempts_used"] >= 1
+    assert len(prov["history"][0]["correction_explanations"]) >= 1

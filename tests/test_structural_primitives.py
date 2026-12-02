@@ -25,9 +25,13 @@ from engine.rebar_detailing import distribute_multi_zone
 from recipes.layout_roof_spec.build import build as build_layout_roof
 from recipes.rc_beam.build import build as build_beam
 from recipes.rc_column.build import build as build_column
+from recipes.rc_combined_footing.build import build as build_combined_footing
 from recipes.rc_pad_footing.build import build as build_pad_footing
 from recipes.rc_slab.build import build as build_slab
+from recipes.rc_staircase.build import build as build_staircase
+from recipes.rc_strip_footing.build import build as build_strip_footing
 from recipes.retaining_wall.build import build as build_retaining_wall
+from recipes.steel_base_plate.build import build as build_steel_base_plate
 from rules.validator import load_rules
 
 RECIPES_DIR = REPO_ROOT / "recipes"
@@ -55,7 +59,7 @@ def _assert_dxf_valid(dxf_path: str | Path) -> None:
 
 def test_gate_1_rule_catalog_and_profiles() -> None:
     rules = load_rules()
-    assert len(rules) == 31
+    assert len(rules) == 34
 
     p_rect = solve_rect_profile(250, 500, 5400, clear_span_mm=4800)
     assert p_rect["dof"] == 0 and p_rect["volume_m3"] == pytest.approx(0.675, abs=1e-4)
@@ -238,3 +242,29 @@ def test_gate_6_retaining_wall_and_layout_roof(tmp_path: Path) -> None:
     _assert_dxf_valid(lr2["outputs"]["dxf"])
     # Exact geometric sum: 14.580 + 2.592 + 2.2275 + 1.8225 + 0.3645 (9*0.3*0.3*0.45) + 5.346 = 26.933 m3
     assert lr2["concrete_volumes_m3"]["total_frame_structural"] == pytest.approx(26.933, abs=0.005)
+
+
+@pytest.mark.parametrize(
+    ("recipe_name", "builder_fn"),
+    [
+        ("rc_strip_footing", build_strip_footing),
+        ("rc_combined_footing", build_combined_footing),
+        ("rc_staircase", build_staircase),
+        ("steel_base_plate", build_steel_base_plate),
+    ],
+)
+def test_gate_7_new_recipes_v1_and_v2(tmp_path: Path, recipe_name: str, builder_fn) -> None:
+    s1 = builder_fn(_load_params(recipe_name, "v1"), tmp_path / f"{recipe_name}_v1", render_3d=False)
+    _assert_dxf_valid(s1["outputs"]["dxf"])
+    assert Path(s1["outputs"]["usd"]).is_file()
+    assert s1["sketch_dof"] == 0
+    assert s1["compliance"]["status"] == "FAIL"
+
+    s2 = builder_fn(_load_params(recipe_name, "v2"), tmp_path / f"{recipe_name}_v2", render_3d=False)
+    _assert_dxf_valid(s2["outputs"]["dxf"])
+    assert Path(s2["outputs"]["usd"]).is_file()
+    assert Path(s2["outputs"]["png_2d"]).is_file()
+    assert s2["sketch_dof"] == 0
+    assert s2["takeoff"]["structural_concrete_m3"] > 0
+    assert len(s2["bar_bending_schedule"]) >= 1
+    assert s2["compliance"]["status"] == "PASS"

@@ -1,0 +1,19 @@
+{
+  "member_mark": "SF-01",
+  "run_length_mm": 6000.0,
+  "footing_width_mm": 1200.0,
+  "footing_depth_mm": 350.0,
+  "wall_thick_mm": 200.0,
+  "blinding_thick_mm": 50.0,
+  "cover_mm": 75.0,
+  "trans_bar_dia_mm": 12,
+  "trans_bar_spacing_mm": 150.0,
+  "long_bar_count": 5,
+  "long_bar_dia_mm": 12,
+  "starter_bar_dia_mm": 12,
+  "starter_spacing_mm": 200.0,
+  "fc_mpa": 25.0,
+  "fy_mpa": 460.0,
+  "q_allow_kpa": 150.0,
+  "line_load_kn_m": 150.0
+}

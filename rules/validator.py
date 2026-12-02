@@ -29,8 +29,8 @@ def _check_single_rule(
         cov = float(m.get("cover_exposed_mm", params.get("cover_mm", params.get("cover_exposed_mm", 40.0))))
         return cov >= 40.0, f"cover_exposed_mm={cov} < 40.0"
     if rule_id == "R-COV-03":
-        ct = float(params.get("cover_top_mm", 25.0))
-        cb = float(params.get("cover_bot_mm", 25.0))
+        ct = float(m.get("cover_top_mm", params.get("cover_top_mm", params.get("cover_mm", 25.0))))
+        cb = float(m.get("cover_bot_mm", params.get("cover_bot_mm", params.get("cover_mm", 25.0))))
         return (ct >= 20.0 and cb >= 20.0), f"cover_top={ct}, cover_bot={cb} < 20.0"
 
     if rule_id == "R-SPC-01":
@@ -39,12 +39,13 @@ def _check_single_rule(
         return s_clr >= s_req, f"s_clear={s_clr:.1f} < {s_req:.1f}"
     if rule_id == "R-SPC-02":
         s_act = float(m.get("s_actual_mm", 0.0))
-        s_max = min(3.0 * float(params.get("pad_depth_mm", 600.0)), 450.0)
+        h_val = float(params.get("footing_depth_mm", params.get("pad_depth_mm", 600.0)))
+        s_max = min(3.0 * h_val, 450.0)
         return s_act <= s_max, f"s_actual={s_act:.1f} > {s_max:.1f}"
     if rule_id == "R-SPC-03":
         s_b1 = float(m.get("s_b1_act_mm", 0.0))
         s_b2 = float(m.get("s_b2_act_mm", 0.0))
-        h = float(params.get("thickness_mm", 150.0))
+        h = float(params.get("waist_thick_mm", params.get("thickness_mm", 150.0)))
         return (s_b1 <= min(2.0 * h, 300.0) and s_b2 <= min(3.0 * h, 450.0)), (
             f"s_b1={s_b1:.1f}, s_b2={s_b2:.1f}"
         )
@@ -122,6 +123,18 @@ def _check_single_rule(
         as_pm = float(m.get("A_s_min_pm_prov_mm2", 9999.0))
         as_req = float(m.get("A_s_min_pm_req_mm2", 0.0))
         return as_pm >= as_req, f"A_s_pm={as_pm:.1f} < {as_req:.1f}"
+    if rule_id == "R-STR-06":
+        wt = float(m.get("waist_thick_mm", params.get("waist_thick_mm", 175.0)))
+        wmin = float(m.get("waist_min_mm", 150.0))
+        return wt >= wmin, f"waist_thick={wt:.1f} < waist_min={wmin:.1f}"
+    if rule_id == "R-STL-01":
+        pt = float(m.get("plate_thick_mm", params.get("plate_thick_mm", 20.0)))
+        treq = float(m.get("t_req_mm", 0.0))
+        return pt >= treq, f"plate_thick={pt:.1f} < t_req={treq:.2f}"
+    if rule_id == "R-STL-02":
+        sig = float(m.get("sigma_jd_mpa", 0.0))
+        fjd = float(m.get("f_jd_mpa", 999.0))
+        return sig <= fjd, f"sigma_jd={sig:.2f} > f_jd={fjd:.2f}"
 
     if rule_id == "R-BRG-01":
         qg = float(m.get("q_gross_kpa", 0.0))

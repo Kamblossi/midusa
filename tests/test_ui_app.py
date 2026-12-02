@@ -55,13 +55,18 @@ def test_ui_recipes_lists_all_six_metric_presets() -> None:
     names = [r["name"] for r in data["recipes"]]
     assert names == [
         "rc_pad_footing",
+        "rc_strip_footing",
+        "rc_combined_footing",
+        "retaining_wall",
         "rc_beam",
         "rc_column",
         "rc_slab",
-        "retaining_wall",
+        "rc_staircase",
+        "steel_base_plate",
         "layout_roof_spec",
     ]
     for r in data["recipes"]:
+        assert r.get("category")
         assert isinstance(r["params"], dict) and r["params"]
         assert isinstance(r["v1_params"], dict) and r["v1_params"]
         assert isinstance(r["v2_params"], dict) and r["v2_params"]

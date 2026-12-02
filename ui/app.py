@@ -41,20 +41,41 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 RECIPE_ORDER = [
     "rc_pad_footing",
+    "rc_strip_footing",
+    "rc_combined_footing",
+    "retaining_wall",
     "rc_beam",
     "rc_column",
     "rc_slab",
-    "retaining_wall",
+    "rc_staircase",
+    "steel_base_plate",
     "layout_roof_spec",
 ]
 
 RECIPE_LABELS: dict[str, str] = {
     "rc_pad_footing": "RC Pad Footing (PF-01)",
+    "rc_strip_footing": "RC Strip Footing (SF-01)",
+    "rc_combined_footing": "RC Combined Footing (CF-01)",
+    "retaining_wall": "Cantilever Retaining Wall (RW-01)",
     "rc_beam": "RC Beam (B-01)",
     "rc_column": "RC Column (C-01)",
     "rc_slab": "RC Slab (S-01)",
-    "retaining_wall": "Cantilever Retaining Wall (RW-01)",
+    "rc_staircase": "RC Staircase Flight (ST-01)",
+    "steel_base_plate": "Steel Column Base Plate (BP-01)",
     "layout_roof_spec": "Building Layout & Roof Spec",
+}
+
+RECIPE_CATEGORIES: dict[str, str] = {
+    "rc_pad_footing": "Foundations & Retaining Walls",
+    "rc_strip_footing": "Foundations & Retaining Walls",
+    "rc_combined_footing": "Foundations & Retaining Walls",
+    "retaining_wall": "Foundations & Retaining Walls",
+    "rc_beam": "RC Superstructure",
+    "rc_column": "RC Superstructure",
+    "rc_slab": "RC Superstructure",
+    "rc_staircase": "RC Superstructure",
+    "steel_base_plate": "Steel & Connections",
+    "layout_roof_spec": "Building Envelope & Site",
 }
 
 ALLOWED_FILE_SUFFIXES = {".png", ".dxf", ".usd", ".usda", ".dwg", ".json"}
@@ -131,8 +152,10 @@ def _collect_workspace_files(ws_dir: Path, workspace_id: str) -> dict[str, str]:
 def _classify_prim(prim_path: str) -> str:
     low = prim_path.lower()
     leaf = prim_path.strip("/").split("/")[-1].lower()
-    if "blinding" in low:
+    if "blinding" in low or "grout" in low:
         return "blinding"
+    if "steel" in low or "baseplate" in low or "anchorbolt" in low:
+        return "roof"
     if "roof" in low or "truss" in low or "purlin" in low or "rafter" in low:
         return "roof"
     if "rebar" in low:
@@ -213,6 +236,7 @@ def list_recipes() -> dict[str, Any]:
             {
                 "name": name,
                 "label": RECIPE_LABELS.get(name, name),
+                "category": RECIPE_CATEGORIES.get(name, "Other"),
                 "required_params": TEMPLATE_REQUIRED_PARAMS.get(name, []),
                 "params": params,
                 "v1_params": v1_params,

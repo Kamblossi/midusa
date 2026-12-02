@@ -1,0 +1,20 @@
+{
+  "member_mark": "CF-01",
+  "pad_width_mm": 1800.0,
+  "pad_length_mm": 4200.0,
+  "pad_depth_mm": 650.0,
+  "col1_x_mm": 900.0,
+  "col2_x_mm": 3300.0,
+  "col_width_mm": 400.0,
+  "col_length_mm": 400.0,
+  "cover_mm": 75.0,
+  "bot_bar_dia_mm": 16,
+  "bot_spacing_mm": 150.0,
+  "top_bar_dia_mm": 16,
+  "top_spacing_mm": 175.0,
+  "fc_mpa": 25.0,
+  "fy_mpa": 460.0,
+  "q_allow_kpa": 180.0,
+  "P1_kn": 520.0,
+  "P2_kn": 560.0
+}

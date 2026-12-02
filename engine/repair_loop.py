@@ -83,7 +83,12 @@ def _propose_repairs(
         detail = str(f.get("detail", ""))
 
         if rid == "R-COV-01":
-            key = "pad_cover_mm" if recipe_name == "rc_pad_footing" else "cover_earth_mm"
+            if recipe_name == "rc_pad_footing":
+                key = "pad_cover_mm"
+            elif recipe_name in {"rc_strip_footing", "rc_combined_footing"}:
+                key = "cover_mm"
+            else:
+                key = "cover_earth_mm"
             old_v = float(params.get(key, 0.0))
             if old_v < 75.0:
                 updates[key] = 75.0
@@ -323,7 +328,37 @@ def _propose_repairs(
                 f"q_gross = {q_gross:.2f} kPa > q_allow = {q_allow:.2f} kPa",
                 f"Gross bearing pressure ({q_gross:.2f} kPa) exceeds allowable {q_allow:.2f} kPa under {total_load_kn:.1f} kN total load; required area A_req = {area_req_m2:.2f} m2 -> sized pad to {updates['pad_width_mm']:.0f} x {updates['pad_length_mm']:.0f} mm.",
             )
-        elif rid in {"R-STR-01", "R-STR-02"} and recipe_name == "rc_pad_footing":
+        elif rid == "R-BRG-01" and recipe_name == "rc_strip_footing":
+            old_b = float(params.get("footing_width_mm", 800.0))
+            q_gross = float(metrics.get("q_gross_kpa", 200.0))
+            q_allow = float(params.get("q_allow_kpa", 150.0))
+            new_b = max(old_b + 100.0, _ceil_step(old_b * (q_gross / max(q_allow, 1.0)) * 1.05, 50.0))
+            updates["footing_width_mm"] = new_b
+            applied.append(f"{rid}: footing_width_mm={new_b}")
+            _record(
+                rid,
+                "footing_width_mm",
+                f"{old_b:.0f} mm",
+                f"{new_b:.0f} mm",
+                f"q_gross = {q_gross:.2f} kPa > q_allow = {q_allow:.2f} kPa",
+                f"Strip footing bearing pressure ({q_gross:.2f} kPa) exceeds allowable {q_allow:.2f} kPa; widened footing_width_mm to {new_b:.0f} mm.",
+            )
+        elif rid == "R-BRG-01" and recipe_name == "rc_combined_footing":
+            old_b = float(params.get("pad_width_mm", 1400.0))
+            q_gross = float(metrics.get("q_gross_kpa", 200.0))
+            q_allow = float(params.get("q_allow_kpa", 180.0))
+            new_b = max(old_b + 100.0, _ceil_step(old_b * (q_gross / max(q_allow, 1.0)) * 1.05, 50.0))
+            updates["pad_width_mm"] = new_b
+            applied.append(f"{rid}: pad_width_mm={new_b}")
+            _record(
+                rid,
+                "pad_width_mm",
+                f"{old_b:.0f} mm",
+                f"{new_b:.0f} mm",
+                f"q_gross = {q_gross:.2f} kPa > q_allow = {q_allow:.2f} kPa",
+                f"Combined footing bearing pressure ({q_gross:.2f} kPa) exceeds allowable {q_allow:.2f} kPa; widened pad_width_mm to {new_b:.0f} mm.",
+            )
+        elif rid in {"R-STR-01", "R-STR-02"} and recipe_name in {"rc_pad_footing", "rc_combined_footing"}:
             old_h = float(updates.get("pad_depth_mm", params.get("pad_depth_mm", 400.0)))
             if rid == "R-STR-01":
                 dem = float(metrics.get("v_u_punch_mpa", 1.0))
@@ -365,6 +400,73 @@ def _propose_repairs(
                 updates["s1_dia_mm"] = nxt
                 applied.append(f"{rid}: s1_dia_mm {old_dia}->{nxt}")
                 _record(rid, "s1_dia_mm", f"T{old_dia}", f"T{nxt}", detail, f"Upgraded stem main reinforcement from T{old_dia} to T{nxt} to satisfy flexural demand.")
+            elif recipe_name == "rc_strip_footing":
+                old_dia = int(params.get("trans_bar_dia_mm", 12))
+                nxt = _next_bar_dia(old_dia)
+                updates["trans_bar_dia_mm"] = nxt
+                applied.append(f"{rid}: trans_bar_dia_mm {old_dia}->{nxt}")
+                _record(rid, "trans_bar_dia_mm", f"T{old_dia}", f"T{nxt}", detail, f"Upgraded strip footing transverse bars from T{old_dia} to T{nxt} to satisfy bending capacity and A_s,min.")
+            elif recipe_name == "rc_combined_footing":
+                old_dia = int(params.get("top_bar_dia_mm", 16))
+                nxt = _next_bar_dia(old_dia)
+                updates["top_bar_dia_mm"] = nxt
+                applied.append(f"{rid}: top_bar_dia_mm {old_dia}->{nxt}")
+                _record(rid, "top_bar_dia_mm", f"T{old_dia}", f"T{nxt}", detail, f"Upgraded combined footing top hogging bars from T{old_dia} to T{nxt} to satisfy M_Ed <= M_Rd.")
+            elif recipe_name == "rc_staircase":
+                old_dia = int(params.get("main_bar_dia_mm", 10))
+                nxt = _next_bar_dia(old_dia)
+                updates["main_bar_dia_mm"] = nxt
+                applied.append(f"{rid}: main_bar_dia_mm {old_dia}->{nxt}")
+                _record(rid, "main_bar_dia_mm", f"T{old_dia}", f"T{nxt}", detail, f"Upgraded staircase main waist bars from T{old_dia} to T{nxt} to satisfy flexural resistance.")
+        elif rid == "R-STR-06" and recipe_name == "rc_staircase":
+            old_w = float(params.get("waist_thick_mm", 120.0))
+            w_min = float(metrics.get("waist_min_mm", 160.0))
+            new_w = max(old_w + 25.0, _ceil_step(w_min, 25.0))
+            updates["waist_thick_mm"] = new_w
+            applied.append(f"{rid}: waist_thick_mm={new_w}")
+            _record(
+                rid,
+                "waist_thick_mm",
+                f"{old_w:.0f} mm",
+                f"{new_w:.0f} mm",
+                f"waist_thick = {old_w:.0f} mm < L_eff/28 = {w_min:.1f} mm",
+                f"Staircase waist thickness below span-to-depth limit ({w_min:.1f} mm); increased waist_thick_mm to {new_w:.0f} mm.",
+            )
+        elif rid == "R-STL-01" and recipe_name == "steel_base_plate":
+            old_t = float(params.get("plate_thick_mm", 12.0))
+            t_req = float(metrics.get("t_req_mm", 20.0))
+            new_t = max(old_t + 2.0, _ceil_step(t_req + 1.0, 2.0))
+            updates["plate_thick_mm"] = new_t
+            applied.append(f"{rid}: plate_thick_mm={new_t}")
+            _record(
+                rid,
+                "plate_thick_mm",
+                f"{old_t:.0f} mm",
+                f"{new_t:.0f} mm",
+                f"t_p = {old_t:.1f} mm < t_req = {t_req:.2f} mm",
+                f"Base plate thickness insufficient for cantilever bending under bearing pressure; increased plate_thick_mm to {new_t:.0f} mm per EN 1993-1-8 §6.2.5.",
+            )
+        elif rid == "R-STL-02" and recipe_name == "steel_base_plate":
+            old_w = float(params.get("plate_width_mm", 340.0))
+            old_l = float(params.get("plate_length_mm", 340.0))
+            sig = float(metrics.get("sigma_jd_mpa", 10.0))
+            fjd = max(float(metrics.get("f_jd_mpa", 10.0)), 1.0)
+            scale = math.sqrt((sig / fjd) * 1.05)
+            new_w = max(old_w + 40.0, _ceil_step(old_w * scale, 20.0))
+            new_l = max(old_l + 40.0, _ceil_step(old_l * scale, 20.0))
+            updates["plate_width_mm"] = new_w
+            updates["plate_length_mm"] = new_l
+            updates["pedestal_width_mm"] = max(float(params.get("pedestal_width_mm", 480.0)), new_w + 120.0)
+            updates["pedestal_length_mm"] = max(float(params.get("pedestal_length_mm", 480.0)), new_l + 120.0)
+            applied.append(f"{rid}: plate={new_w}x{new_l} mm")
+            _record(
+                rid,
+                "plate_width_mm, plate_length_mm, pedestal_width_mm, pedestal_length_mm",
+                f"{old_w:.0f} x {old_l:.0f} mm",
+                f"{new_w:.0f} x {new_l:.0f} mm",
+                f"sigma_jd = {sig:.2f} MPa > f_jd = {fjd:.2f} MPa",
+                f"Grout/pedestal bearing stress ({sig:.2f} MPa) exceeds design bearing strength f_jd ({fjd:.2f} MPa); enlarged base plate and pedestal.",
+            )
         elif rid == "R-STR-05" and recipe_name == "rc_slab":
             old_spc = float(params.get("b1_spacing_mm", 200.0))
             new_spc = max(100.0, old_spc - 25.0)

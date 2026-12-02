@@ -857,6 +857,46 @@
       ridge_board_mm: { label: "Ridge Board Section", unit: "mm", tip: "Timber/steel ridge board section (width x depth in mm)." },
       anchor_bolt_dia_mm: { label: "Anchor Bolt Diameter", unit: "mm", tip: "Holding-down bolt diameter anchoring wall plate to RC ring beam." },
       anchor_spacing_mm: { label: "Anchor Bolt Spacing", unit: "mm", tip: "Center-to-center spacing of holding-down anchor bolts." },
+      run_length_mm: { label: "Strip Run Length", unit: "mm", tip: "Longitudinal length of RC strip footing run." },
+      footing_width_mm: { label: "Strip Footing Width", unit: "mm", tip: "Strip footing width B sized per EN 1997-1 §6.5 for bearing <= q_allow." },
+      footing_depth_mm: { label: "Strip Footing Depth", unit: "mm", tip: "Structural thickness of strip footing." },
+      wall_thick_mm: { label: "Supported Wall Thickness", unit: "mm", tip: "Thickness of supported masonry or RC wall centered on strip footing." },
+      trans_bar_dia_mm: { label: "Transverse Bar Dia (B1)", unit: "mm", tip: "Diameter of primary transverse bending bars across strip footing." },
+      trans_bar_spacing_mm: { label: "Transverse Bar Spacing", unit: "mm", tip: "Center-to-center spacing of transverse flexural bars <= min(3h, 450 mm)." },
+      long_bar_count: { label: "Longitudinal Bar Count", unit: "count", tip: "Number of continuous longitudinal distribution bars (B2)." },
+      long_bar_dia_mm: { label: "Longitudinal Bar Dia", unit: "mm", tip: "Diameter of continuous longitudinal bars (B2)." },
+      starter_bar_dia_mm: { label: "Wall Starter Bar Dia", unit: "mm", tip: "Diameter of vertical wall starter dowels (D1)." },
+      starter_spacing_mm: { label: "Wall Starter Spacing", unit: "mm", tip: "Spacing of vertical wall starter dowels along strip run." },
+      line_load_kn_m: { label: "Service Line Load", unit: "kN/m", tip: "Characteristic vertical wall line load per meter run." },
+      col1_x_mm: { label: "Column 1 X-Position", unit: "mm", tip: "Centroid X-coordinate of first column on combined footing." },
+      col2_x_mm: { label: "Column 2 X-Position", unit: "mm", tip: "Centroid X-coordinate of second column on combined footing." },
+      P1_kn: { label: "Column 1 Axial Load", unit: "kN", tip: "Characteristic axial load on Column 1." },
+      P2_kn: { label: "Column 2 Axial Load", unit: "kN", tip: "Characteristic axial load on Column 2." },
+      going_mm: { label: "Stair Going (Tread)", unit: "mm", tip: "Horizontal tread going dimension per step (typically 250-300 mm)." },
+      riser_mm: { label: "Stair Riser Height", unit: "mm", tip: "Vertical riser height per step (typically 150-175 mm)." },
+      num_risers: { label: "Number of Risers", unit: "count", tip: "Total riser count in the stair flight." },
+      flight_width_mm: { label: "Flight Width", unit: "mm", tip: "Clear structural width of stair flight." },
+      waist_thick_mm: { label: "Waist Slab Thickness", unit: "mm", tip: "Perpendicular waist slab thickness >= L_eff/28 (KS EN 1992-1-1 §7.4.2)." },
+      landing_length_mm: { label: "Top Landing Length", unit: "mm", tip: "Horizontal length of integral top landing slab." },
+      main_bar_dia_mm: { label: "Main Waist Bar Dia", unit: "mm", tip: "Diameter of primary longitudinal stair reinforcement (B1/T1)." },
+      main_spacing_mm: { label: "Main Waist Bar Spacing", unit: "mm", tip: "Spacing of primary longitudinal stair bars <= min(2h, 300 mm)." },
+      dist_bar_dia_mm: { label: "Distribution Bar Dia", unit: "mm", tip: "Diameter of transverse distribution bars across stair width." },
+      dist_bar_spacing_mm: { label: "Distribution Bar Spacing", unit: "mm", tip: "Spacing of transverse stair distribution bars." },
+      live_load_kpa: { label: "Imposed Live Load (qk)", unit: "kPa", tip: "Characteristic imposed floor/stair live load (EN 1991-1-1)." },
+      plate_width_mm: { label: "Base Plate Width", unit: "mm", tip: "Steel base plate width; sized for EN 1993-1-8 §6.2.5 effective bearing area." },
+      plate_length_mm: { label: "Base Plate Length", unit: "mm", tip: "Steel base plate length along column depth." },
+      plate_thick_mm: { label: "Base Plate Thickness", unit: "mm", tip: "Steel base plate thickness >= t_req for cantilever bending (EN 1993-1-8 §6.2.5)." },
+      col_depth_mm: { label: "Steel Column Depth (h)", unit: "mm", tip: "Overall depth of steel UC/H-section column." },
+      col_flange_thick_mm: { label: "Column Flange Thick.", unit: "mm", tip: "Flange thickness t_f of steel column section." },
+      col_web_thick_mm: { label: "Column Web Thickness", unit: "mm", tip: "Web thickness t_w of steel column section." },
+      col_height_mm: { label: "Column Stub Height", unit: "mm", tip: "Height of steel column stub above base plate." },
+      bolt_dia_mm: { label: "Anchor Bolt Diameter", unit: "mm", tip: "Nominal diameter of Grade 8.8 holding-down anchor bolts (M16, M20, M24)." },
+      bolt_edge_dist_mm: { label: "Bolt Edge Distance", unit: "mm", tip: "Distance from base plate edge to anchor bolt centerline." },
+      grout_thick_mm: { label: "Non-Shrink Grout Thick.", unit: "mm", tip: "Bedding mortar/grout thickness beneath steel base plate (typically 25-50 mm)." },
+      pedestal_width_mm: { label: "RC Pedestal Width", unit: "mm", tip: "Width of supporting reinforced concrete pedestal." },
+      pedestal_length_mm: { label: "RC Pedestal Length", unit: "mm", tip: "Length of supporting reinforced concrete pedestal." },
+      fy_plate_mpa: { label: "Plate Yield (fy)", unit: "MPa", tip: "Characteristic yield strength of structural steel base plate (S275 / S355)." },
+      axial_kn: { label: "Design Axial Load (NEd)", unit: "kN", tip: "Design axial compression force N_Ed transferred through base plate." },
     };
 
     function humanizeParamKey(rawKey) {
@@ -974,11 +1014,19 @@
       state.recipes = data.recipes;
       const sel = $("recipe-select");
       sel.innerHTML = "";
+      const groups = new Map();
       state.recipes.forEach((r) => {
+        const cat = r.category || "Structural Recipes";
+        if (!groups.has(cat)) {
+          const og = document.createElement("optgroup");
+          og.label = cat;
+          groups.set(cat, og);
+          sel.appendChild(og);
+        }
         const opt = document.createElement("option");
         opt.value = r.name;
         opt.textContent = r.label;
-        sel.appendChild(opt);
+        groups.get(cat).appendChild(opt);
       });
       const def = state.recipes.find((r) => r.name === "rc_column") || state.recipes[0];
       if (def) {

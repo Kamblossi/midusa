@@ -1,0 +1,17 @@
+{
+  "member_mark": "ST-01",
+  "going_mm": 275.0,
+  "riser_mm": 165.0,
+  "num_risers": 10,
+  "flight_width_mm": 1200.0,
+  "waist_thick_mm": 120.0,
+  "landing_length_mm": 1200.0,
+  "cover_mm": 25.0,
+  "main_bar_dia_mm": 10,
+  "main_spacing_mm": 200.0,
+  "dist_bar_dia_mm": 10,
+  "dist_spacing_mm": 250.0,
+  "fc_mpa": 25.0,
+  "fy_mpa": 460.0,
+  "live_load_kpa": 4.0
+}
