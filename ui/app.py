@@ -23,11 +23,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 import uvicorn
 
-from engine.calc_engine import run_eurocode_calculations
+from engine.calc_engine import run_eurocode_calculations, run_graph_analysis_and_checks
 from engine.code_registry import get_kenya_code_status, verify_kenya_codes_online
 from engine.dwg_bridge import DwgBridge
 from engine.engineering_agent import run_eurocode_inquiry
 from engine.eurocode_rag import get_corpus_status, index_eurocodes
+from engine.graph_cad import generate_cad_from_graph
 from engine.llm_provider import test_llm_connection
 from engine.repair_loop import run_bounded_repair
 from engine.sketch_ir import (
@@ -36,6 +37,7 @@ from engine.sketch_ir import (
     make_env_vision_extractor,
     parse_sketch_brief,
 )
+from engine.structural_graph import synthesize_structural_graph
 from engine.workspace import WorkspaceManager
 
 RECIPES_DIR = REPO_ROOT / "recipes"
@@ -138,6 +140,16 @@ class CalcRunRequest(BaseModel):
     si_parameters: dict[str, Any] | list[dict[str, Any]] | None = None
     brief: str = ""
     typology: str | None = None
+
+
+class SynthesizeAndRunRequest(BaseModel):
+    brief: str = ""
+    design_basis: dict[str, Any] | None = None
+    provider: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    base_url: str | None = None
+    workspace_id: str | None = None
 
 
 def _resolve_workspace_dir(workspace_id: str) -> Path:
@@ -303,6 +315,54 @@ def api_calc_run(req: CalcRunRequest) -> dict[str, Any]:
     )
 
 
+@app.post("/api/design/synthesize-and-run")
+def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any]:
+    WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
+    if req.workspace_id:
+        workspace_id = req.workspace_id
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", workspace_id):
+            raise HTTPException(status_code=400, detail="Invalid workspace_id")
+    else:
+        workspace_id = f"graph_{uuid.uuid4().hex[:8]}"
+    ws_dir = (WORKSPACES_ROOT / workspace_id).resolve()
+    ws_dir.mkdir(parents=True, exist_ok=True)
+
+    synth = synthesize_structural_graph(
+        brief=req.brief,
+        design_basis=req.design_basis,
+        provider=req.provider,
+        model=req.model,
+        api_key=req.api_key,
+        base_url=req.base_url,
+    )
+    calc = run_graph_analysis_and_checks(
+        synth["graph"],
+        design_basis=req.design_basis,
+        auto_repair=True,
+    )
+    cad = generate_cad_from_graph(calc["repaired_graph"], calc, ws_dir)
+    (ws_dir / "structural_graph.json").write_text(
+        json.dumps(calc["repaired_graph"], indent=2), encoding="utf-8"
+    )
+    (ws_dir / "calc_report.json").write_text(
+        json.dumps(calc, indent=2), encoding="utf-8"
+    )
+    files = _collect_workspace_files(ws_dir, workspace_id)
+    return {
+        "workspace_id": workspace_id,
+        "mode": synth["mode"],
+        "provider": synth["provider"],
+        "model": synth["model"],
+        "fallback_reason": synth["fallback_reason"],
+        "graph": calc["repaired_graph"],
+        "calc": calc,
+        "scene_3d": cad["scene_3d"],
+        "mesh_url": f"/api/workspace/{workspace_id}/mesh",
+        "png_2d_url": files.get("png_2d"),
+        "files": files,
+    }
+
+
 @app.get("/api/recipes")
 def list_recipes() -> dict[str, Any]:
     recipes: list[dict[str, Any]] = []
@@ -451,9 +511,12 @@ def api_build(req: BuildRequest) -> dict[str, Any]:
 @app.get("/api/workspace/{workspace_id}/mesh")
 def api_workspace_mesh(workspace_id: str) -> dict[str, Any]:
     ws_dir = _resolve_workspace_dir(workspace_id)
+    scene_json = ws_dir / "scene_3d.json"
     summary = _read_json_if_exists(ws_dir / "summary.json") or {}
     usd_candidate = summary.get("outputs", {}).get("usd")
     usd_path = Path(usd_candidate) if usd_candidate else None
+    if (usd_path is None or not usd_path.is_file()) and scene_json.is_file():
+        return json.loads(scene_json.read_text(encoding="utf-8"))
     if usd_path is None or not usd_path.is_file():
         usd_files = sorted(ws_dir.glob("*.usd")) + sorted(ws_dir.glob("*.usda"))
         if not usd_files:

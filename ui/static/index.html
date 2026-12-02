@@ -491,8 +491,9 @@
             <div class="btn-row">
               <button id="btn-accept-si-defaults" class="ghost btn-sm" type="button" title="Fill all open Eurocode inquiry questions with their suggested SI metric defaults.">Accept SI Defaults</button>
               <button id="btn-reinquire" class="btn-sm" type="button" title="Re-run Eurocode synthesis using your latest answers to recompute SI loads and governing checks.">Update Design Basis</button>
-              <button id="btn-promote-si-params" class="primary btn-sm" type="button" title="Copy synthesized SI parameters into the CAD Parameter Grid and switch to the recommended structural recipe.">Promote SI Params &rarr; Workbench</button>
+              <button id="btn-promote-si-params" class="ghost btn-sm" type="button" title="Copy synthesized SI parameters into the CAD Parameter Grid and switch to the recommended structural recipe.">Promote SI Params &rarr; Workbench</button>
               <button id="btn-run-calc" class="btn-sm" type="button" title="Run deterministic Eurocode ULS/SLS calculations and frame analysis from the synthesized Design Basis.">Run Engineering Calculations</button>
+              <button id="btn-synth-and-run" class="primary btn-sm" type="button" title="Synthesize a full 3D StructuralGraph, solve all EN 1990 combinations in OpenSeesPy, run Eurocode checks, and generate 2D DXF/PNG + 3D CAD.">Generate Design, Calculations &amp; CAD</button>
             </div>
             <div id="inquiry-next-steps" style="display:flex; flex-direction:column; gap:3px;"></div>
             <div id="inquiry-si-params" style="display:flex; flex-direction:column; gap:4px;"></div>
@@ -500,15 +501,20 @@
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-title">Template &amp; Presets</div>
-          <label for="recipe-select">Structural Recipe</label>
-          <select id="recipe-select"></select>
-          <div class="btn-row">
-            <button id="btn-load-v1" class="ghost btn-sm">Load v1 Baseline</button>
-            <button id="btn-load-v2" class="ghost btn-sm">Load v2 Repaired</button>
+        <details id="templates-presets-details" class="card">
+          <summary id="templates-presets-summary" class="card-title" style="cursor:pointer; list-style:none;" tabindex="0" title="Optional single-member shortcut only — not needed for full structures designed via Ask Eurocode Engineer and Generate Design, Calculations & CAD.">
+            <span>Template &amp; Presets (Optional Single-Member Shortcut)</span>
+            <span class="pill" style="font-size:10px;">Collapsed &#9432;</span>
+          </summary>
+          <div style="display:flex; flex-direction:column; gap:8px; margin-top:4px;">
+            <label for="recipe-select">Structural Recipe</label>
+            <select id="recipe-select"></select>
+            <div class="btn-row">
+              <button id="btn-load-v1" class="ghost btn-sm">Load v1 Baseline</button>
+              <button id="btn-load-v2" class="ghost btn-sm">Load v2 Repaired</button>
+            </div>
           </div>
-        </div>
+        </details>
 
         <div class="card">
           <div class="card-title">
@@ -2149,6 +2155,14 @@
         title: "Run Engineering Calculations",
         body: "Executes EN 1990/1991/1992/1993/1997 SI calculations and frame analysis (OpenSeesPy when installed, else analytical solver) with step-by-step audit.",
       },
+      "btn-synth-and-run": {
+        title: "Generate Design, Calculations & CAD",
+        body: "Synthesizes a complete 3D StructuralGraph from your Design Basis, solves EN 1990 load combinations in OpenSeesPy 3D, verifies Eurocode checks (with auto-upsizing), and generates 2D DXF/PNG + 3D CAD.",
+      },
+      "templates-presets-summary": {
+        title: "Template & Presets (Optional Shortcut)",
+        body: "Optional single-member shortcut only (e.g. isolated pad footing, column, or beam). Not needed for full multi-part structures designed via the Eurocode Engineer.",
+      },
       "btn-save-llm": {
         title: "Save & Confirm Settings",
         body: "Stores your BYOK provider settings in browser memory only and runs a live connection test against the configured endpoint.",
@@ -2297,6 +2311,50 @@
       } finally {
         btn.disabled = false;
         btn.textContent = "Run Engineering Calculations";
+      }
+    });
+
+    $("btn-synth-and-run").addEventListener("click", async () => {
+      const btn = $("btn-synth-and-run");
+      const cfg = getByokConfig();
+      const basis = state.inquiry.lastResult ? state.inquiry.lastResult.design_basis : null;
+      btn.disabled = true;
+      btn.textContent = "Synthesizing Graph, OpenSeesPy & CAD...";
+      toast("Synthesizing 3D StructuralGraph, solving in OpenSeesPy, and generating 2D/3D CAD...");
+      try {
+        const res = await fetch("/api/design/synthesize-and-run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            brief: $("ir-brief").value.trim(),
+            design_basis: basis,
+            provider: cfg.provider,
+            model: cfg.model || null,
+            api_key: cfg.api_key || null,
+            base_url: cfg.base_url || null,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Synthesis failed");
+        renderCalcSheet(data.calc);
+        const wsPayload = {
+          workspace_id: data.workspace_id,
+          recipe_name: data.graph.typology,
+          final_status: data.calc.status,
+          restored_checkpoint: "graph",
+          mesh_url: data.mesh_url,
+          png_2d_url: data.png_2d_url,
+          files: data.files || {},
+          rules: { status: data.calc.status, errors: [], warnings: [] },
+        };
+        applyWorkspaceState(wsPayload, "graph");
+        broadcastStudioState();
+        toast(`Generated ${data.graph.nodes.length}-node StructuralGraph (${data.calc.status}, ${data.scene_3d.prim_count} 3D prims)`);
+      } catch (err) {
+        toast(`Synthesis error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Generate Design, Calculations & CAD";
       }
     });
   </script>

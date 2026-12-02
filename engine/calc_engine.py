@@ -6,6 +6,7 @@ import math
 from typing import Any
 
 from engine.code_registry import get_kenya_code_status
+from engine.structural_graph import StructuralGraph
 
 
 def _to_float(val: Any, default: float) -> float:
@@ -476,4 +477,381 @@ def run_eurocode_calculations(
         "analysis": analysis,
         "subsystems": subsystems,
         "steps": steps,
+    }
+
+
+def _section_properties_si(member: Any) -> dict[str, float]:
+    """Return SI (m, kPa, MPa) section and material properties for any StructuralMember."""
+    w_m = max(0.02, float(member.width_mm) / 1000.0)
+    d_m = max(0.02, float(member.depth_mm) / 1000.0)
+    t_m = max(0.002, float(member.wall_thick_mm or 6.0) / 1000.0)
+    stype = member.section_type
+
+    if stype == "rect":
+        area = w_m * d_m
+        iy = (w_m * (d_m ** 3)) / 12.0
+        iz = (d_m * (w_m ** 3)) / 12.0
+        j = 0.141 * min(w_m, d_m) ** 3 * max(w_m, d_m)
+    elif stype == "circ":
+        r = w_m / 2.0
+        area = math.pi * (r ** 2)
+        iy = iz = (math.pi * (r ** 4)) / 4.0
+        j = 2.0 * iy
+    elif stype == "chs":
+        ro = w_m / 2.0
+        ri = max(0.002, ro - t_m)
+        area = math.pi * (ro ** 2 - ri ** 2)
+        iy = iz = (math.pi * (ro ** 4 - ri ** 4)) / 4.0
+        j = 2.0 * iy
+    else:
+        # rhs or i_section
+        wi = max(0.005, w_m - 2.0 * t_m)
+        di = max(0.005, d_m - 2.0 * t_m)
+        area = max(1e-4, w_m * d_m - wi * di)
+        iy = max(1e-7, (w_m * (d_m ** 3) - wi * (di ** 3)) / 12.0)
+        iz = max(1e-7, (d_m * (w_m ** 3) - di * (wi ** 3)) / 12.0)
+        j = max(1e-7, (iy + iz) * 0.5)
+
+    mat = (member.material or "S275").upper()
+    if "C30" in mat:
+        e_kpa, g_kpa, strength_mpa, is_steel = 33.0e6, 13.75e6, 30.0, False
+    elif "C25" in mat or "C20" in mat or "RC" in mat or "CONC" in mat:
+        e_kpa, g_kpa, strength_mpa, is_steel = 31.0e6, 12.9e6, 25.0, False
+    elif "TIMBER" in mat or "C24" in mat:
+        e_kpa, g_kpa, strength_mpa, is_steel = 11.0e6, 0.69e6, 24.0, False
+    elif "S355" in mat:
+        e_kpa, g_kpa, strength_mpa, is_steel = 210.0e6, 81.0e6, 355.0, True
+    else:
+        e_kpa, g_kpa, strength_mpa, is_steel = 210.0e6, 81.0e6, 275.0, True
+
+    if member.release in {"pinned_ends", "tension_only"}:
+        iy *= 0.10
+        iz *= 0.10
+
+    return {
+        "A_m2": area,
+        "Iy_m4": iy,
+        "Iz_m4": iz,
+        "J_m4": j,
+        "E_kpa": e_kpa,
+        "G_kpa": g_kpa,
+        "strength_mpa": strength_mpa,
+        "is_steel": 1.0 if is_steel else 0.0,
+    }
+
+
+def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
+    """Assemble and solve a 3D StructuralGraph in OpenSeesPy across EN 1990 load combinations."""
+    import openseespy.opensees as ops
+
+    combos = {
+        "ULS_GRAVITY": {"G_k": 1.35, "Q_k": 1.50, "W_k": 0.0, "E_k": 0.0},
+        "ULS_WIND_FULL": {"G_k": 1.35, "Q_k": 1.05, "W_k": 1.50, "E_k": 0.0},
+        "ULS_WIND_UPLIFT": {"G_k": 1.00, "Q_k": 0.0, "W_k": 1.50, "E_k": 0.0},
+        "SLS_CHAR": {"G_k": 1.00, "Q_k": 1.00, "W_k": 0.0, "E_k": 0.0},
+    }
+
+    node_tag_map = {n.id: idx + 1 for idx, n in enumerate(graph.nodes)}
+    member_props = {m.id: _section_properties_si(m) for m in graph.members}
+    node_lookup = {n.id: n for n in graph.nodes}
+
+    combo_results: dict[str, Any] = {}
+    peak_member_forces: dict[str, dict[str, float]] = {
+        m.id: {"N_kn": 0.0, "V_kn": 0.0, "M_knm": 0.0} for m in graph.members
+    }
+    peak_reactions: dict[str, dict[str, float]] = {
+        s.node_id: {"Rx_kn": 0.0, "Ry_kn": 0.0, "Rz_kn": 0.0, "M_knm": 0.0} for s in graph.supports
+    }
+    sls_reactions: dict[str, float] = {s.node_id: 0.0 for s in graph.supports}
+    max_disp_mm = 0.0
+    sls_disp_mm = 0.0
+
+    for cname, factors in combos.items():
+        ops.wipe()
+        ops.model("basic", "-ndm", 3, "-ndf", 6)
+
+        for n in graph.nodes:
+            tag = node_tag_map[n.id]
+            ops.node(tag, n.x_mm / 1000.0, n.y_mm / 1000.0, n.z_mm / 1000.0)
+            if n.restraint == "fixed":
+                ops.fix(tag, 1, 1, 1, 1, 1, 1)
+            elif n.restraint == "pinned":
+                ops.fix(tag, 1, 1, 1, 0, 0, 0)
+            elif n.restraint == "roller":
+                ops.fix(tag, 0, 1, 1, 0, 0, 0)
+
+        # Two geometric transformations: tag 1 for vertical members, tag 2 for horizontal/inclined
+        ops.geomTransf("Linear", 1, 1.0, 0.0, 0.0)
+        ops.geomTransf("Linear", 2, 0.0, 0.0, 1.0)
+
+        for idx, m in enumerate(graph.members, start=1):
+            n1 = node_lookup[m.start_node]
+            n2 = node_lookup[m.end_node]
+            dx = abs(n2.x_mm - n1.x_mm)
+            dy = abs(n2.y_mm - n1.y_mm)
+            transf_tag = 1 if (dx < 1.0 and dy < 1.0) else 2
+            p = member_props[m.id]
+            ops.element(
+                "elasticBeamColumn",
+                idx,
+                node_tag_map[m.start_node],
+                node_tag_map[m.end_node],
+                p["A_m2"],
+                p["E_kpa"],
+                p["G_kpa"],
+                p["J_m4"],
+                p["Iy_m4"],
+                p["Iz_m4"],
+                transf_tag,
+            )
+
+        ops.timeSeries("Linear", 1)
+        ops.pattern("Plain", 1, 1)
+        nodal_f: dict[int, list[float]] = {tag: [0.0, 0.0, 0.0] for tag in node_tag_map.values()}
+        for ld in graph.loads:
+            gamma = factors.get(ld.load_case, 0.0)
+            if gamma == 0.0:
+                continue
+            if ld.target_type == "node" and ld.target_id in node_tag_map:
+                t = node_tag_map[ld.target_id]
+                nodal_f[t][0] += gamma * ld.fx_kn
+                nodal_f[t][1] += gamma * ld.fy_kn
+                nodal_f[t][2] += gamma * ld.fz_kn
+
+        for tag, (fx, fy, fz) in nodal_f.items():
+            if abs(fx) > 1e-9 or abs(fy) > 1e-9 or abs(fz) > 1e-9:
+                ops.load(tag, fx, fy, fz, 0.0, 0.0, 0.0)
+
+        ops.system("BandGeneral")
+        ops.numberer("RCM")
+        ops.constraints("Plain")
+        ops.integrator("LoadControl", 1.0)
+        ops.algorithm("Linear")
+        ops.analysis("Static")
+        ops.analyze(1)
+        ops.reactions()
+
+        c_max_disp = 0.0
+        for n in graph.nodes:
+            tag = node_tag_map[n.id]
+            dx_mm = float(ops.nodeDisp(tag, 1)) * 1000.0
+            dy_mm = float(ops.nodeDisp(tag, 2)) * 1000.0
+            dz_mm = float(ops.nodeDisp(tag, 3)) * 1000.0
+            mag = math.sqrt(dx_mm ** 2 + dy_mm ** 2 + dz_mm ** 2)
+            c_max_disp = max(c_max_disp, mag)
+        max_disp_mm = max(max_disp_mm, c_max_disp)
+        if cname == "SLS_CHAR":
+            sls_disp_mm = c_max_disp
+
+        for s in graph.supports:
+            tag = node_tag_map[s.node_id]
+            rx = float(ops.nodeReaction(tag, 1))
+            ry = float(ops.nodeReaction(tag, 2))
+            rz = float(ops.nodeReaction(tag, 3))
+            mx = float(ops.nodeReaction(tag, 4))
+            my = float(ops.nodeReaction(tag, 5))
+            mz = float(ops.nodeReaction(tag, 6))
+            m_res = math.sqrt(mx ** 2 + my ** 2 + mz ** 2)
+            if cname == "SLS_CHAR":
+                sls_reactions[s.node_id] = max(sls_reactions[s.node_id], rz)
+            pr = peak_reactions[s.node_id]
+            if abs(rz) >= abs(pr["Rz_kn"]):
+                pr["Rx_kn"] = round(rx, 2)
+                pr["Ry_kn"] = round(ry, 2)
+                pr["Rz_kn"] = round(rz, 2)
+                pr["M_knm"] = round(m_res, 2)
+
+        for idx, m in enumerate(graph.members, start=1):
+            forces = ops.eleForce(idx)
+            # Local/global 6-DOF end forces [fx1, fy1, fz1, mx1, my1, mz1, ...]
+            n_val = math.sqrt(float(forces[0]) ** 2 + float(forces[1]) ** 2 + float(forces[2]) ** 2)
+            v_val = math.sqrt(float(forces[0]) ** 2 + float(forces[1]) ** 2)
+            m_val = max(
+                math.sqrt(float(forces[3]) ** 2 + float(forces[4]) ** 2 + float(forces[5]) ** 2),
+                math.sqrt(float(forces[9]) ** 2 + float(forces[10]) ** 2 + float(forces[11]) ** 2),
+            )
+            pm = peak_member_forces[m.id]
+            pm["N_kn"] = max(pm["N_kn"], round(n_val, 2))
+            pm["V_kn"] = max(pm["V_kn"], round(v_val, 2))
+            pm["M_knm"] = max(pm["M_knm"], round(m_val, 2))
+
+        combo_results[cname] = {"max_disp_mm": round(c_max_disp, 3)}
+
+    ops.wipe()
+    return {
+        "backend": "openseespy_3d",
+        "openseespy_installed": True,
+        "combinations": combo_results,
+        "max_disp_mm": round(max_disp_mm, 3),
+        "sls_disp_mm": round(sls_disp_mm, 3),
+        "member_forces": peak_member_forces,
+        "support_reactions": peak_reactions,
+        "sls_support_rz_kn": sls_reactions,
+    }
+
+
+def _evaluate_graph_checks(
+    graph: StructuralGraph,
+    solved: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Run Eurocode member-group, support bearing, and SLS drift checks on solved OpenSeesPy forces."""
+    steps: list[dict[str, Any]] = []
+    failing_targets: list[str] = []
+    m_forces = solved["member_forces"]
+
+    # Group members by `group`
+    groups: dict[str, list[Any]] = {}
+    for m in graph.members:
+        groups.setdefault(m.group, []).append(m)
+
+    step_num = 1
+    for gname, members in sorted(groups.items()):
+        rep = members[0]
+        props = _section_properties_si(rep)
+        max_n = max((m_forces[m.id]["N_kn"] for m in members), default=0.0)
+        max_m = max((m_forces[m.id]["M_knm"] for m in members), default=0.0)
+        is_steel = bool(props["is_steel"])
+        area_mm2 = props["A_m2"] * 1e6
+
+        if is_steel:
+            fy = props["strength_mpa"]
+            n_rd = round((area_mm2 * fy / 1.00) / 1000.0 * 0.72, 2)  # EN 1993-1-1 buckling reduction ~0.72
+            w_pl_mm3 = (props["Iy_m4"] / max(0.02, rep.depth_mm / 2000.0)) * 1e9 * 1.1
+            m_rd = round((w_pl_mm3 * fy / 1.00) / 1e6, 2)
+            clause = "EN 1993-1-1 §6.2 & §6.3"
+            eq = "N_Ed / N_b,Rd + M_Ed / M_c,Rd <= 1.0"
+        else:
+            fcd = 0.85 * props["strength_mpa"] / 1.50
+            fyd = 500.0 / 1.15
+            as_mm2 = max(452.0, 0.012 * area_mm2)
+            n_rd = round((0.8 * area_mm2 * fcd + as_mm2 * fyd) / 1000.0, 2)
+            m_rd = round((as_mm2 * fyd * 0.8 * (rep.depth_mm - 40.0)) / 1e6, 2)
+            clause = "KS EN 1992-1-1:2004/NA:2025 §6.1"
+            eq = "N_Ed / N_Rd + M_Ed / M_Rd <= 1.0"
+
+        util = round((max_n / max(1.0, n_rd)) + (max_m / max(1.0, m_rd)), 3)
+        st = _make_step(
+            f"CALC-{step_num:02d}",
+            f"Member Group {gname} ({rep.role})",
+            f"{rep.material} {rep.section_type.upper()} {int(rep.width_mm)}x{int(rep.depth_mm)} mm",
+            eq,
+            {"N_Ed_kn": max_n, "M_Ed_knm": max_m, "N_Rd_kn": n_rd, "M_Rd_knm": m_rd},
+            {"gamma_M": 1.0} if is_steel else {"gamma_c": 1.50, "gamma_s": 1.15},
+            util,
+            "ratio",
+            1.0,
+            "ratio",
+            clause,
+        )
+        steps.append(st)
+        if st["status"] == "FAIL":
+            failing_targets.append(f"group:{gname}")
+        step_num += 1
+
+    # Support bearing checks (EN 1997-1 §6.5)
+    max_q_sls = 0.0
+    max_q_allow = 150.0
+    worst_sup = None
+    for s in graph.supports:
+        rz_sls = max(0.0, solved["sls_support_rz_kn"].get(s.node_id, 0.0))
+        area_m2 = (s.width_mm / 1000.0) * (s.length_mm / 1000.0)
+        q_sls = round(rz_sls / max(0.1, area_m2), 2)
+        if q_sls >= max_q_sls:
+            max_q_sls = q_sls
+            max_q_allow = s.q_allow_kpa
+            worst_sup = s
+
+    if worst_sup is not None:
+        st_sup = _make_step(
+            f"CALC-{step_num:02d}",
+            "Foundations & Geotechnical",
+            f"Pad Footing Bearing ({int(worst_sup.width_mm)}x{int(worst_sup.length_mm)} mm)",
+            "q_sls = R_z,SLS / (B * L) <= q_allow",
+            {"R_z_SLS_kn": round(solved["sls_support_rz_kn"].get(worst_sup.node_id, 0.0), 2), "q_allow_kpa": max_q_allow},
+            {"SLS_char": 1.0},
+            max_q_sls,
+            "kPa",
+            max_q_allow,
+            "kPa",
+            "EN 1997-1 §6.5 & Kenya Building Code 2024",
+        )
+        steps.append(st_sup)
+        if st_sup["status"] == "FAIL":
+            failing_targets.append("supports")
+        step_num += 1
+
+    # SLS Drift / Deflection check (EN 1990 Annex A1.4)
+    span_or_h_mm = max(
+        [abs(n.z_mm) for n in graph.nodes] + [abs(n.x_mm) for n in graph.nodes] + [3000.0]
+    )
+    drift_limit_mm = round(span_or_h_mm / 300.0, 2)
+    st_sls = _make_step(
+        f"CALC-{step_num:02d}",
+        "Serviceability (SLS)",
+        "Maximum Nodal Drift / Deflection",
+        "delta_SLS <= L_or_H / 300",
+        {"L_or_H_mm": span_or_h_mm, "sls_disp_mm": solved["sls_disp_mm"]},
+        {"SLS_char": 1.0},
+        solved["sls_disp_mm"],
+        "mm",
+        drift_limit_mm,
+        "mm",
+        "EN 1990 Annex A1.4 / EN 1993-1-1 §7.2",
+    )
+    steps.append(st_sls)
+    return steps, failing_targets
+
+
+def run_graph_analysis_and_checks(
+    graph: StructuralGraph | dict[str, Any],
+    design_basis: dict[str, Any] | None = None,
+    auto_repair: bool = True,
+) -> dict[str, Any]:
+    """Solve any StructuralGraph in 3D OpenSeesPy, run Eurocode checks, and auto-upsize if needed."""
+    g_model = graph if isinstance(graph, StructuralGraph) else StructuralGraph.model_validate(graph)
+    repair_actions: list[str] = []
+
+    solved = _solve_graph_opensees_3d(g_model)
+    steps, failing = _evaluate_graph_checks(g_model, solved)
+
+    if auto_repair and failing:
+        for _ in range(2):
+            if not failing:
+                break
+            for target in failing:
+                if target.startswith("group:"):
+                    gname = target.split(":", 1)[1]
+                    for m in g_model.members:
+                        if m.group == gname:
+                            m.width_mm = round(m.width_mm * 1.25, 0)
+                            m.depth_mm = round(m.depth_mm * 1.25, 0)
+                    repair_actions.append(f"Upsized member group {gname} by 1.25x for Eurocode utilization <= 1.0")
+                elif target == "supports":
+                    for s in g_model.supports:
+                        s.width_mm += 300.0
+                        s.length_mm += 300.0
+                    repair_actions.append("Enlarged foundation pads by +300 mm for EN 1997-1 bearing compliance")
+            solved = _solve_graph_opensees_3d(g_model)
+            steps, failing = _evaluate_graph_checks(g_model, solved)
+
+    overall_status = "PASS" if all(s["status"] == "PASS" for s in steps) else "FAIL"
+    max_util = max((s["utilization"] for s in steps), default=0.0)
+
+    return {
+        "status": overall_status,
+        "title": g_model.title,
+        "typology": g_model.typology,
+        "max_utilization": round(max_util, 3),
+        "repair_actions": repair_actions,
+        "analysis": solved,
+        "steps": steps,
+        "repaired_graph": g_model.model_dump(),
+        "governing_codes": (design_basis or {}).get("governing_codes") or [
+            "EN 1990:2002",
+            "EN 1991-1-1 / EN 1991-1-4 / EN 1991-4",
+            "KS EN 1992-1-1:2004/NA:2025",
+            "EN 1993-1-1:2005",
+            "EN 1997-1:2004",
+            "Kenya National Building Code 2024",
+        ],
     }
