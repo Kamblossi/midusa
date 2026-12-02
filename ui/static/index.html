@@ -411,7 +411,7 @@
         <label for="llm-provider">Provider</label>
         <select id="llm-provider">
           <option value="openai">OpenAI</option>
-          <option value="qwen">Qwen (DashScope)</option>
+          <option value="qwen">Qwen (QwenCloud / DashScope)</option>
           <option value="gemini">Gemini</option>
           <option value="openai_compatible">Local / OpenAI-Compatible</option>
         </select>
@@ -479,6 +479,7 @@
             Describe any structure in the brief (e.g. "design a water tank tower for our six-person house in Isinya") and click <strong>Ask Eurocode Engineer</strong>.
           </div>
           <div id="inquiry-body" style="display:none; flex-direction:column; gap:8px;">
+            <div id="inquiry-fallback-alert" class="log-line" style="display:none; color:var(--ink); background:var(--bg-muted); border:1px solid var(--border-strong); border-radius:6px; padding:6px 8px;"></div>
             <div id="inquiry-summary" class="log-line" style="color:var(--ink); line-height:1.4;"></div>
             <div id="inquiry-codes" style="display:flex; flex-wrap:wrap; gap:4px;"></div>
             <div id="inquiry-questions" style="display:flex; flex-direction:column; gap:6px;"></div>
@@ -1747,12 +1748,14 @@
 
     $("llm-provider").addEventListener("change", () => {
       const p = $("llm-provider").value;
-      $("llm-model").placeholder = `e.g. ${PROVIDER_DEFAULT_MODELS[p] || "gpt-4o-mini"}`;
-      if (p === "openai_compatible") {
+      if (p === "qwen") {
+        $("llm-model").placeholder = "e.g. qwen-plus, qwen3.8-flash, deepseek-v4.1-flash";
+        $("llm-base-url").placeholder = "e.g. https://dashscope-intl.aliyuncs.com/compatible-mode/v1 or qwencloud.com";
+      } else if (p === "openai_compatible") {
+        $("llm-model").placeholder = `e.g. ${PROVIDER_DEFAULT_MODELS[p]}`;
         $("llm-base-url").placeholder = "http://127.0.0.1:11434/v1 (Ollama / llama.cpp)";
-      } else if (p === "qwen") {
-        $("llm-base-url").placeholder = "Optional (default DashScope compatible-mode)";
       } else {
+        $("llm-model").placeholder = `e.g. ${PROVIDER_DEFAULT_MODELS[p] || "gpt-4o-mini"}`;
         $("llm-base-url").placeholder = "Optional custom endpoint";
       }
     });
@@ -1767,12 +1770,13 @@
     function updateCorpusBadge(info) {
       if (!info) return;
       const files = info.indexed_files ?? info.corpus_file_count ?? 0;
-      const chunks = info.total_chunks ?? 0;
+      const chunks = info.chunk_count ?? info.total_chunks ?? 0;
+      const indexed = Boolean(info.is_indexed ?? chunks > 0);
       const pill = $("hdr-corpus-pill");
-      pill.textContent = chunks > 0 ? `Eurocodes: ${files} files · ${chunks} chunks` : `Eurocodes: ${info.corpus_file_count || 0} files (unindexed)`;
-      pill.className = `pill ${chunks > 0 ? "pass" : ""}`;
+      pill.textContent = indexed ? `Eurocodes: ${files} files · ${chunks} chunks` : `Eurocodes: ${info.corpus_file_count || 0} files (unindexed)`;
+      pill.className = `pill ${indexed ? "pass" : ""}`;
       $("byok-corpus-detail").textContent =
-        chunks > 0
+        indexed
           ? `Indexed ${files} file(s), ${chunks} chunk(s) (${info.pdf_backend || "text"})`
           : `Found ${info.corpus_file_count || 0} file(s) in docs/Eurocodes`;
     }
@@ -1792,11 +1796,11 @@
         const res = await fetch("/api/codes/index", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ force: false }),
+          body: JSON.stringify({ force: true }),
         });
         const info = await res.json();
         updateCorpusBadge(info);
-        toast(`Indexed ${info.indexed_files} Eurocode file(s) (${info.total_chunks} chunks)`);
+        toast(`Indexed ${info.indexed_files} Eurocode file(s) (${info.chunk_count ?? info.total_chunks} chunks)`);
       } catch (err) {
         toast(`Eurocode indexing error: ${err.message}`);
       } finally {
@@ -1834,6 +1838,14 @@
       const isLlm = data.mode === "llm";
       modePill.textContent = isLlm ? `LLM (${data.provider})` : "Deterministic Fallback";
       modePill.className = `pill ${isLlm ? "pass" : ""}`;
+
+      const fbAlert = $("inquiry-fallback-alert");
+      if (!isLlm && data.fallback_reason) {
+        fbAlert.textContent = `Fallback notice (${data.provider} / ${data.model}): ${data.fallback_reason}`;
+        fbAlert.style.display = "block";
+      } else {
+        fbAlert.style.display = "none";
+      }
 
       const basis = data.design_basis || {};
       $("inquiry-summary").textContent = basis.project_summary || "";
@@ -1951,7 +1963,13 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Inquiry failed");
         renderInquiryResult(data);
-        toast(data.mode === "llm" ? `Eurocode inquiry complete (${data.provider})` : "Eurocode inquiry complete (deterministic fallback)");
+        if (data.mode === "llm") {
+          toast(`Eurocode inquiry complete (${data.provider} · ${data.model})`);
+        } else if (cfg.api_key) {
+          toast(`Provider fallback (${data.provider}): ${data.fallback_reason || "request failed"}`);
+        } else {
+          toast("Eurocode inquiry complete (deterministic fallback)");
+        }
       } catch (err) {
         toast(`Inquiry error: ${err.message}`);
       } finally {

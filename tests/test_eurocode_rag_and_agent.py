@@ -78,7 +78,26 @@ def test_eurocode_rag_indexes_md_txt_json_incrementally_and_queries(tmp_path: Pa
 
     status = get_corpus_status(corpus_dir=cdir, index_dir=idir)
     assert status["indexed_files"] == 3
+    assert status["chunk_count"] == first["chunk_count"]
+    assert status["is_indexed"] is True
+    assert status["last_indexed_at"] is not None
     assert status["needs_reindex"] is False
+
+    # Force re-index must persist manifest & chunks and handle corrupt PDF safely
+    (cdir / "corrupt.pdf").write_bytes(b"%PDF-1.4\nnot-a-valid-pdf-stream")
+    forced = index_eurocodes(corpus_dir=cdir, index_dir=idir, force=True)
+    assert forced["status"] == "ok"
+    assert forced["indexed_files"] == 4
+    assert forced["is_indexed"] is True
+    assert "corrupt.pdf" in forced["unreadable_pdfs"]
+    assert (idir / "manifest.json").is_file()
+    assert (idir / "chunks.json").is_file()
+
+    status_after_force = get_corpus_status(corpus_dir=cdir, index_dir=idir)
+    assert status_after_force["indexed_files"] == 4
+    assert status_after_force["chunk_count"] == forced["chunk_count"]
+    assert status_after_force["is_indexed"] is True
+    assert status_after_force["last_indexed_at"] == forced["last_indexed_at"]
 
     hits = query_eurocodes("elevated water tank EN 1991-4", top_k=3, corpus_dir=cdir, index_dir=idir)
     assert hits
@@ -151,6 +170,47 @@ def test_byok_llm_provider_routing_and_fallback() -> None:
     assert res_gem["mode"] == "llm"
     assert "generativelanguage.googleapis.com" in captured[-1][0]
     assert "key=gem-test-key" in captured[-1][0]
+
+    # 4. QwenCloud (ap-southeast-1 / qwencloud.com) + deepseek-v4.1-flash + 400 retry + HTTP error detail
+    def mock_qwencloud_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float) -> _MockResponse:
+        captured.append((url, headers, payload))
+        if "response_format" in payload:
+            return _MockResponse(400, {"error": {"message": "response_format not supported"}})
+        return _MockResponse(
+            200,
+            {"choices": [{"message": {"content": json.dumps({"project_summary": "QwenCloud OK", "questions": [], "si_parameters": []})}}]},
+        )
+
+    res_qc = call_llm_json(
+        "sys",
+        "user",
+        provider="qwencloud",
+        model="deepseek-v4.1-flash",
+        api_key="sk-qc-test",
+        base_url="https://ap-southeast-1.qwencloud.com/v1",
+        http_post=mock_qwencloud_post,
+    )
+    assert res_qc["ok"] is True
+    assert res_qc["mode"] == "llm"
+    assert res_qc["provider"] == "qwen"
+    assert res_qc["model"] == "deepseek-v4.1-flash"
+    assert captured[-1][0] == "https://ap-southeast-1.qwencloud.com/v1/chat/completions"
+
+    def mock_401_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout_s: float) -> _MockResponse:
+        return _MockResponse(401, {"error": {"message": "Invalid API-key provided"}})
+
+    res_err = call_llm_json(
+        "sys",
+        "user",
+        provider="qwen",
+        model="qwen3.8-flash",
+        api_key="bad-key",
+        http_post=mock_401_post,
+    )
+    assert res_err["ok"] is False
+    assert res_err["mode"] == "deterministic_fallback"
+    assert "401" in (res_err["error"] or "")
+    assert "Invalid API-key provided" in (res_err["error"] or "")
 
 
 def test_dynamic_eurocode_inquiry_water_tank_tower_fallback_and_llm(tmp_path: Path) -> None:

@@ -37,13 +37,37 @@ class LLMConfig:
 
 def normalize_provider(provider: str | None) -> str:
     raw = (provider or "openai").strip().lower().replace("-", "_")
-    if raw in {"dashscope", "alibaba", "qwen_dashscope"}:
+    if raw in {"dashscope", "alibaba", "qwen_dashscope", "qwencloud", "qwen_cloud"}:
         return "qwen"
     if raw in {"local", "ollama", "llama_cpp", "vllm", "custom"}:
         return "openai_compatible"
     if raw in SUPPORTED_PROVIDERS:
         return raw
     return "openai"
+
+
+def _build_chat_completions_url(base_url: str) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    if cleaned.endswith("/chat/completions"):
+        return cleaned
+    return f"{cleaned}/chat/completions"
+
+
+def _extract_http_error_detail(resp: Any) -> str:
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"])[:220]
+            if body.get("message"):
+                return str(body["message"])[:220]
+            if body.get("detail"):
+                return str(body["detail"])[:220]
+    except Exception:
+        pass
+    text = str(getattr(resp, "text", "") or "").strip()
+    return text[:220] if text else ""
 
 
 def _extract_json_from_text(text: str) -> dict[str, Any] | None:
@@ -128,21 +152,22 @@ def call_llm_json(
             resp = poster(url, headers, payload, timeout_s)
             status = int(getattr(resp, "status_code", 0) or 0)
             if status < 200 or status >= 300:
+                detail = _extract_http_error_detail(resp)
                 return {
                     "ok": False,
                     "mode": "deterministic_fallback",
                     "provider": prov,
                     "model": resolved_model,
                     "data": None,
-                    "error": f"Gemini HTTP {status}",
+                    "error": f"Gemini HTTP {status}" + (f": {detail}" if detail else ""),
                 }
             body = resp.json()
             candidates = body.get("candidates") or []
             parts = (((candidates[0] if candidates else {}).get("content") or {}).get("parts")) or []
             raw_text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
         else:
-            # OpenAI, Qwen (DashScope compatible-mode), and OpenAI-Compatible (Ollama / llama.cpp)
-            url = f"{resolved_base}/chat/completions"
+            # OpenAI, Qwen (QwenCloud / DashScope compatible-mode), and OpenAI-Compatible (Ollama / llama.cpp)
+            url = _build_chat_completions_url(resolved_base)
             headers = {"Content-Type": "application/json"}
             if resolved_key:
                 headers["Authorization"] = f"Bearer {resolved_key}"
@@ -157,14 +182,20 @@ def call_llm_json(
             }
             resp = poster(url, headers, payload, timeout_s)
             status = int(getattr(resp, "status_code", 0) or 0)
+            if status == 400:
+                # Some QwenCloud / DeepSeek / local endpoints reject response_format=json_object
+                payload_no_rf = {k: v for k, v in payload.items() if k != "response_format"}
+                resp = poster(url, headers, payload_no_rf, timeout_s)
+                status = int(getattr(resp, "status_code", 0) or 0)
             if status < 200 or status >= 300:
+                detail = _extract_http_error_detail(resp)
                 return {
                     "ok": False,
                     "mode": "deterministic_fallback",
                     "provider": prov,
                     "model": resolved_model,
                     "data": None,
-                    "error": f"{prov} HTTP {status}",
+                    "error": f"{prov} HTTP {status}" + (f": {detail}" if detail else ""),
                 }
             body = resp.json()
             choices = body.get("choices") or []

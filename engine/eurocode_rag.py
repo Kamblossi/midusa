@@ -6,10 +6,14 @@ from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import re
+import time
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CORPUS_DIR = REPO_ROOT / "docs" / "Eurocodes"
@@ -42,15 +46,20 @@ def _utc_now_iso() -> str:
 
 
 def detect_pdf_backend() -> str | None:
-    """Return the first available PDF text-extraction library in the active Python environment."""
+    """Return the first available PDF text-extraction library (preferring pymupdf for speed)."""
     try:
-        import pypdf  # noqa: F401
-        return "pypdf"
+        import pymupdf  # noqa: F401
+        return "pymupdf"
     except ImportError:
         pass
     try:
         import fitz  # noqa: F401
         return "pymupdf"
+    except ImportError:
+        pass
+    try:
+        import pypdf  # noqa: F401
+        return "pypdf"
     except ImportError:
         pass
     try:
@@ -62,33 +71,44 @@ def detect_pdf_backend() -> str | None:
 
 
 def _extract_pdf_pages(path: Path, backend: str | None) -> list[tuple[int, str]]:
-    if backend == "pypdf":
-        from pypdf import PdfReader
-        reader = PdfReader(str(path))
-        pages: list[tuple[int, str]] = []
-        for idx, page in enumerate(reader.pages, start=1):
-            text = page.extract_text() or ""
-            if text.strip():
-                pages.append((idx, text))
-        return pages
-    if backend == "pymupdf":
-        import fitz
-        pages = []
-        with fitz.open(str(path)) as doc:
-            for idx, page in enumerate(doc, start=1):
-                text = page.get_text("text") or ""
+    if backend is None:
+        return []
+    try:
+        if backend == "pymupdf":
+            try:
+                import pymupdf as fitz_mod
+            except ImportError:
+                import fitz as fitz_mod
+            pages: list[tuple[int, str]] = []
+            with fitz_mod.open(str(path)) as doc:
+                for idx, page in enumerate(doc, start=1):
+                    text = page.get_text("text") or ""
+                    if text.strip():
+                        pages.append((idx, text))
+            return pages
+        if backend == "pypdf":
+            from pypdf import PdfReader
+            reader = PdfReader(str(path), strict=False)
+            pages = []
+            for idx, page in enumerate(reader.pages, start=1):
+                try:
+                    text = page.extract_text() or ""
+                except Exception:
+                    text = ""
                 if text.strip():
                     pages.append((idx, text))
-        return pages
-    if backend == "pdfplumber":
-        import pdfplumber
-        pages = []
-        with pdfplumber.open(str(path)) as pdf:
-            for idx, page in enumerate(pdf.pages, start=1):
-                text = page.extract_text() or ""
-                if text.strip():
-                    pages.append((idx, text))
-        return pages
+            return pages
+        if backend == "pdfplumber":
+            import pdfplumber
+            pages = []
+            with pdfplumber.open(str(path)) as pdf:
+                for idx, page in enumerate(pdf.pages, start=1):
+                    text = page.extract_text() or ""
+                    if text.strip():
+                        pages.append((idx, text))
+            return pages
+    except Exception as exc:
+        logger.warning("Failed to extract PDF %s via %s: %s", path.name, backend, exc)
     return []
 
 
@@ -220,6 +240,7 @@ def index_eurocodes(
     force: bool = False,
 ) -> dict[str, Any]:
     """Incrementally index Eurocode documents (.pdf, .md, .txt, .json) into a local JSON cache."""
+    t0 = time.perf_counter()
     cdir = Path(corpus_dir) if corpus_dir is not None else DEFAULT_CORPUS_DIR
     idir = Path(index_dir) if index_dir is not None else DEFAULT_INDEX_DIR
     idir.mkdir(parents=True, exist_ok=True)
@@ -248,7 +269,8 @@ def index_eurocodes(
     unreadable_pdfs: list[str] = []
 
     current_rels: set[str] = set()
-    for fpath in discovered:
+    total_files = len(discovered)
+    for file_idx, fpath in enumerate(discovered, start=1):
         rel = str(fpath.relative_to(cdir)).replace("\\", "/")
         current_rels.add(rel)
         stat = fpath.stat()
@@ -279,8 +301,9 @@ def index_eurocodes(
             skipped_files += 1
             continue
 
+        logger.info("Indexing [%d/%d] %s", file_idx, total_files, rel)
         pages = _extract_document_pages(fpath, pdf_backend)
-        if fpath.suffix.lower() == ".pdf" and not pages and pdf_backend is None:
+        if fpath.suffix.lower() == ".pdf" and not pages:
             unreadable_pdfs.append(rel)
 
         doc_chunks: list[dict[str, Any]] = []
@@ -317,12 +340,16 @@ def index_eurocodes(
         all_chunks.extend(chunks_by_rel[rel])
 
     now_iso = _utc_now_iso()
+    elapsed_s = round(time.perf_counter() - t0, 3)
     manifest_payload = {
         "corpus_dir": str(cdir),
         "indexed_at_utc": now_iso,
+        "last_indexed_at": now_iso,
         "pdf_backend": pdf_backend,
         "indexed_files": len(new_files_meta),
         "total_chunks": len(all_chunks),
+        "chunk_count": len(all_chunks),
+        "is_indexed": len(all_chunks) > 0,
         "files": new_files_meta,
     }
     chunks_path.write_text(json.dumps(all_chunks, ensure_ascii=False), encoding="utf-8")
@@ -336,12 +363,16 @@ def index_eurocodes(
         "corpus_file_count": len(discovered),
         "indexed_files": len(new_files_meta),
         "total_chunks": len(all_chunks),
+        "chunk_count": len(all_chunks),
+        "is_indexed": len(all_chunks) > 0,
         "updated_files": updated_files,
         "skipped_files": skipped_files,
         "removed_files": removed_files,
         "pdf_backend": pdf_backend,
         "unreadable_pdfs": unreadable_pdfs,
         "indexed_at_utc": now_iso,
+        "last_indexed_at": now_iso,
+        "elapsed_s": elapsed_s,
     }
 
 
@@ -359,8 +390,10 @@ def get_corpus_status(
     discovered = _discover_corpus_files(cdir)
     files_meta = manifest.get("files", {}) if isinstance(manifest.get("files"), dict) else {}
     indexed_files = int(manifest.get("indexed_files", 0) or 0)
-    total_chunks = int(manifest.get("total_chunks", 0) or 0)
+    total_chunks = int(manifest.get("chunk_count", manifest.get("total_chunks", 0)) or 0)
+    last_indexed = manifest.get("last_indexed_at") or manifest.get("indexed_at_utc")
     needs_reindex = len(discovered) != len(files_meta) or (len(discovered) > 0 and total_chunks == 0)
+    is_indexed = total_chunks > 0 and (idir / "chunks.json").is_file()
 
     return {
         "corpus_dir": str(cdir),
@@ -369,8 +402,11 @@ def get_corpus_status(
         "corpus_file_count": len(discovered),
         "indexed_files": indexed_files,
         "total_chunks": total_chunks,
+        "chunk_count": total_chunks,
+        "is_indexed": is_indexed,
         "pdf_backend": detect_pdf_backend(),
-        "indexed_at_utc": manifest.get("indexed_at_utc"),
+        "indexed_at_utc": last_indexed,
+        "last_indexed_at": last_indexed,
         "needs_reindex": needs_reindex,
         "files": [
             {"doc_name": meta.get("doc_name", rel), "chunks": meta.get("chunks", 0), "size_bytes": meta.get("size_bytes", 0)}
