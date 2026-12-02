@@ -27,6 +27,7 @@ from engine.code_registry import get_kenya_code_status, verify_kenya_codes_onlin
 from engine.dwg_bridge import DwgBridge
 from engine.engineering_agent import run_eurocode_inquiry
 from engine.eurocode_rag import get_corpus_status, index_eurocodes
+from engine.llm_provider import test_llm_connection
 from engine.repair_loop import run_bounded_repair
 from engine.sketch_ir import (
     TEMPLATE_REQUIRED_PARAMS,
@@ -118,6 +119,13 @@ class IndexCodesRequest(BaseModel):
 class AgentInquireRequest(BaseModel):
     brief: str = ""
     answers: dict[str, Any] = Field(default_factory=dict)
+    provider: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    base_url: str | None = None
+
+
+class LLMTestRequest(BaseModel):
     provider: str | None = None
     model: str | None = None
     api_key: str | None = None
@@ -260,6 +268,16 @@ def api_agent_inquire(req: AgentInquireRequest) -> dict[str, Any]:
     return run_eurocode_inquiry(
         brief=req.brief,
         answers=req.answers,
+        provider=req.provider,
+        model=req.model,
+        api_key=req.api_key,
+        base_url=req.base_url,
+    )
+
+
+@app.post("/api/llm/test")
+def api_llm_test(req: LLMTestRequest) -> dict[str, Any]:
+    return test_llm_connection(
         provider=req.provider,
         model=req.model,
         api_key=req.api_key,

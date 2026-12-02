@@ -318,12 +318,54 @@ def test_ui_has_byok_provider_and_dynamic_inquiry_controls() -> None:
         "LLM &amp; Eurocodes",
         "llm-provider",
         "llm-api-key",
+        "Save &amp; Confirm Settings",
         "Index Eurocodes",
         "Ask Eurocode Engineer",
         "Dynamic Eurocode Inquiry &amp; Design Basis",
         "Promote SI Params",
+        "scheduleLiveInquiryFeedback",
+        "BUTTON_EXPLAINERS",
     ):
         assert marker in html
+
+
+def test_ui_llm_test_endpoint_keyless_and_mocked(monkeypatch) -> None:
+    res = client.post("/api/llm/test", json={"provider": "qwen", "api_key": ""})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["ok"] is False
+    assert data["mode"] == "deterministic_fallback"
+    assert "No API key" in data["message"]
+
+    import ui.app as ui_app
+
+    monkeypatch.setattr(
+        ui_app,
+        "test_llm_connection",
+        lambda **kw: {
+            "ok": True,
+            "mode": "llm",
+            "provider": "qwen",
+            "model": kw.get("model") or "qwen3.8-flash",
+            "endpoint_url": "https://ap-southeast-1.qwencloudapi.com/v1/chat/completions",
+            "status_code": 200,
+            "latency_ms": 42,
+            "message": "Confirmed: Live LLM Ready (qwen · qwen3.8-flash, 42 ms)",
+            "detail": "Connected",
+        },
+    )
+    ok_res = client.post(
+        "/api/llm/test",
+        json={
+            "provider": "qwen",
+            "model": "qwen3.8-flash",
+            "api_key": "sk-test",
+            "base_url": "https://ap-southeast-1.qwencloudapi.com",
+        },
+    )
+    assert ok_res.status_code == 200
+    assert ok_res.json()["ok"] is True
+    assert "Confirmed: Live LLM Ready" in ok_res.json()["message"]
 
 
 def test_ui_eurocode_corpus_status_index_and_inquire_endpoints(tmp_path: Path, monkeypatch) -> None:

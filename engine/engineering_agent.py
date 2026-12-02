@@ -57,6 +57,8 @@ def _build_rag_query(brief: str, answers: dict[str, Any]) -> str:
         terms.append("EN 1990 combinations EN 1991-1-1 imposed loads EN 1992-1-1 column beam slab EN 1998-1 seismic")
     elif any(w in low for w in ("retaining", "basement", "earth", "slope")):
         terms.append("EN 1997-1 geotechnical retaining earth pressure sliding overturning EN 1992-1-1 cover")
+    elif any(w in low for w in ("culvert", "bridge", "drainage", "crossing")):
+        terms.append("EN 1991-2 traffic loads bridges EN 1992-2 concrete bridges EN 1997-1 geotechnical")
     else:
         terms.append("EN 1990 basis of design EN 1992-1-1 concrete EN 1997-1 foundations")
     return " ".join(terms)
@@ -66,6 +68,8 @@ def _detect_typology(brief: str) -> str:
     low = brief.lower()
     if any(w in low for w in ("tank", "water", "tower", "cistern", "reservoir")):
         return "water_tank_tower"
+    if any(w in low for w in ("culvert", "bridge", "drainage", "crossing")):
+        return "culvert_bridge"
     if any(w in low for w in ("warehouse", "portal", "shed", "hangar", "factory", "workshop")):
         return "warehouse_steel"
     if any(w in low for w in ("storey", "story", "multi-storey", "multistorey", "apartment", "block", "building")):
@@ -143,10 +147,16 @@ def _deterministic_inquiry(
         except (TypeError, ValueError):
             water_kn = 29.43
 
+        try:
+            qb_kpa = round(0.5 * 1.25 * (float(wind_val) ** 2) / 1000.0, 3)
+        except (TypeError, ValueError):
+            qb_kpa = 0.36
+
         project_summary = (
-            f"Elevated domestic water tank tower ({vol_val} m³ / {water_kn} kN water load) "
-            f"for {occ}-person residence. Designed for gravity, wind overturning (EN 1991-1-4), "
-            f"seismic lateral forces (EN 1998-1/6), and pad foundation bearing (EN 1997-1)."
+            f"Elevated domestic water tank tower ({vol_val} m³ / {water_kn} kN water load, "
+            f"{elev_val} mm clear height, q_allow = {soil_val} kPa, v_b,0 = {wind_val} m/s) "
+            f"for {occ}-person residence ({frame_val}). Designed under EN 1991-4, EN 1991-1-4 wind, "
+            f"EN 1998-1/6 seismic, and EN 1997-1 foundation bearing."
         )
 
         questions = [
@@ -199,12 +209,75 @@ def _deterministic_inquiry(
 
         si_parameters = [
             {"key": "tank_volume_m3", "label": "Tank Storage Volume", "unit": "m³", "value": vol_val, "source": "brief" if "tank_volume_m3" in hints else vol_src, "rationale": "EN 1991-4 characteristic liquid storage volume (1 m³ = 1,000 L)."},
-            {"key": "P_live_kn", "label": "Characteristic Water Load (Qk)", "unit": "kN", "value": water_kn, "source": "eurocode_default", "rationale": "EN 1991-1-1 Annex A: unit weight of water = 9.81 kN/m³."},
+            {"key": "P_live_kn", "label": "Characteristic Water Load (Qk)", "unit": "kN", "value": water_kn, "source": "derived_si", "rationale": "EN 1991-1-1 Annex A: unit weight of water = 9.81 kN/m³ × tank volume."},
             {"key": "tower_height_mm", "label": "Tower Clear Height", "unit": "mm", "value": elev_val, "source": "brief" if "height_m" in hints else elev_src, "rationale": "Gravity head elevation above finished ground level."},
             {"key": "q_allow_kpa", "label": "Allowable Bearing Pressure", "unit": "kPa", "value": soil_val, "source": soil_src, "rationale": "EN 1997-1 §6.5 presumed bearing resistance for pad sizing."},
             {"key": "fc_mpa", "label": "Foundation Concrete (fck)", "unit": "MPa", "value": fc_val, "source": fc_src, "rationale": "KS EN 1992-1-1 Table 3.1 / NA:2025 minimum structural grade C25/30."},
             {"key": "vb0_m_s", "label": "Basic Wind Velocity (vb,0)", "unit": "m/s", "value": wind_val, "source": wind_src, "rationale": "EN 1991-1-4 §4.2 open-terrain wind action basis."},
+            {"key": "wind_pressure_kpa", "label": "Basic Wind Pressure (qb)", "unit": "kPa", "value": qb_kpa, "source": "derived_si", "rationale": "EN 1991-1-4 §4.5: qb = 0.5 × 1.25 kg/m³ × vb,0²."},
             {"key": "tower_frame_material", "label": "Tower Framing System", "unit": "enum", "value": frame_val, "source": frame_src, "rationale": "Governs EN 1993-1-1 steel vs. EN 1992-1-1 RC member checks."},
+        ]
+
+    elif typology == "culvert_bridge":
+        governing_codes.extend([
+            "EN 1991-2:2003 (Traffic Loads on Bridges)",
+            "EN 1992-2:2005 (Concrete Bridges — Design and Detailing)",
+        ])
+        recommended_recipe = "rc_slab"
+        span_val, span_src = _ans("clear_span_mm", 3000)
+        h_val, h_src = _ans("clear_height_mm", 2000)
+        fill_val, fill_src = _ans("earth_cover_mm", 600)
+        soil_val, soil_src = _ans("q_allow_kpa", 180)
+        fc_val, fc_src = _ans("fc_mpa", hints.get("fc_mpa", 30))
+        project_summary = (
+            f"Reinforced concrete box culvert ({span_val} mm span × {h_val} mm height, "
+            f"{fill_val} mm fill cover, q_allow = {soil_val} kPa) designed for EN 1991-2 LM1 traffic loads, "
+            f"EN 1997-1 lateral earth pressure, and KS EN 1992-1-1/EN 1992-2 durability."
+        )
+        questions = [
+            {
+                "id": "clear_span_mm",
+                "question": "What clear hydraulic barrel span (mm) is required?",
+                "eurocode_basis": "EN 1992-2 & EN 1991-2 §4.3 (LM1 axle load distribution)",
+                "why_it_matters": "Controls top slab bending moment, shear, and wall-to-slab haunch sizing.",
+                "suggested_si_default": 3000,
+                "unit": "mm",
+                "options": ["2000", "3000", "4000", "5000"],
+            },
+            {
+                "id": "clear_height_mm",
+                "question": "What internal clear waterway height (mm) is required?",
+                "eurocode_basis": "EN 1997-1 §9 (Lateral earth pressure on culvert walls)",
+                "why_it_matters": "Determines side wall slenderness and lateral earth pressure bending.",
+                "suggested_si_default": 2000,
+                "unit": "mm",
+                "options": ["1500", "2000", "2500", "3000"],
+            },
+            {
+                "id": "earth_cover_mm",
+                "question": "What compacted fill depth (mm) sits above the culvert top slab?",
+                "eurocode_basis": "EN 1991-2 §4.9 & EN 1991-1-1 (Fill surcharge + wheel dispersion)",
+                "why_it_matters": "Sets dead surcharge load and 45-degree axle load dispersion onto the deck.",
+                "suggested_si_default": 600,
+                "unit": "mm",
+                "options": ["300", "600", "1000", "1500"],
+            },
+            {
+                "id": "q_allow_kpa",
+                "question": "What is the founding bed allowable bearing pressure (kPa)?",
+                "eurocode_basis": "EN 1997-1 §6.5 (Invert slab bearing & settlement)",
+                "why_it_matters": "Verifies invert slab bearing under combined fill, water, and LM1 traffic.",
+                "suggested_si_default": 180,
+                "unit": "kPa",
+                "options": ["120", "150", "180", "250"],
+            },
+        ]
+        si_parameters = [
+            {"key": "clear_span_mm", "label": "Clear Barrel Span", "unit": "mm", "value": span_val, "source": span_src, "rationale": "EN 1992-2 top/bottom slab design span."},
+            {"key": "clear_height_mm", "label": "Clear Barrel Height", "unit": "mm", "value": h_val, "source": h_src, "rationale": "Hydraulic opening height."},
+            {"key": "earth_cover_mm", "label": "Earth Fill Cover", "unit": "mm", "value": fill_val, "source": fill_src, "rationale": "EN 1991-2 wheel load dispersion depth."},
+            {"key": "q_allow_kpa", "label": "Allowable Bearing Pressure", "unit": "kPa", "value": soil_val, "source": soil_src, "rationale": "EN 1997-1 §6.5 invert bearing check."},
+            {"key": "fc_mpa", "label": "Concrete Strength (fck)", "unit": "MPa", "value": fc_val, "source": fc_src, "rationale": "KS EN 1992-1-1 / EN 1992-2 minimum C30/37 for XC4/XS1 exposure."},
         ]
 
     elif typology == "warehouse_steel":
@@ -386,6 +459,18 @@ def _deterministic_inquiry(
         if q["id"] not in answers or answers.get(q["id"]) in (None, "")
     ]
 
+    next_steps = (
+        [
+            f"Answer or accept defaults for {len(open_questions)} remaining engineering parameter(s).",
+            "Click 'Promote SI Params -> Workbench' to populate the CAD parameter grid, then run 'Build & Self-Repair'.",
+        ]
+        if open_questions
+        else [
+            "All primary Eurocode inquiry parameters are confirmed.",
+            "Click 'Promote SI Params -> Workbench' and run 'Build & Self-Repair' to generate 3D B-Rep, 2D DXF, and BBS.",
+        ]
+    )
+
     return {
         "project_summary": project_summary,
         "governing_codes": unique_codes,
@@ -393,6 +478,7 @@ def _deterministic_inquiry(
         "questions": questions,
         "si_parameters": si_parameters,
         "open_questions": open_questions,
+        "next_steps": next_steps,
         "retrieved_clauses": citations,
     }
 
@@ -447,6 +533,13 @@ def _normalize_llm_payload(
         if q["id"] not in answers or answers.get(q["id"]) in (None, "")
     ]
 
+    next_steps = raw.get("next_steps")
+    if not isinstance(next_steps, list) or not next_steps:
+        next_steps = [
+            "Review synthesized SI parameters and retrieved Eurocode clauses.",
+            "Click 'Promote SI Params -> Workbench' to apply parameters and run 'Build & Self-Repair'.",
+        ]
+
     return {
         "project_summary": str(raw.get("project_summary") or "").strip(),
         "governing_codes": governing,
@@ -454,6 +547,7 @@ def _normalize_llm_payload(
         "questions": questions,
         "si_parameters": si_parameters,
         "open_questions": open_questions,
+        "next_steps": [str(s) for s in next_steps],
         "retrieved_clauses": citations,
     }
 
@@ -524,6 +618,7 @@ def run_eurocode_inquiry(
         "retrieved_clauses": synthesized["retrieved_clauses"],
         "si_parameters": synthesized["si_parameters"],
         "open_questions": synthesized["open_questions"],
+        "next_steps": synthesized.get("next_steps", []),
         "recommended_recipe": synthesized.get("recommended_recipe"),
     }
 

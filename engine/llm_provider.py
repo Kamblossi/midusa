@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
+import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -48,8 +50,19 @@ def normalize_provider(provider: str | None) -> str:
 
 def _build_chat_completions_url(base_url: str) -> str:
     cleaned = base_url.strip().rstrip("/")
+    if not cleaned:
+        return "/v1/chat/completions"
     if cleaned.endswith("/chat/completions"):
         return cleaned
+    parts = urlsplit(cleaned)
+    path = parts.path.rstrip("/")
+    host = (parts.netloc or "").lower()
+    if not path:
+        if "aliyuncs.com" in host:
+            return f"{cleaned}/compatible-mode/v1/chat/completions"
+        return f"{cleaned}/v1/chat/completions"
+    if path.endswith("/compatible-mode"):
+        return f"{cleaned}/v1/chat/completions"
     return f"{cleaned}/chat/completions"
 
 
@@ -194,8 +207,9 @@ def call_llm_json(
                     "mode": "deterministic_fallback",
                     "provider": prov,
                     "model": resolved_model,
+                    "endpoint_url": url,
                     "data": None,
-                    "error": f"{prov} HTTP {status}" + (f": {detail}" if detail else ""),
+                    "error": f"{prov} HTTP {status} ({url})" + (f": {detail}" if detail else ""),
                 }
             body = resp.json()
             choices = body.get("choices") or []
@@ -228,5 +242,105 @@ def call_llm_json(
             "provider": prov,
             "model": resolved_model,
             "data": None,
-            "error": f"LLM request failed ({type(exc).__name__}); using deterministic fallback.",
+            "error": f"LLM request failed ({type(exc).__name__}): {exc}",
+        }
+
+
+def test_llm_connection(
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    timeout_s: float = 15.0,
+    http_post: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
+) -> dict[str, Any]:
+    """Verify BYOK LLM provider connectivity without persisting or returning raw API keys."""
+    t0 = time.perf_counter()
+    prov = normalize_provider(provider)
+    resolved_model = (model or "").strip() or DEFAULT_MODELS[prov]
+    resolved_key = (api_key or "").strip()
+    resolved_base = (base_url or "").strip().rstrip("/") or DEFAULT_BASE_URLS[prov]
+
+    if prov == "gemini":
+        safe_url = f"{resolved_base}/models/{resolved_model}:generateContent"
+        request_url = f"{safe_url}?key={resolved_key}"
+    else:
+        request_url = _build_chat_completions_url(resolved_base)
+        safe_url = request_url
+
+    has_credentials = bool(resolved_key) or (prov == "openai_compatible" and bool((base_url or "").strip()))
+    if not has_credentials:
+        return {
+            "ok": False,
+            "mode": "deterministic_fallback",
+            "provider": prov,
+            "model": resolved_model,
+            "endpoint_url": safe_url,
+            "status_code": None,
+            "latency_ms": int((time.perf_counter() - t0) * 1000),
+            "message": "No API key provided — Deterministic Eurocode Mode active.",
+            "detail": "Add a BYOK API key (or local Base URL for OpenAI-Compatible) to enable live LLM synthesis.",
+        }
+
+    poster = http_post or _default_http_post
+    try:
+        if prov == "gemini":
+            headers = {"Content-Type": "application/json"}
+            payload = {
+                "contents": [{"role": "user", "parts": [{"text": 'Reply with JSON: {"ok": true}'}]}],
+                "generationConfig": {"temperature": 0.0, "maxOutputTokens": 24},
+            }
+        else:
+            headers = {"Content-Type": "application/json"}
+            if resolved_key:
+                headers["Authorization"] = f"Bearer {resolved_key}"
+            payload = {
+                "model": resolved_model,
+                "temperature": 0.0,
+                "max_tokens": 24,
+                "messages": [{"role": "user", "content": "Reply with JSON: {\"ok\": true}"}],
+            }
+
+        resp = poster(request_url, headers, payload, timeout_s)
+        status = int(getattr(resp, "status_code", 0) or 0)
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+
+        if 200 <= status < 300:
+            return {
+                "ok": True,
+                "mode": "llm",
+                "provider": prov,
+                "model": resolved_model,
+                "endpoint_url": safe_url,
+                "status_code": status,
+                "latency_ms": latency_ms,
+                "message": f"Confirmed: Live LLM Ready ({prov} · {resolved_model}, {latency_ms} ms)",
+                "detail": f"Connected to {safe_url}",
+            }
+
+        detail = _extract_http_error_detail(resp)
+        return {
+            "ok": False,
+            "mode": "deterministic_fallback",
+            "provider": prov,
+            "model": resolved_model,
+            "endpoint_url": safe_url,
+            "status_code": status,
+            "latency_ms": latency_ms,
+            "message": f"Connection failed (HTTP {status}) at {safe_url}",
+            "detail": detail or f"Provider returned HTTP {status} for model '{resolved_model}'.",
+        }
+    except Exception as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": False,
+            "mode": "deterministic_fallback",
+            "provider": prov,
+            "model": resolved_model,
+            "endpoint_url": safe_url,
+            "status_code": None,
+            "latency_ms": latency_ms,
+            "message": f"Connection error ({type(exc).__name__}) at {safe_url}",
+            "detail": str(exc)[:220],
         }

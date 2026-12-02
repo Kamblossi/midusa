@@ -14,7 +14,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from engine.engineering_agent import run_eurocode_inquiry
 from engine.eurocode_rag import get_corpus_status, index_eurocodes, query_eurocodes
-from engine.llm_provider import call_llm_json
+from engine.llm_provider import (
+    _build_chat_completions_url,
+    call_llm_json,
+    test_llm_connection as check_llm_connection,
+)
 
 
 class _MockResponse:
@@ -212,6 +216,29 @@ def test_byok_llm_provider_routing_and_fallback() -> None:
     assert "401" in (res_err["error"] or "")
     assert "Invalid API-key provided" in (res_err["error"] or "")
 
+    # 5. QwenCloud / DashScope URL normalization + test_llm_connection
+    assert _build_chat_completions_url("https://ap-southeast-1.qwencloudapi.com") == "https://ap-southeast-1.qwencloudapi.com/v1/chat/completions"
+    assert _build_chat_completions_url("https://dashscope-intl.aliyuncs.com") == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"
+    assert _build_chat_completions_url("https://dashscope-intl.aliyuncs.com/compatible-mode") == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"
+    assert _build_chat_completions_url("https://api.qwencloud.com/v1/chat/completions") == "https://api.qwencloud.com/v1/chat/completions"
+
+    keyless_test = check_llm_connection(provider="qwen", api_key="")
+    assert keyless_test["ok"] is False
+    assert keyless_test["mode"] == "deterministic_fallback"
+    assert "No API key" in keyless_test["message"]
+
+    live_test = check_llm_connection(
+        provider="qwen",
+        model="qwen3.8-flash",
+        api_key="sk-live-test",
+        base_url="https://ap-southeast-1.qwencloudapi.com",
+        http_post=mock_openai_post,
+    )
+    assert live_test["ok"] is True
+    assert live_test["mode"] == "llm"
+    assert live_test["endpoint_url"] == "https://ap-southeast-1.qwencloudapi.com/v1/chat/completions"
+    assert "Confirmed: Live LLM Ready" in live_test["message"]
+
 
 def test_dynamic_eurocode_inquiry_water_tank_tower_fallback_and_llm(tmp_path: Path) -> None:
     cdir = tmp_path / "Eurocodes"
@@ -300,3 +327,25 @@ def test_dynamic_eurocode_inquiry_water_tank_tower_fallback_and_llm(tmp_path: Pa
     assert llm_out["mode"] == "llm"
     assert llm_out["design_basis"]["recommended_recipe"] == "rc_pad_footing"
     assert llm_out["questions"][0]["unit"] == "m³"
+
+    # Decisive SI update when user changes tank_volume_m3 and vb0_m_s
+    updated = run_eurocode_inquiry(
+        brief=brief,
+        answers={"tank_volume_m3": 5.0, "vb0_m_s": 26, "q_allow_kpa": 180},
+        corpus_dir=cdir,
+        index_dir=idir,
+    )
+    u_si = {p["key"]: p for p in updated["design_basis"]["si_parameters"]}
+    assert u_si["P_live_kn"]["value"] == 49.05
+    assert u_si["wind_pressure_kpa"]["value"] == 0.422
+    assert "5.0 m³" in updated["design_basis"]["project_summary"]
+    assert updated["design_basis"]["next_steps"]
+
+    # Culvert typology check
+    culv = run_eurocode_inquiry(
+        brief="Design a 3m x 2m box culvert crossing in Kisumu",
+        corpus_dir=cdir,
+        index_dir=idir,
+    )
+    assert any("EN 1991-2" in c for c in culv["design_basis"]["governing_codes"])
+    assert not re.search(r"\bACI\b", json.dumps(culv), re.IGNORECASE)

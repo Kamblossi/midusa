@@ -429,9 +429,13 @@
       <label for="llm-base-url">Base URL (optional / required for Ollama or custom endpoint)</label>
       <input id="llm-base-url" type="text" placeholder="e.g. http://127.0.0.1:11434/v1" />
     </div>
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+      <span id="byok-status-line" class="log-line" style="font-size:11px;">No API Key — Deterministic Mode</span>
+      <button id="btn-save-llm" class="primary btn-sm" type="button" title="Test your BYOK provider, model, and Base URL and confirm live LLM or deterministic mode for this session.">Save &amp; Confirm Settings</button>
+    </div>
     <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; border-top:1px solid var(--border); padding-top:8px;">
       <span id="byok-corpus-detail" class="log-line">Corpus: checking...</span>
-      <button id="btn-index-eurocodes" class="primary btn-sm" type="button">Index Eurocodes</button>
+      <button id="btn-index-eurocodes" class="btn-sm" type="button" title="Scan docs/Eurocodes and rebuild the local BM25 Eurocode clause index.">Index Eurocodes</button>
     </div>
   </div>
 
@@ -484,10 +488,11 @@
             <div id="inquiry-codes" style="display:flex; flex-wrap:wrap; gap:4px;"></div>
             <div id="inquiry-questions" style="display:flex; flex-direction:column; gap:6px;"></div>
             <div class="btn-row">
-              <button id="btn-accept-si-defaults" class="ghost btn-sm" type="button">Accept SI Defaults</button>
-              <button id="btn-reinquire" class="btn-sm" type="button">Update Design Basis</button>
-              <button id="btn-promote-si-params" class="primary btn-sm" type="button">Promote SI Params &rarr; Workbench</button>
+              <button id="btn-accept-si-defaults" class="ghost btn-sm" type="button" title="Fill all open Eurocode inquiry questions with their suggested SI metric defaults.">Accept SI Defaults</button>
+              <button id="btn-reinquire" class="btn-sm" type="button" title="Re-run Eurocode synthesis using your latest answers to recompute SI loads and governing checks.">Update Design Basis</button>
+              <button id="btn-promote-si-params" class="primary btn-sm" type="button" title="Copy synthesized SI parameters into the CAD Parameter Grid and switch to the recommended structural recipe.">Promote SI Params &rarr; Workbench</button>
             </div>
+            <div id="inquiry-next-steps" style="display:flex; flex-direction:column; gap:3px;"></div>
             <div id="inquiry-si-params" style="display:flex; flex-direction:column; gap:4px;"></div>
             <div id="inquiry-citations" style="display:flex; flex-direction:column; gap:4px;"></div>
           </div>
@@ -1735,6 +1740,16 @@
     state.inquiry = {
       answers: {},
       lastResult: null,
+      debounceTimer: null,
+    };
+
+    state.llm = {
+      provider: "openai",
+      model: "",
+      api_key: "",
+      base_url: "",
+      confirmed: false,
+      liveReady: false,
     };
 
     function getByokConfig() {
@@ -1745,6 +1760,48 @@
         base_url: $("llm-base-url").value.trim(),
       };
     }
+
+    function setByokStatusLine(text, isReady) {
+      const el = $("byok-status-line");
+      if (!el) return;
+      el.textContent = text;
+      el.style.color = isReady ? "var(--ink)" : "var(--ink-secondary)";
+      el.style.fontWeight = isReady ? "600" : "400";
+    }
+
+    $("btn-save-llm").addEventListener("click", async () => {
+      const cfg = getByokConfig();
+      state.llm = { ...cfg, confirmed: true, liveReady: false };
+      const btn = $("btn-save-llm");
+      btn.disabled = true;
+      btn.textContent = "Testing...";
+      try {
+        const res = await fetch("/api/llm/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(cfg),
+        });
+        const info = await res.json();
+        if (info.ok) {
+          state.llm.liveReady = true;
+          setByokStatusLine(info.message || "Confirmed: Live LLM Ready", true);
+          toast(info.message || "Confirmed: Live LLM Ready");
+        } else if (!cfg.api_key && cfg.provider !== "openai_compatible") {
+          setByokStatusLine("No API Key — Deterministic Mode", false);
+          toast("Saved: Deterministic Eurocode Mode (no API key)");
+        } else {
+          const errText = `${info.message || "Connection failed"}${info.detail ? ` — ${info.detail}` : ""}`;
+          setByokStatusLine(errText, false);
+          toast(errText);
+        }
+      } catch (err) {
+        setByokStatusLine(`Test error: ${err.message}`, false);
+        toast(`LLM test error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Save & Confirm Settings";
+      }
+    });
 
     $("llm-provider").addEventListener("change", () => {
       const p = $("llm-provider").value;
@@ -1892,10 +1949,13 @@
         inp.dataset.inquiryQ = q.id;
         inp.value = state.inquiry.answers[q.id] ?? (q.suggested_si_default ?? "");
         inp.placeholder = q.suggested_si_default !== undefined ? `Suggested SI: ${q.suggested_si_default} ${q.unit || ""}` : "";
-        inp.addEventListener("change", () => {
-          const raw = inp.value.trim();
+        const commitAnswer = (rawVal) => {
+          const raw = String(rawVal || "").trim();
           state.inquiry.answers[q.id] = raw === "" ? "" : (!Number.isNaN(Number(raw)) && q.unit !== "enum" ? Number(raw) : raw);
-        });
+          scheduleLiveInquiryFeedback();
+        };
+        inp.addEventListener("input", () => commitAnswer(inp.value));
+        inp.addEventListener("change", () => commitAnswer(inp.value));
 
         if (Array.isArray(q.options) && q.options.length) {
           const chips = document.createElement("div");
@@ -1905,11 +1965,12 @@
             cb.type = "button";
             cb.className = "chip-btn";
             cb.textContent = opt;
+            if (String(inp.value) === String(opt)) cb.classList.add("active");
             cb.addEventListener("click", () => {
               inp.value = opt;
-              state.inquiry.answers[q.id] = !Number.isNaN(Number(opt)) && q.unit !== "enum" ? Number(opt) : opt;
               chips.querySelectorAll(".chip-btn").forEach((b) => b.classList.remove("active"));
               cb.classList.add("active");
+              commitAnswer(opt);
             });
             chips.appendChild(cb);
           });
@@ -1917,6 +1978,17 @@
         }
         card.appendChild(inp);
         qWrap.appendChild(card);
+      });
+
+      const nextWrap = $("inquiry-next-steps");
+      nextWrap.innerHTML = "";
+      (basis.next_steps || []).forEach((stepText) => {
+        const div = document.createElement("div");
+        div.className = "log-line";
+        div.style.fontSize = "11px";
+        div.style.color = "var(--ink)";
+        div.textContent = `Next: ${stepText}`;
+        nextWrap.appendChild(div);
       });
 
       const siWrap = $("inquiry-si-params");
@@ -1941,12 +2013,23 @@
       });
     }
 
-    async function runEurocodeInquiryCall() {
+    function scheduleLiveInquiryFeedback() {
+      if (!state.inquiry.lastResult) return;
+      clearTimeout(state.inquiry.debounceTimer);
+      state.inquiry.debounceTimer = setTimeout(() => {
+        runEurocodeInquiryCall({ quiet: true });
+      }, 650);
+    }
+
+    async function runEurocodeInquiryCall(opts = {}) {
+      const quiet = Boolean(opts.quiet);
       const brief = $("ir-brief").value.trim();
       const cfg = getByokConfig();
       const btn = $("btn-inquire-eurocode");
-      btn.disabled = true;
-      btn.textContent = "Consulting Eurocodes...";
+      if (!quiet) {
+        btn.disabled = true;
+        btn.textContent = "Consulting Eurocodes...";
+      }
       try {
         const res = await fetch("/api/agent/inquire", {
           method: "POST",
@@ -1963,20 +2046,84 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Inquiry failed");
         renderInquiryResult(data);
-        if (data.mode === "llm") {
-          toast(`Eurocode inquiry complete (${data.provider} · ${data.model})`);
-        } else if (cfg.api_key) {
-          toast(`Provider fallback (${data.provider}): ${data.fallback_reason || "request failed"}`);
-        } else {
-          toast("Eurocode inquiry complete (deterministic fallback)");
+        if (!quiet) {
+          if (data.mode === "llm") {
+            toast(`Eurocode inquiry complete (${data.provider} · ${data.model})`);
+          } else if (cfg.api_key) {
+            toast(`Provider fallback (${data.provider}): ${data.fallback_reason || "request failed"}`);
+          } else {
+            toast("Eurocode inquiry complete (deterministic fallback)");
+          }
         }
       } catch (err) {
-        toast(`Inquiry error: ${err.message}`);
+        if (!quiet) toast(`Inquiry error: ${err.message}`);
       } finally {
-        btn.disabled = false;
-        btn.textContent = "Ask Eurocode Engineer";
+        if (!quiet) {
+          btn.disabled = false;
+          btn.textContent = "Ask Eurocode Engineer";
+        }
       }
     }
+
+    const BUTTON_EXPLAINERS = {
+      "btn-inquire-eurocode": {
+        title: "Ask Eurocode Engineer",
+        body: "Searches the indexed Eurocode PDFs and generates tailored SI engineering questions plus a Design Basis for your brief.",
+      },
+      "btn-accept-si-defaults": {
+        title: "Accept SI Defaults",
+        body: "Populates all open inquiry questions with Eurocode-grounded SI metric defaults and refreshes derived loads immediately.",
+      },
+      "btn-reinquire": {
+        title: "Update Design Basis",
+        body: "Re-runs the Eurocode inquiry using your answered values to recompute characteristic loads, pressures, and governing clauses.",
+      },
+      "btn-promote-si-params": {
+        title: "Promote SI Params -> Workbench",
+        body: "Transfers synthesized SI parameters into the CAD Parameter Grid and selects the recommended structural recipe for 3D/2D generation.",
+      },
+      "btn-save-llm": {
+        title: "Save & Confirm Settings",
+        body: "Stores your BYOK provider settings in browser memory only and runs a live connection test against the configured endpoint.",
+      },
+      "btn-index-eurocodes": {
+        title: "Index Eurocodes",
+        body: "Scans docs/Eurocodes and builds the local BM25 search index so inquiries cite exact EN 1990–1998 clauses.",
+      },
+      "btn-fullscreen-cad": {
+        title: "Full-Screen CAD",
+        body: "Expands the dark 3D Three.js + 2D engineering sheet studio to full screen (press Esc to return).",
+      },
+      "btn-popout-cad": {
+        title: "Pop-Out CAD Studio",
+        body: "Opens the dark CAD Studio in a separate synchronized window for dual-monitor drafting.",
+      },
+    };
+
+    Object.entries(BUTTON_EXPLAINERS).forEach(([btnId, info]) => {
+      const el = $(btnId);
+      if (!el) return;
+      if (!el.getAttribute("title")) el.setAttribute("title", info.body);
+      const showBtnTip = () => {
+        tooltipEl.innerHTML = `
+          <div class="param-tooltip-head"><span>${info.title}</span></div>
+          <div>${info.body}</div>
+        `;
+        tooltipEl.style.display = "block";
+        const r = el.getBoundingClientRect();
+        const tw = tooltipEl.offsetWidth || 260;
+        const th = tooltipEl.offsetHeight || 70;
+        const left = Math.max(10, Math.min(r.left, window.innerWidth - tw - 12));
+        let top = r.bottom + 6;
+        if (top + th > window.innerHeight - 10) top = Math.max(10, r.top - th - 6);
+        tooltipEl.style.left = `${left}px`;
+        tooltipEl.style.top = `${top}px`;
+      };
+      el.addEventListener("mouseenter", showBtnTip);
+      el.addEventListener("mouseleave", hideParamTooltip);
+      el.addEventListener("focus", showBtnTip);
+      el.addEventListener("blur", hideParamTooltip);
+    });
 
     $("btn-inquire-eurocode").addEventListener("click", runEurocodeInquiryCall);
     $("btn-reinquire").addEventListener("click", runEurocodeInquiryCall);
@@ -1992,6 +2139,7 @@
         }
       });
       toast("Accepted suggested SI Eurocode defaults");
+      scheduleLiveInquiryFeedback();
     });
 
     $("btn-promote-si-params").addEventListener("click", () => {
