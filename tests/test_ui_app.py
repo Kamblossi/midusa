@@ -320,20 +320,23 @@ def test_ui_has_byok_provider_and_dynamic_inquiry_controls() -> None:
         "llm-api-key",
         "Save &amp; Confirm Settings",
         "Index Eurocodes",
-        "Ask Eurocode Engineer",
+        "Ask Midusa",
         "Dynamic Eurocode Inquiry &amp; Design Basis",
-        "Promote SI Params",
         "Generate Design, Calculations &amp; CAD",
         "Download PDF Calculation Report",
         "dl-report-pdf",
+        "dl-model-ifc",
         "calc-sheet-card",
+        "applied-responses-card",
         "scheduleLiveInquiryFeedback",
         "BUTTON_EXPLAINERS",
-        '"btn-parse-ir"',
-        '"btn-build"',
     ):
         assert marker in html
     assert 'id="btn-run-calc"' not in html
+    assert 'id="templates-presets-details"' not in html
+    assert 'id="recipe-select"' not in html
+    assert "RC Pad Footing" not in html
+    assert "recipe: rc_column" not in html
     for clutter in ('id="hdr-recipe"', 'id="hdr-ws"', 'id="hdr-ckpt"', 'id="hdr-status"', 'class="brand-sub"'):
         assert clutter not in html
 
@@ -467,3 +470,58 @@ def test_ui_eurocode_corpus_status_index_and_inquire_endpoints(tmp_path: Path, m
     assert data["design_basis"]["governing_codes"]
     assert data["citations"]
     assert not re.search(r"\bACI\b", json.dumps(data), re.IGNORECASE)
+
+
+def test_ui_question_preservation_and_applied_responses_in_pdf() -> None:
+    brief = "Design a petrol station steel canopy with 12000 mm spacing, 5500 mm clear height, S355 steel, 300 kPa bearing, 30 m/s wind, R60 fire rating."
+    inq1 = client.post("/api/agent/inquire", json={"brief": brief})
+    assert inq1.status_code == 200
+    d1 = inq1.json()
+    assert 6 <= len(d1["questions"]) <= 9
+    q_ids_1 = [q["id"] for q in d1["questions"]]
+
+    # Refine with user answers while preserving question list
+    inq2 = client.post(
+        "/api/agent/inquire",
+        json={
+            "brief": brief,
+            "answers": {"column_spacing_mm": 13500, "fire_rating": "R90"},
+            "existing_questions": d1["questions"],
+            "refresh_questions": False,
+        },
+    )
+    assert inq2.status_code == 200
+    d2 = inq2.json()
+    assert [q["id"] for q in d2["questions"]] == q_ids_1
+    si_map = {p["key"]: p["value"] for p in d2["design_basis"]["si_parameters"]}
+    assert si_map["column_spacing_mm"] == 13500
+    assert si_map["fire_rating"] == "R90"
+    ans_map = {aq["id"]: aq for aq in d2["answered_questions"]}
+    assert ans_map["column_spacing_mm"]["answer"] == 13500
+    assert ans_map["column_spacing_mm"]["user_modified"] is True
+
+    synth = client.post(
+        "/api/design/synthesize-and-run",
+        json={
+            "brief": brief,
+            "design_basis": d2["design_basis"],
+            "answered_questions": d2["answered_questions"],
+            "answers": {"column_spacing_mm": 13500, "fire_rating": "R90"},
+        },
+    )
+    assert synth.status_code == 200, synth.text
+    sdata = synth.json()
+    assert sdata["graph"]["typology"] == "steel_canopy"
+    assert sdata["graph"]["metadata"]["column_spacing_mm"] == 13500.0
+    assert sdata["graph"]["metadata"]["fire_rating"] == "R90"
+    assert sdata["answered_questions"]
+
+    pdf_res = client.get(sdata["report_pdf_url"])
+    assert pdf_res.status_code == 200
+    from pypdf import PdfReader
+    import io
+    pdf_txt = "\n".join(p.extract_text() or "" for p in PdfReader(io.BytesIO(pdf_res.content)).pages)
+    assert "Applied Question Responses" in pdf_txt
+    assert "column_spacing_mm" in pdf_txt
+    assert "13500" in pdf_txt
+

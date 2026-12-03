@@ -16,8 +16,9 @@ SYSTEM_PROMPT = """You are Midusa's Principal Structural & Civil Engineer operat
 RULES:
 1. Use 100% SI metric units ONLY (mm, m, MPa, kN, kPa, kg, m³, deg). NEVER use imperial units or ACI/ASCE/AISC references.
 2. Base your inquiry on the user's brief, prior answers, and the retrieved Eurocode excerpts provided.
-3. Ask 4–6 high-leverage, project-specific leading engineering questions — NOT a rigid generic form. Keep all strings concise (1–2 sentences max) so the JSON response is compact and fast.
-4. Return a single valid JSON object matching this exact schema:
+3. Ask 6–9 thorough, high-value, domain-specific engineering questions covering: (a) structural geometry/grid & spans, (b) member types & material grades, (c) connections/supports & soil/scour/wind/fire actions, and (d) CAD detailing/layout features. Keep all strings concise (1–2 sentences max) so the JSON response is compact and fast.
+4. If PRIOR QUESTIONS are provided in the prompt, preserve their exact `id` and question list unless fresh questions are explicitly requested.
+5. Return a single valid JSON object matching this exact schema:
 {
   "project_summary": "concise technical summary of the structure and site context",
   "governing_codes": ["EN 1990:2002", "..."],
@@ -68,6 +69,8 @@ def _build_rag_query(brief: str, answers: dict[str, Any]) -> str:
 
 def _detect_typology(brief: str) -> str:
     low = brief.lower()
+    if any(w in low for w in ("canopy", "petrol", "fuel", "forecourt", "filling station", "service station", "awning", "carport")):
+        return "steel_canopy"
     if any(w in low for w in ("tank", "water", "tower", "cistern", "reservoir")):
         return "water_tank_tower"
     if any(w in low for w in ("footpath", "sidewalk", "pavement", "walkway", "slab on grade", "winkler")):
@@ -130,7 +133,120 @@ def _deterministic_inquiry(
     si_parameters: list[dict[str, Any]] = []
     recommended_recipe: str | None = None
 
-    if typology == "water_tank_tower":
+    if typology == "steel_canopy":
+        governing_codes.extend([
+            "EN 1991-1-4:2005 (Wind Actions on Canopy Roofs §7.3)",
+            "EN 1993-1-1:2005 (Design of Steel Structures)",
+            "EN 1993-1-2:2005 (Structural Fire Design)",
+            "EN 1993-1-8:2005 (Moment Connections & Base Plates)",
+        ])
+        recommended_recipe = None
+        col_sp_val, col_sp_src = _ans("column_spacing_mm", hints.get("span_mm", 12000))
+        clear_h_val, clear_h_src = _ans("clear_height_mm", 5500)
+        wid_val, wid_src = _ans("canopy_width_mm", 8000)
+        cant_val, cant_src = _ans("cantilever_mm", 2500)
+        fy_val, fy_src = _ans("fy_mpa", 355)
+        soil_val, soil_src = _ans("q_allow_kpa", 300)
+        wind_val, wind_src = _ans("vb0_m_s", 30)
+        fire_val, fire_src = _ans("fire_rating", "R60")
+        slope_val, slope_src = _ans("roof_slope_deg", 3.0)
+        try:
+            qb_kpa = round(0.5 * 1.25 * (float(wind_val) ** 2) / 1000.0, 3)
+        except (TypeError, ValueError):
+            qb_kpa = 0.563
+        project_summary = (
+            f"Structural steel forecourt canopy ({col_sp_val} mm column spacing, {clear_h_val} mm clear height, "
+            f"{wid_val} mm main width + {cant_val} mm eaves cantilevers, Grade S{fy_val}, {fire_val} fire protection, "
+            f"v_b,0 = {wind_val} m/s, q_allow = {soil_val} kPa) designed under EN 1993-1-1, EN 1991-1-4, and EN 1993-1-2."
+        )
+        questions = [
+            {
+                "id": "column_spacing_mm",
+                "question": "What longitudinal column spacing (mm) is required along the pump islands?",
+                "eurocode_basis": "EN 1993-1-1 §6.2 & §7.2 (Longitudinal spine girder bending & L/250 deflection)",
+                "why_it_matters": "Governs primary longitudinal girder depth, purlin spacing, and foundation reaction.",
+                "suggested_si_default": 12000,
+                "unit": "mm",
+                "options": ["8000", "10000", "12000", "15000"],
+            },
+            {
+                "id": "clear_height_mm",
+                "question": "What minimum clear headroom (mm) is required from forecourt slab to canopy soffit?",
+                "eurocode_basis": "Kenya National Building Code 2024 & EN 1993-1-1 §6.3 (Column buckling length)",
+                "why_it_matters": "Sets tanker clearance and effective buckling length of cantilever/portal columns.",
+                "suggested_si_default": 5500,
+                "unit": "mm",
+                "options": ["4800", "5200", "5500", "6000"],
+            },
+            {
+                "id": "canopy_width_mm",
+                "question": "What is the main transverse bay width (mm) between column lines (or spine width)?",
+                "eurocode_basis": "EN 1993-1-1 §6.2 (Transverse rafter span & portal action)",
+                "why_it_matters": "Determines rafter section size and transverse wind moment.",
+                "suggested_si_default": 8000,
+                "unit": "mm",
+                "options": ["6000", "8000", "10000", "12000"],
+            },
+            {
+                "id": "cantilever_mm",
+                "question": "What eaves cantilever overhang (mm) is required beyond the outer columns?",
+                "eurocode_basis": "EN 1991-1-4 §7.3 (Canopy roof net pressure & uplift coefficients)",
+                "why_it_matters": "Cantilever overhangs experience high peak wind uplift and tip deflection (L/180).",
+                "suggested_si_default": 2500,
+                "unit": "mm",
+                "options": ["1500", "2500", "3000", "4000"],
+            },
+            {
+                "id": "fy_mpa",
+                "question": "Confirm structural steel grade yield strength f_y (MPa)?",
+                "eurocode_basis": "EN 1993-1-1 Table 3.1 (S275 = 275 MPa, S355 = 355 MPa)",
+                "why_it_matters": "Higher-strength S355 reduces member weight on long 12 m spans and cantilevers.",
+                "suggested_si_default": 355,
+                "unit": "MPa",
+                "options": ["275", "355"],
+            },
+            {
+                "id": "vb0_m_s",
+                "question": "What is the site basic wind velocity v_b,0 (m/s)?",
+                "eurocode_basis": "EN 1991-1-4 §4.2 & §7.3 (Free-standing canopy uplift & drag)",
+                "why_it_matters": "Governs net uplift reversal on roof purlins, rafters, and holding-down bolts.",
+                "suggested_si_default": 30,
+                "unit": "m/s",
+                "options": ["24", "26", "30", "34"],
+            },
+            {
+                "id": "q_allow_kpa",
+                "question": "What is the allowable soil bearing capacity q_allow (kPa) at founding level?",
+                "eurocode_basis": "EN 1997-1 §6.5 (Pad footing bearing & overturning stability)",
+                "why_it_matters": "Sets pad footing dimensions under combined wind overturning and axial load.",
+                "suggested_si_default": 300,
+                "unit": "kPa",
+                "options": ["150", "200", "250", "300"],
+            },
+            {
+                "id": "fire_rating",
+                "question": "What structural fire resistance rating is required for the fuel forecourt canopy?",
+                "eurocode_basis": "EN 1993-1-2 §4.2 & Kenya Building Code 2024 Fire Safety",
+                "why_it_matters": "Determines intumescent coating thickness or critical steel temperature check.",
+                "suggested_si_default": "R60",
+                "unit": "enum",
+                "options": ["R30", "R60", "R90"],
+            },
+        ]
+        si_parameters = [
+            {"key": "column_spacing_mm", "label": "Column Spacing", "unit": "mm", "value": col_sp_val, "source": col_sp_src, "rationale": "Longitudinal bay spacing along pump islands."},
+            {"key": "clear_height_mm", "label": "Clear Headroom", "unit": "mm", "value": clear_h_val, "source": clear_h_src, "rationale": "Tanker clearance above forecourt slab."},
+            {"key": "canopy_width_mm", "label": "Main Canopy Width", "unit": "mm", "value": wid_val, "source": wid_src, "rationale": "Transverse frame span."},
+            {"key": "cantilever_mm", "label": "Eaves Cantilever", "unit": "mm", "value": cant_val, "source": cant_src, "rationale": "EN 1991-1-4 §7.3 overhang uplift zone."},
+            {"key": "roof_slope_deg", "label": "Roof Drainage Slope", "unit": "deg", "value": slope_val, "source": slope_src, "rationale": "Minimum fall for rainwater runoff."},
+            {"key": "fy_mpa", "label": "Steel Yield Strength (fy)", "unit": "MPa", "value": fy_val, "source": fy_src, "rationale": "EN 1993-1-1 Table 3.1 steel grade."},
+            {"key": "vb0_m_s", "label": "Basic Wind Velocity (vb,0)", "unit": "m/s", "value": wind_val, "source": wind_src, "rationale": "EN 1991-1-4 §4.2 wind action basis."},
+            {"key": "wind_pressure_kpa", "label": "Basic Wind Pressure (qb)", "unit": "kPa", "value": qb_kpa, "source": "derived_si", "rationale": "EN 1991-1-4 §4.5: qb = 0.5 × 1.25 × vb,0²."},
+            {"key": "q_allow_kpa", "label": "Allowable Bearing Pressure", "unit": "kPa", "value": soil_val, "source": soil_src, "rationale": "EN 1997-1 §6.5 pad footing bearing."},
+            {"key": "fire_rating", "label": "Fire Resistance Rating", "unit": "enum", "value": fire_val, "source": fire_src, "rationale": "EN 1993-1-2 forecourt fire protection."},
+        ]
+
+    elif typology == "water_tank_tower":
         governing_codes.extend([
             "EN 1991-1-4:2005 (Wind Actions on Structures)",
             "EN 1991-4:2006 (Actions on Silos and Tanks)",
@@ -205,10 +321,19 @@ def _deterministic_inquiry(
                 "id": "vb0_m_s",
                 "question": "Confirm fundamental basic wind velocity v_b,0 (m/s) for the open plateau exposure?",
                 "eurocode_basis": "EN 1991-1-4 §4.2 (Peak velocity pressure q_p(z))",
-                "why_it_matters": "Exposed plains around Isinya experience unobstructed wind gusts acting on the tank and tower.",
+                "why_it_matters": "Exposed plains experience unobstructed wind gusts acting on the tank and tower.",
                 "suggested_si_default": 24,
                 "unit": "m/s",
                 "options": ["22", "24", "26", "28"],
+            },
+            {
+                "id": "fc_mpa",
+                "question": "What characteristic concrete strength f_ck (MPa) should be used for the pad footings?",
+                "eurocode_basis": "KS EN 1992-1-1 Table 3.1 / NA:2025 (Ground contact durability)",
+                "why_it_matters": "Governs foundation punching shear, anchor bolt pullout, and durability in soil.",
+                "suggested_si_default": 25,
+                "unit": "MPa",
+                "options": ["25", "30", "35"],
             },
         ]
 
@@ -337,6 +462,24 @@ def _deterministic_inquiry(
                 "suggested_si_default": 180,
                 "unit": "kPa",
                 "options": ["120", "150", "180", "250"],
+            },
+            {
+                "id": "scour_depth_mm",
+                "question": "What founding depth below stream bed (mm) is required for scour protection?",
+                "eurocode_basis": "Kenya Roads Design Manual & EN 1997-1 §6.5 (Hydraulic scour)",
+                "why_it_matters": "Prevents undermining of abutment footings during peak seasonal floods.",
+                "suggested_si_default": 1200,
+                "unit": "mm",
+                "options": ["800", "1000", "1200", "1500"],
+            },
+            {
+                "id": "fc_mpa",
+                "question": "Confirm concrete strength grade f_ck (MPa) for the bridge deck and abutments?",
+                "eurocode_basis": "EN 1992-2 & KS EN 1992-1-1 Table 3.1 (XC4/XS1 exposure)",
+                "why_it_matters": "Controls deck flexural/shear capacity and reinforcement corrosion durability.",
+                "suggested_si_default": 30,
+                "unit": "MPa",
+                "options": ["25", "30", "35", "40"],
             },
         ]
         si_parameters = [
@@ -621,10 +764,74 @@ def _normalize_llm_payload(
     }
 
 
+def _build_answered_questions_list(
+    questions: list[dict[str, Any]],
+    answers: dict[str, Any],
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for q in questions:
+        qid = str(q.get("id") or "")
+        if not qid:
+            continue
+        default_val = q.get("suggested_si_default")
+        has_ans = qid in answers and answers.get(qid) not in (None, "")
+        ans_val = answers[qid] if has_ans else default_val
+        user_modified = bool(has_ans and str(answers[qid]) != str(default_val))
+        out.append(
+            {
+                "id": qid,
+                "question": q.get("question", ""),
+                "eurocode_basis": q.get("eurocode_basis", ""),
+                "unit": q.get("unit", "val"),
+                "answer": ans_val,
+                "default_value": default_val,
+                "user_modified": user_modified,
+                "answered": has_ans,
+            }
+        )
+    return out
+
+
+def _apply_answers_to_si_parameters(
+    si_parameters: list[dict[str, Any]],
+    questions: list[dict[str, Any]],
+    answers: dict[str, Any],
+) -> list[dict[str, Any]]:
+    q_map = {str(q.get("id")): q for q in questions if q.get("id")}
+    seen: set[str] = set()
+    updated: list[dict[str, Any]] = []
+    for p in si_parameters:
+        k = str(p.get("key") or "")
+        if not k:
+            continue
+        seen.add(k)
+        item = dict(p)
+        if k in answers and answers[k] not in (None, ""):
+            item["value"] = answers[k]
+            item["source"] = "user_answer"
+        updated.append(item)
+    for k, v in answers.items():
+        if v not in (None, "") and k not in seen:
+            q = q_map.get(k, {})
+            updated.append(
+                {
+                    "key": k,
+                    "label": k.replace("_", " ").title(),
+                    "unit": q.get("unit", "val"),
+                    "value": v,
+                    "source": "user_answer",
+                    "rationale": q.get("eurocode_basis", "Confirmed by engineer"),
+                }
+            )
+    return updated
+
+
 def run_eurocode_inquiry(
     brief: str,
     answers: dict[str, Any] | None = None,
     *,
+    existing_questions: list[dict[str, Any]] | None = None,
+    refresh_questions: bool = False,
     provider: str | None = None,
     model: str | None = None,
     api_key: str | None = None,
@@ -663,9 +870,14 @@ def run_eurocode_inquiry(
     else:
         citations_block = "No local Eurocode PDFs/docs indexed yet; rely on EN 1990–EN 1998 and Kenya National Building Code 2024."
 
+    prior_q_block = ""
+    if existing_questions and not refresh_questions:
+        prior_q_block = f"\nPRIOR QUESTIONS (PRESERVE EXACT IDS & ORDER):\n{json.dumps([{'id': q.get('id'), 'question': q.get('question')} for q in existing_questions if isinstance(q, dict)], ensure_ascii=False)}\n"
+
     user_prompt = (
         f"USER BRIEF:\n{clean_brief or '(No brief provided)'}\n\n"
-        f"PRIOR ENGINEER ANSWERS:\n{json.dumps(clean_answers, ensure_ascii=False, indent=2)}\n\n"
+        f"PRIOR ENGINEER ANSWERS:\n{json.dumps(clean_answers, ensure_ascii=False, indent=2)}\n"
+        f"{prior_q_block}\n"
         f"RETRIEVED EUROCODE EXCERPTS:\n{citations_block}\n"
     )
 
@@ -688,12 +900,26 @@ def run_eurocode_inquiry(
         mode = "deterministic_fallback"
         fallback_reason = llm_res.get("error")
 
+    # Preserve existing question list on refinement unless user explicitly requested refresh
+    questions = (
+        list(existing_questions)
+        if (existing_questions and not refresh_questions)
+        else synthesized["questions"]
+    )
+    si_parameters = _apply_answers_to_si_parameters(synthesized["si_parameters"], questions, clean_answers)
+    answered_questions = _build_answered_questions_list(questions, clean_answers)
+    open_questions = [
+        q["id"] for q in questions
+        if q.get("id") not in clean_answers or clean_answers.get(q.get("id")) in (None, "")
+    ]
+
     design_basis = {
         "project_summary": synthesized["project_summary"],
         "governing_codes": synthesized["governing_codes"],
         "retrieved_clauses": synthesized["retrieved_clauses"],
-        "si_parameters": synthesized["si_parameters"],
-        "open_questions": synthesized["open_questions"],
+        "si_parameters": si_parameters,
+        "answered_questions": answered_questions,
+        "open_questions": open_questions,
         "next_steps": synthesized.get("next_steps", []),
         "recommended_recipe": synthesized.get("recommended_recipe"),
     }
@@ -703,7 +929,11 @@ def run_eurocode_inquiry(
         "provider": llm_res["provider"],
         "model": llm_res["model"],
         "fallback_reason": fallback_reason,
-        "questions": synthesized["questions"],
+        "questions": questions,
+        "answered_questions": answered_questions,
         "design_basis": design_basis,
         "citations": citations,
     }
+
+
+synthesize_design_basis = run_eurocode_inquiry

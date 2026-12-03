@@ -146,25 +146,41 @@ class StructuralGraph(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
-GRAPH_SYSTEM_PROMPT = """You are Midusa's Structural Graph Architect operating strictly in 100% SI metric units (mm, kN, kPa) under Eurocodes (EN 1990–1998) and Kenya National Building Code 2024. NEVER use imperial units or ACI references.
+GRAPH_SYSTEM_PROMPT = """You are Midusa's Structural Graph Architect operating strictly in 100% SI metric units (mm, kN, kPa, MPa, m/s, deg) under Eurocodes (EN 1990–1998) and Kenya National Building Code 2024. NEVER use imperial units or ACI references.
 
-Generate a complete, physically connected 3D StructuralGraph JSON for the user's structure:
-- Coordinates (x_mm, y_mm, z_mm) in mm, Z-up (ground z_mm = 0).
-- Support nodes at z_mm = 0 must have restraint "fixed" or "pinned" (or "roller" for bridge expansion ends) and corresponding entries in `supports`.
-- Every `start_node` and `end_node` in `members` must reference a valid node id.
-- Include realistic `loads` for `G_k` (permanent), `Q_k` (imposed/liquid/pedestrian), and `W_k` (wind) in kN / kPa.
-- Never collapse a multi-part structure (tower, bridge, container house, frame) into a single isolated footing.
+You are given the user's brief, Design Basis, answered engineering questions, SI parameters, and Midusa's 3-Tier Primitives Registry (Tier 1 OpenSeesPy FEM: fem_node_0d, fem_truss_1d, fem_beam_column_1d, fem_shell_2d, fem_zerolength_link, fem_solid_3d_equiv; Tier 2 Analytical: CurveMember, SurfaceMember, PointSupport, CurveSupport, SurfaceSupport, LinkConnection; Tier 3 Domain Catalog).
 
-Return ONLY a valid JSON object matching:
+Return ONLY a valid JSON object representing EITHER:
+(A) A complete connected 3D StructuralGraph:
 {
+  "archetype": "steel_canopy | stream_road_bridge | water_tank_tower | pedestrian_footbridge | footpath_civil | multistorey_rc | container_house",
   "title": "...",
   "typology": "...",
   "nodes": [{"id": "N1", "x_mm": 0, "y_mm": 0, "z_mm": 0, "restraint": "fixed", "label": "Base 1"}],
-  "members": [{"id": "M1", "group": "LEG", "start_node": "N1", "end_node": "N5", "material": "S275", "section_type": "rhs", "width_mm": 120, "depth_mm": 120, "wall_thick_mm": 6, "release": "rigid", "role": "column"}],
-  "surfaces": [{"id": "S1", "role": "deck", "node_ids": ["N5", "N6", "N7", "N8"], "thickness_mm": 150, "height_mm": 0, "diameter_mm": 0, "material": "S275", "unit_weight_kn_m3": 78.5}],
-  "supports": [{"id": "F1", "node_id": "N1", "foundation_type": "pad_footing", "width_mm": 1200, "length_mm": 1200, "depth_mm": 400, "q_allow_kpa": 150}],
-  "loads": [{"id": "L1", "load_case": "Q_k", "target_type": "node", "target_id": "N5", "fx_kn": 0, "fy_kn": 0, "fz_kn": -12.5, "qx_kn_m": 0, "qy_kn_m": 0, "qz_kn_m": 0, "pressure_kpa": 0, "description": "Water load"}]
-}"""
+  "members": [{"id": "M1", "group": "COL", "start_node": "N1", "end_node": "N5", "material": "S355", "section_type": "rhs", "width_mm": 250, "depth_mm": 250, "wall_thick_mm": 10, "release": "rigid", "role": "column", "tier1_fem_type": "fem_beam_column_1d"}],
+  "surfaces": [{"id": "S1", "role": "deck", "node_ids": ["N5", "N6", "N7", "N8"], "thickness_mm": 150, "material": "C30/37", "unit_weight_kn_m3": 25.0, "tier1_fem_type": "fem_shell_2d"}],
+  "supports": [{"id": "F1", "node_id": "N1", "foundation_type": "pad_footing", "width_mm": 1500, "length_mm": 1500, "depth_mm": 450, "q_allow_kpa": 300}],
+  "loads": [{"id": "L1", "load_case": "W_k", "target_type": "node", "target_id": "N5", "fx_kn": 0, "fy_kn": 0, "fz_kn": 12.0, "pressure_kpa": 0, "description": "Wind uplift"}],
+  "annotations": ["R60 intumescent fire protection", "30 m/s wind zone"]
+}
+OR (B) A structured parametric specification JSON:
+{
+  "archetype": "steel_canopy | stream_road_bridge | water_tank_tower | pedestrian_footbridge | footpath_civil | multistorey_rc | container_house",
+  "bays_x": 2,
+  "bays_y": 1,
+  "bay_lengths_mm": [12000, 12000],
+  "bay_widths_mm": [8000],
+  "column_heights_mm": 5500,
+  "cantilever_mm": 3000,
+  "roof_slope_deg": 3.0,
+  "steel_grade": "S355",
+  "concrete_grade": "C30/37",
+  "q_allow_kpa": 300,
+  "vb0_m_s": 30,
+  "fire_rating": "R60",
+  "annotations": ["..."]
+}
+CRITICAL: Match the exact structure requested by the user (e.g. steel canopy for petrol station canopy, stream road bridge for river crossing, elevated water tower for tank tower). NEVER substitute a water tank tower for a canopy or building."""
 
 
 def _extract_param_map(design_basis: dict[str, Any] | None) -> dict[str, Any]:
@@ -762,9 +778,296 @@ def _build_footpath_civil_graph(brief: str, params: dict[str, Any]) -> Structura
     )
 
 
+def _build_primitives_prompt_summary() -> str:
+    """Return a concise summary of Midusa's 3-Tier Primitives Registry for LLM graph synthesis."""
+    tier1 = "fem_node_0d, fem_truss_1d, fem_beam_column_1d, fem_shell_2d (ShellMITC4), fem_zerolength_link (Winkler), fem_solid_3d_equiv"
+    tier2 = "CurveMember, SurfaceMember, PointSupport, CurveSupport, SurfaceSupport, LinkConnection"
+    try:
+        from engine.primitives.domain_catalog import load_domain_catalog
+        cat = load_domain_catalog()
+        cat_keys = ", ".join(sorted(cat.keys())[:16])
+    except Exception:
+        cat_keys = "rc_deck_slab, abutment_wall, abutment_footing, tower_leg_column, tank_deck_beam, footpath_slab_on_grade, winkler_subgrade"
+    return (
+        f"Tier 1 OpenSeesPy FEM: {tier1}\n"
+        f"Tier 2 Analytical Roles: {tier2}\n"
+        f"Tier 3 Domain Catalog Components: {cat_keys}"
+    )
+
+
+def _build_steel_canopy_graph(
+    brief: str,
+    params: dict[str, Any],
+    spec: dict[str, Any] | None = None,
+) -> StructuralGraph:
+    """Build a multi-bay steel canopy (e.g. petrol station forecourt canopy) with columns, cantilevered rafters, purlins, roof bracing, and pad footings."""
+    s = spec or {}
+    bay_len_raw = s.get("bay_lengths_mm")
+    if isinstance(bay_len_raw, list) and bay_len_raw:
+        bay_lengths = [max(4000.0, _num(x, 12000.0)) for x in bay_len_raw]
+    else:
+        col_spacing = max(4000.0, _num(params.get("column_spacing_mm") or params.get("clear_span_mm"), 12000.0))
+        bays_x = max(1, min(6, int(_num(s.get("bays_x") or params.get("bays_x"), 2))))
+        bay_lengths = [col_spacing] * bays_x
+
+    bays_y = max(1, min(3, int(_num(s.get("bays_y") or params.get("bays_y"), 1))))
+    bay_w_raw = s.get("bay_widths_mm")
+    if isinstance(bay_w_raw, list) and bay_w_raw:
+        bay_widths = [max(3000.0, _num(x, 8000.0)) for x in bay_w_raw]
+    else:
+        w_tot = max(4000.0, _num(params.get("canopy_width_mm") or params.get("carriageway_width_mm"), 8000.0))
+        bay_widths = [w_tot / bays_y] * bays_y
+
+    col_h = max(3500.0, _num(s.get("column_heights_mm") or params.get("clear_height_mm") or params.get("eaves_height_mm"), 5500.0))
+    cantilever_mm = max(0.0, _num(s.get("cantilever_mm") or params.get("cantilever_mm"), 2500.0))
+    slope_deg = max(0.0, min(15.0, _num(s.get("roof_slope_deg") or params.get("roof_slope_deg"), 3.0)))
+    rise_mm = round((sum(bay_widths) * 0.5) * math.tan(math.radians(slope_deg)), 1)
+
+    fy_val = _num(params.get("fy_mpa"), 355.0)
+    steel_mat = str(s.get("steel_grade") or params.get("steel_grade") or ("S355" if fy_val >= 340 else "S275"))
+    q_allow = max(80.0, _num(s.get("q_allow_kpa") or params.get("q_allow_kpa"), 300.0))
+    vb0 = max(18.0, _num(s.get("vb0_m_s") or params.get("vb0_m_s"), 30.0))
+    fire_rating = str(s.get("fire_rating") or params.get("fire_rating") or "R60")
+
+    # Build X and Y column grid coordinates
+    xs = [0.0]
+    for bl in bay_lengths:
+        xs.append(xs[-1] + bl)
+    ys = [0.0]
+    for bw in bay_widths:
+        ys.append(ys[-1] + bw)
+
+    nodes: list[StructuralNode] = []
+    members: list[StructuralMember] = []
+    supports: list[StructuralSupport] = []
+    loads: list[StructuralLoad] = []
+
+    base_grid: dict[tuple[int, int], str] = {}
+    top_grid: dict[tuple[int, int], str] = {}
+    eave_s_grid: dict[int, str] = {}
+    eave_n_grid: dict[int, str] = {}
+
+    for ix, x in enumerate(xs):
+        for iy, y in enumerate(ys):
+            bid = f"N_B_{ix}_{iy}"
+            tid = f"N_T_{ix}_{iy}"
+            base_grid[(ix, iy)] = bid
+            top_grid[(ix, iy)] = tid
+            z_top = col_h + (rise_mm if (len(ys) > 2 and iy == 1) else 0.0)
+            nodes.append(StructuralNode(id=bid, x_mm=x, y_mm=y, z_mm=0.0, restraint="fixed", label=f"Canopy Base ({ix},{iy})"))
+            nodes.append(StructuralNode(id=tid, x_mm=x, y_mm=y, z_mm=z_top, restraint="free", label=f"Canopy Top ({ix},{iy})"))
+            supports.append(
+                StructuralSupport(
+                    id=f"F_{ix}_{iy}",
+                    node_id=bid,
+                    foundation_type="pad_footing",
+                    width_mm=1600.0,
+                    length_mm=1600.0,
+                    depth_mm=500.0,
+                    q_allow_kpa=q_allow,
+                    primitive_id="canopy_pad_footing",
+                    tier1_fem_type="fem_node_0d",
+                    uniclass_code="Pr_20_85_10_27",
+                    ifc_entity="IfcFooting",
+                )
+            )
+            members.append(
+                StructuralMember(
+                    id=f"M_COL_{ix}_{iy}",
+                    group="COLUMN",
+                    start_node=bid,
+                    end_node=tid,
+                    material=steel_mat,
+                    section_type="rhs",
+                    width_mm=280.0,
+                    depth_mm=280.0,
+                    wall_thick_mm=10.0,
+                    release="rigid",
+                    role="column",
+                    primitive_id="steel_canopy_column",
+                    tier1_fem_type="fem_beam_column_1d",
+                    uniclass_code="Pr_20_85_84_68",
+                    ifc_entity="IfcColumn",
+                )
+            )
+
+        # Cantilever eaves overhangs on South (y = -cantilever_mm) and North (y = ys[-1] + cantilever_mm)
+        if cantilever_mm > 100.0:
+            es_id = f"N_ES_{ix}"
+            en_id = f"N_EN_{ix}"
+            eave_s_grid[ix] = es_id
+            eave_n_grid[ix] = en_id
+            nodes.append(StructuralNode(id=es_id, x_mm=x, y_mm=-cantilever_mm, z_mm=col_h, restraint="free", label=f"South Eave {ix}"))
+            nodes.append(StructuralNode(id=en_id, x_mm=x, y_mm=ys[-1] + cantilever_mm, z_mm=col_h, restraint="free", label=f"North Eave {ix}"))
+            members.append(
+                StructuralMember(
+                    id=f"M_CANT_S_{ix}", group="RAFTER", start_node=top_grid[(ix, 0)], end_node=es_id,
+                    material=steel_mat, section_type="i_section", width_mm=180.0, depth_mm=360.0, wall_thick_mm=10.0,
+                    role="beam", primitive_id="steel_cantilever_rafter", tier1_fem_type="fem_beam_column_1d",
+                    uniclass_code="Ss_20_05_15_70", ifc_entity="IfcBeam",
+                )
+            )
+            members.append(
+                StructuralMember(
+                    id=f"M_CANT_N_{ix}", group="RAFTER", start_node=top_grid[(ix, len(ys) - 1)], end_node=en_id,
+                    material=steel_mat, section_type="i_section", width_mm=180.0, depth_mm=360.0, wall_thick_mm=10.0,
+                    role="beam", primitive_id="steel_cantilever_rafter", tier1_fem_type="fem_beam_column_1d",
+                    uniclass_code="Ss_20_05_15_70", ifc_entity="IfcBeam",
+                )
+            )
+
+    # Transverse rafters across Y bays + longitudinal spine beams/purlins across X bays
+    for ix in range(len(xs)):
+        for iy in range(len(ys) - 1):
+            members.append(
+                StructuralMember(
+                    id=f"M_RAF_{ix}_{iy}", group="RAFTER", start_node=top_grid[(ix, iy)], end_node=top_grid[(ix, iy + 1)],
+                    material=steel_mat, section_type="i_section", width_mm=200.0, depth_mm=400.0, wall_thick_mm=12.0,
+                    role="beam", primitive_id="steel_canopy_rafter", tier1_fem_type="fem_beam_column_1d",
+                    uniclass_code="Ss_20_05_15_70", ifc_entity="IfcBeam",
+                )
+            )
+    for ix in range(len(xs) - 1):
+        for iy in range(len(ys)):
+            members.append(
+                StructuralMember(
+                    id=f"M_LONG_{ix}_{iy}", group="PURLIN_BEAM", start_node=top_grid[(ix, iy)], end_node=top_grid[(ix + 1, iy)],
+                    material=steel_mat, section_type="i_section", width_mm=160.0, depth_mm=320.0, wall_thick_mm=9.0,
+                    role="girder", primitive_id="steel_longitudinal_beam", tier1_fem_type="fem_beam_column_1d",
+                    uniclass_code="Ss_20_05_15_70", ifc_entity="IfcBeam",
+                )
+            )
+        if cantilever_mm > 100.0:
+            members.append(
+                StructuralMember(
+                    id=f"M_FASCIA_S_{ix}", group="PURLIN_BEAM", start_node=eave_s_grid[ix], end_node=eave_s_grid[ix + 1],
+                    material=steel_mat, section_type="rhs", width_mm=120.0, depth_mm=200.0, wall_thick_mm=6.0,
+                    role="beam", primitive_id="steel_fascia_purlin", tier1_fem_type="fem_beam_column_1d",
+                    uniclass_code="Ss_20_05_15_70", ifc_entity="IfcBeam",
+                )
+            )
+            members.append(
+                StructuralMember(
+                    id=f"M_FASCIA_N_{ix}", group="PURLIN_BEAM", start_node=eave_n_grid[ix], end_node=eave_n_grid[ix + 1],
+                    material=steel_mat, section_type="rhs", width_mm=120.0, depth_mm=200.0, wall_thick_mm=6.0,
+                    role="beam", primitive_id="steel_fascia_purlin", tier1_fem_type="fem_beam_column_1d",
+                    uniclass_code="Ss_20_05_15_70", ifc_entity="IfcBeam",
+                )
+            )
+        # Roof plan diagonal bracing in bay
+        members.append(
+            StructuralMember(
+                id=f"M_BRACE_{ix}", group="BRACE", start_node=top_grid[(ix, 0)], end_node=top_grid[(ix + 1, len(ys) - 1)],
+                material=steel_mat, section_type="chs", width_mm=76.1, depth_mm=76.1, wall_thick_mm=4.0,
+                release="pinned_ends", role="bracing", primitive_id="steel_roof_bracing", tier1_fem_type="fem_truss_1d",
+                uniclass_code="Pr_20_85_84_68", ifc_entity="IfcMember",
+            )
+        )
+
+    # Canopy roof cladding surface
+    roof_corners = [
+        eave_s_grid[0] if cantilever_mm > 100.0 else top_grid[(0, 0)],
+        eave_s_grid[len(xs) - 1] if cantilever_mm > 100.0 else top_grid[(len(xs) - 1, 0)],
+        eave_n_grid[len(xs) - 1] if cantilever_mm > 100.0 else top_grid[(len(xs) - 1, len(ys) - 1)],
+        eave_n_grid[0] if cantilever_mm > 100.0 else top_grid[(0, len(ys) - 1)],
+    ]
+    surfaces = [
+        StructuralSurface(
+            id="CANOPY_ROOF",
+            role="membrane",
+            node_ids=roof_corners,
+            thickness_mm=8.0,
+            material=steel_mat,
+            unit_weight_kn_m3=78.5,
+            primitive_id="steel_canopy_deck",
+            tier1_fem_type="fem_shell_2d",
+            uniclass_code="Ss_30_10_30",
+            ifc_entity="IfcRoof",
+        )
+    ]
+
+    total_len_m = sum(bay_lengths) / 1000.0
+    total_wid_m = (sum(bay_widths) + 2.0 * cantilever_mm) / 1000.0
+    area_m2 = total_len_m * total_wid_m
+    dead_kn = round(area_m2 * 0.65, 2)  # roofing + purlins + fascia
+    live_kn = round(area_m2 * 0.60, 2)  # EN 1991-1-1 Category H roof imposed load
+    qb_kpa = 0.5 * 1.25 * (vb0 ** 2) / 1000.0
+    wind_uplift_kn = round(area_m2 * qb_kpa * 1.15, 2)
+    wind_horiz_kn = round((total_len_m * 1.1) * qb_kpa * 1.2, 2)
+
+    top_nodes = list(top_grid.values())
+    n_top = max(1, len(top_nodes))
+    for idx, tid in enumerate(top_nodes, start=1):
+        loads.append(StructuralLoad(id=f"LG_{idx}", load_case="G_k", target_type="node", target_id=tid, fz_kn=round(-dead_kn / n_top, 2), description="Canopy roof & steelwork dead load"))
+        loads.append(StructuralLoad(id=f"LQ_{idx}", load_case="Q_k", target_type="node", target_id=tid, fz_kn=round(-live_kn / n_top, 2), description="EN 1991-1-1 roof maintenance load (0.60 kPa)"))
+        loads.append(StructuralLoad(id=f"LW_{idx}", load_case="W_k", target_type="node", target_id=tid, fy_kn=round(wind_horiz_kn / n_top, 2), fz_kn=round(wind_uplift_kn / n_top, 2), description=f"EN 1991-1-4 canopy wind uplift & fascia drag (vb0={vb0} m/s)"))
+
+    return StructuralGraph(
+        title=f"Steel Forecourt Canopy ({int(total_len_m*1000)} x {int(total_wid_m*1000)} mm, H={int(col_h)} mm, {steel_mat})",
+        typology="steel_canopy",
+        nodes=nodes,
+        members=members,
+        surfaces=surfaces,
+        supports=supports,
+        loads=loads,
+        metadata={
+            "domain": "building",
+            "archetype": "steel_canopy",
+            "column_spacing_mm": bay_lengths[0],
+            "bays_x": len(bay_lengths),
+            "bays_y": len(bay_widths),
+            "clear_height_mm": col_h,
+            "cantilever_mm": cantilever_mm,
+            "roof_slope_deg": slope_deg,
+            "steel_grade": steel_mat,
+            "q_allow_kpa": q_allow,
+            "vb0_m_s": vb0,
+            "fire_rating": fire_rating,
+            "annotations": list(s.get("annotations") or [f"Fire protection: {fire_rating} intumescent", f"Wind vb,0 = {vb0} m/s"]),
+            "uniclass_entity": "EF_20_10",
+            "ifc_entity": "IfcBuilding",
+        },
+    )
+
+
+def _build_parametric_graph_from_spec(
+    spec: dict[str, Any],
+    brief: str,
+    params: dict[str, Any],
+) -> StructuralGraph:
+    """Build a StructuralGraph from a structured LLM parametric specification."""
+    merged = dict(params)
+    for k in (
+        "clear_span_mm", "carriageway_width_mm", "freeboard_mm", "scour_depth_mm",
+        "deck_thickness_mm", "q_allow_kpa", "vb0_m_s", "tank_volume_m3", "tower_height_mm",
+        "footpath_length_mm", "footpath_width_mm", "slab_thickness_mm", "subgrade_ks_kn_m3",
+        "column_spacing_mm", "clear_height_mm", "cantilever_mm", "roof_slope_deg",
+        "steel_grade", "concrete_grade", "fire_rating",
+    ):
+        if spec.get(k) not in (None, ""):
+            merged[k] = spec[k]
+
+    arch = str(spec.get("archetype") or spec.get("typology") or "").lower()
+    if "canopy" in arch:
+        return _build_steel_canopy_graph(brief, merged, spec=spec)
+    if "footpath" in arch or "pavement" in arch:
+        return _build_footpath_civil_graph(brief, merged)
+    if "footbridge" in arch:
+        return _build_pedestrian_footbridge_graph(brief, merged)
+    if "bridge" in arch or "culvert" in arch:
+        return _build_stream_road_bridge_graph(brief, merged)
+    if "tank" in arch or "tower" in arch:
+        return _build_water_tank_tower_graph(brief, merged)
+    if "container" in arch:
+        return _build_container_or_frame_graph(brief, merged, is_container=True)
+    return _build_container_or_frame_graph(brief, merged, is_container=False)
+
+
 def _synthesize_fallback_graph(brief: str, design_basis: dict[str, Any] | None) -> StructuralGraph:
     low = f"{brief} {(design_basis or {}).get('project_summary', '')}".lower()
     params = _extract_param_map(design_basis)
+    if any(w in low for w in ("canopy", "petrol", "fuel", "forecourt", "filling station", "service station", "awning", "carport")):
+        return _build_steel_canopy_graph(brief, params)
     if any(w in low for w in ("footpath", "sidewalk", "pavement", "walkway", "slab on grade", "winkler")):
         return _build_footpath_civil_graph(brief, params)
     if any(w in low for w in ("footbridge", "pedestrian")):
@@ -857,6 +1160,7 @@ def synthesize_structural_graph(
     design_basis: dict[str, Any] | None = None,
     *,
     answers: dict[str, Any] | None = None,
+    answered_questions: list[dict[str, Any]] | None = None,
     si_parameters: dict[str, Any] | list[dict[str, Any]] | None = None,
     provider: str | None = None,
     model: str | None = None,
@@ -867,23 +1171,31 @@ def synthesize_structural_graph(
     """Synthesize a universal SI-metric StructuralGraph from any brief + Design Basis / answers / SI params."""
     clean_brief = (brief or "").strip()
     merged_basis = dict(design_basis or {})
-    if answers or si_parameters:
-        existing = _extract_param_map(merged_basis)
-        if isinstance(si_parameters, dict):
-            existing.update(si_parameters)
-        elif isinstance(si_parameters, list):
-            for p in si_parameters:
-                if isinstance(p, dict) and p.get("key"):
-                    existing[str(p["key"])] = p.get("value")
-        if isinstance(answers, dict):
-            for k, v in answers.items():
-                if v not in (None, ""):
-                    existing[k] = v
+    existing = _extract_param_map(merged_basis)
+    if isinstance(si_parameters, dict):
+        existing.update(si_parameters)
+    elif isinstance(si_parameters, list):
+        for p in si_parameters:
+            if isinstance(p, dict) and p.get("key"):
+                existing[str(p["key"])] = p.get("value")
+    if isinstance(answered_questions, list):
+        for aq in answered_questions:
+            if isinstance(aq, dict) and aq.get("id") and aq.get("answer") not in (None, ""):
+                existing[str(aq["id"])] = aq["answer"]
+    if isinstance(answers, dict):
+        for k, v in answers.items():
+            if v not in (None, ""):
+                existing[k] = v
+    if existing:
         merged_basis["si_parameters"] = [{"key": k, "value": v} for k, v in existing.items()]
+    if answered_questions:
+        merged_basis["answered_questions"] = answered_questions
 
+    prims_summary = _build_primitives_prompt_summary()
     user_prompt = (
         f"USER BRIEF:\n{clean_brief or 'Structural design'}\n\n"
-        f"CONFIRMED DESIGN BASIS (SI METRIC):\n{json.dumps(merged_basis, ensure_ascii=False, indent=2)[:2800]}\n"
+        f"AVAILABLE 3-TIER PRIMITIVES:\n{prims_summary}\n\n"
+        f"CONFIRMED DESIGN BASIS & ANSWERED QUESTIONS (SI METRIC):\n{json.dumps(merged_basis, ensure_ascii=False, indent=2)[:3200]}\n"
     )
     llm_res = call_llm_json(
         GRAPH_SYSTEM_PROMPT,
@@ -896,12 +1208,22 @@ def synthesize_structural_graph(
     )
 
     if llm_res["ok"] and isinstance(llm_res.get("data"), dict):
+        raw_data = llm_res["data"]
         try:
-            graph = normalize_and_validate_graph(StructuralGraph.model_validate(llm_res["data"]))
+            if raw_data.get("nodes") and raw_data.get("members"):
+                graph = normalize_and_validate_graph(StructuralGraph.model_validate(raw_data))
+            elif raw_data.get("archetype") or raw_data.get("typology"):
+                graph = normalize_and_validate_graph(_build_parametric_graph_from_spec(raw_data, clean_brief, existing))
+            else:
+                raise ValueError("LLM response missing nodes/members or archetype specification")
             if graph.nodes and graph.members and graph.supports:
+                graph.metadata.setdefault("archetype", graph.typology)
+                graph.metadata["graph_source"] = "llm"
                 return {
                     "graph": graph.model_dump(),
                     "mode": "llm",
+                    "graph_source": "llm",
+                    "archetype": graph.metadata.get("archetype", graph.typology),
                     "provider": llm_res["provider"],
                     "model": llm_res["model"],
                     "fallback_reason": None,
@@ -910,9 +1232,13 @@ def synthesize_structural_graph(
             llm_res["error"] = f"LLM StructuralGraph validation failed ({exc}); using deterministic graph synthesizer."
 
     fallback_graph = normalize_and_validate_graph(_synthesize_fallback_graph(clean_brief, merged_basis))
+    fallback_graph.metadata.setdefault("archetype", fallback_graph.typology)
+    fallback_graph.metadata["graph_source"] = "deterministic_fallback"
     return {
         "graph": fallback_graph.model_dump(),
         "mode": "deterministic_fallback",
+        "graph_source": "deterministic_fallback",
+        "archetype": fallback_graph.metadata.get("archetype", fallback_graph.typology),
         "provider": llm_res["provider"],
         "model": llm_res["model"],
         "fallback_reason": llm_res.get("error"),

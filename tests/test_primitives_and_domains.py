@@ -150,3 +150,47 @@ def test_api_synthesize_and_run_returns_ifc_and_pdf():
     pdf_resp = client.get(data["report_pdf_url"])
     assert pdf_resp.status_code == 200
     assert pdf_resp.content[:4] == b"%PDF"
+
+
+def test_llm_parametric_spec_builds_canopy_without_tank_fallback():
+    import json
+    from unittest.mock import MagicMock
+    from engine.structural_graph import synthesize_structural_graph
+
+    spec_payload = {
+        "archetype": "steel_canopy",
+        "bays_x": 3,
+        "bays_y": 1,
+        "bay_lengths_mm": [12000, 12000, 12000],
+        "bay_widths_mm": [9000],
+        "column_heights_mm": 5500,
+        "cantilever_mm": 3000,
+        "roof_slope_deg": 3.0,
+        "steel_grade": "S355",
+        "q_allow_kpa": 300,
+        "vb0_m_s": 30,
+        "fire_rating": "R60",
+    }
+
+    def _fake_post(url, headers, payload, timeout):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "choices": [{"message": {"content": json.dumps(spec_payload)}}]
+        }
+        resp.text = json.dumps(resp.json.return_value)
+        return resp
+
+    res = synthesize_structural_graph(
+        brief="Petrol station canopy 3 bays x 12000 mm",
+        provider="openai",
+        model="gpt-4o-mini",
+        api_key="test-key",
+        http_post=_fake_post,
+    )
+    assert res["mode"] == "llm"
+    assert res["graph_source"] == "llm"
+    assert res["archetype"] == "steel_canopy"
+    assert res["graph"]["typology"] == "steel_canopy"
+    assert res["graph"]["metadata"]["bays_x"] == 3
+

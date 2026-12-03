@@ -124,6 +124,8 @@ class IndexCodesRequest(BaseModel):
 class AgentInquireRequest(BaseModel):
     brief: str = ""
     answers: dict[str, Any] = Field(default_factory=dict)
+    existing_questions: list[dict[str, Any]] | None = None
+    refresh_questions: bool = False
     image_path: str | None = None
     provider: str | None = None
     model: str | None = None
@@ -156,6 +158,7 @@ class SynthesizeAndRunRequest(BaseModel):
     design_basis: dict[str, Any] | None = None
     si_parameters: dict[str, Any] | list[dict[str, Any]] | None = None
     answers: dict[str, Any] = Field(default_factory=dict)
+    answered_questions: list[dict[str, Any]] | None = None
     structural_graph: dict[str, Any] | None = None
     provider: str | None = None
     model: str | None = None
@@ -309,6 +312,8 @@ def api_agent_inquire(req: AgentInquireRequest) -> dict[str, Any]:
     return run_eurocode_inquiry(
         brief=brief_text,
         answers=req.answers,
+        existing_questions=req.existing_questions,
+        refresh_questions=req.refresh_questions,
         provider=req.provider,
         model=req.model,
         api_key=req.api_key,
@@ -382,6 +387,8 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
         synth = {
             "graph": req.structural_graph,
             "mode": "user_graph",
+            "graph_source": "user_graph",
+            "archetype": req.structural_graph.get("typology", "general"),
             "provider": req.provider or "local",
             "model": req.model or "graph",
             "fallback_reason": None,
@@ -391,12 +398,16 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
             brief=req.brief,
             design_basis=design_basis,
             answers=req.answers,
+            answered_questions=req.answered_questions,
             si_parameters=req.si_parameters,
             provider=req.provider,
             model=req.model,
             api_key=req.api_key,
             base_url=req.base_url,
         )
+    if design_basis is not None and req.answered_questions:
+        design_basis = dict(design_basis)
+        design_basis["answered_questions"] = req.answered_questions
     calc = run_graph_analysis_and_checks(
         synth["graph"],
         design_basis=design_basis,
@@ -421,6 +432,9 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
         output_path=ws_dir / "calculation_report.pdf",
         mode=synth["mode"],
     )
+    (ws_dir / "design_basis.json").write_text(
+        json.dumps(design_basis or {}, indent=2), encoding="utf-8"
+    )
     (ws_dir / "structural_graph.json").write_text(
         json.dumps(calc["repaired_graph"], indent=2), encoding="utf-8"
     )
@@ -435,10 +449,13 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
     return {
         "workspace_id": workspace_id,
         "mode": synth["mode"],
+        "graph_source": synth.get("graph_source", synth["mode"]),
+        "archetype": synth.get("archetype", calc["repaired_graph"].get("typology")),
         "provider": synth["provider"],
         "model": synth["model"],
         "fallback_reason": synth["fallback_reason"],
         "design_basis": design_basis,
+        "answered_questions": (design_basis or {}).get("answered_questions", []),
         "graph": calc["repaired_graph"],
         "calc": calc,
         "scene_3d": cad["scene_3d"],

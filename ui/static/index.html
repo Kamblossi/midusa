@@ -484,9 +484,8 @@
             <div id="inquiry-questions" style="display:flex; flex-direction:column; gap:6px;"></div>
             <div class="btn-row">
               <button id="btn-accept-si-defaults" class="ghost btn-sm" type="button" title="Fill all open Eurocode inquiry questions with their suggested SI metric defaults.">Accept SI Defaults</button>
-              <button id="btn-reinquire" class="btn-sm" type="button" title="Re-run Eurocode synthesis using your latest answers to recompute SI loads and governing checks.">Update Design Basis</button>
-              <button id="btn-promote-si-params" class="ghost btn-sm" type="button" title="Copy synthesized SI parameters into the CAD Parameter Grid and switch to the recommended structural recipe.">Promote SI Params &rarr; Workbench</button>
-              <button id="btn-synth-and-run" class="primary btn-sm" type="button" title="Runs the full pipeline: 3D StructuralGraph synthesis, OpenSeesPy 3D analysis, Eurocode checks & auto-repair, 2D DXF/PNG + 3D CAD, and A4 PDF calculation report.">Generate Design, Calculations &amp; CAD</button>
+              <button id="btn-reinquire" class="btn-sm" type="button" title="Re-run Eurocode synthesis using your latest answers while preserving your question list.">Update Design Basis</button>
+              <button id="btn-synth-and-run" class="primary btn-sm" type="button" title="Runs the full pipeline: 3D StructuralGraph synthesis, OpenSeesPy 3D analysis, Eurocode checks & auto-repair, 2D DXF/PNG + 3D CAD, .IFC export, and A4 PDF calculation report.">Generate Design, Calculations &amp; CAD</button>
             </div>
             <div id="inquiry-next-steps" style="display:flex; flex-direction:column; gap:3px;"></div>
             <div id="inquiry-si-params" style="display:flex; flex-direction:column; gap:4px;"></div>
@@ -494,47 +493,13 @@
           </div>
         </div>
 
-        <details id="templates-presets-details" class="card">
-          <summary id="templates-presets-summary" class="card-title" style="cursor:pointer; list-style:none;" tabindex="0" title="Optional single-member shortcut only — not needed for full structures designed via Ask Eurocode Engineer and Generate Design, Calculations & CAD.">
-            <span>Template &amp; Presets (Optional Single-Member Shortcut)</span>
-            <span class="pill" style="font-size:10px;">Collapsed &#9432;</span>
-          </summary>
-          <div style="display:flex; flex-direction:column; gap:8px; margin-top:4px;">
-            <label for="recipe-select">Structural Recipe</label>
-            <select id="recipe-select"></select>
-            <div class="btn-row">
-              <button id="btn-load-v1" class="ghost btn-sm">Load v1 Baseline</button>
-              <button id="btn-load-v2" class="ghost btn-sm">Load v2 Repaired</button>
-            </div>
-            <div class="btn-row">
-              <button id="btn-parse-ir" class="ghost btn-sm">Parse Sketch / Brief (IR)</button>
-              <button id="btn-build" class="primary btn-sm">Build &amp; Self-Repair</button>
-            </div>
-          </div>
-        </details>
-
         <div class="card">
           <div class="card-title">
             <span>SI Metric Parameters</span>
             <span id="param-count" style="color:var(--ink-muted); font-weight:500;">0 keys</span>
           </div>
+          <div id="param-empty" class="log-line">Run <strong>Ask Midusa</strong> to populate project-specific SI parameters.</div>
           <div id="param-grid" class="param-grid"></div>
-          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; align-items:end; border-top:1px solid var(--border); padding-top:8px;">
-            <div>
-              <label for="max-retries">Max Repair Retries</label>
-              <select id="max-retries">
-                <option value="1">1 retry</option>
-                <option value="2">2 retries</option>
-                <option value="3" selected>3 retries</option>
-                <option value="4">4 retries</option>
-                <option value="5">5 retries</option>
-              </select>
-            </div>
-            <label style="display:flex; align-items:center; gap:6px; cursor:pointer; margin:0 0 6px 0;">
-              <input id="strict-warnings" type="checkbox" style="width:auto;" />
-              <span>Strict Warnings</span>
-            </label>
-          </div>
         </div>
       </div>
     </section>
@@ -544,7 +509,7 @@
       <div class="studio-status-bar">
         <div class="toolbar-group">
           <strong style="font-size:12px; letter-spacing:0.04em; color:#ffffff;">MIDUSA CAD STUDIO</strong>
-          <span id="studio-recipe" class="pill">recipe: rc_column</span>
+          <span id="studio-recipe" class="pill">archetype: dynamic</span>
           <span id="studio-ws" class="pill">workspace: —</span>
           <span id="studio-ckpt" class="pill">ckpt: —</span>
           <span id="studio-status" class="pill">READY</span>
@@ -629,7 +594,7 @@
             <span id="calc-status-pill" class="pill">idle</span>
           </div>
           <div id="calc-empty" class="log-line">
-            Synthesize a Design Basis and click <strong>Generate Design, Calculations &amp; CAD</strong> for step-by-step EN 1990–1998 checks, OpenSeesPy 3D analysis, 2D/3D CAD, and A4 PDF report.
+            Synthesize a Design Basis and click <strong>Generate Design, Calculations &amp; CAD</strong> for step-by-step EN 1990–1998 checks, OpenSeesPy 3D analysis, 2D/3D CAD, .IFC model, and A4 PDF report.
           </div>
           <div id="calc-body" style="display:none; flex-direction:column; gap:8px;">
             <div id="calc-backend-note" class="log-line" style="color:var(--ink); background:var(--bg-muted); border:1px solid var(--border); border-radius:6px; padding:6px 8px;"></div>
@@ -643,6 +608,13 @@
               </table>
             </div>
           </div>
+        </div>
+        <div id="applied-responses-card" class="card" style="display:none;">
+          <div class="card-title">
+            <span>Applied Question Responses</span>
+            <span id="applied-responses-count" class="pill">0 items</span>
+          </div>
+          <div id="applied-responses-list" style="display:flex; flex-direction:column; gap:4px;"></div>
         </div>
 
         <div class="card">
@@ -1324,35 +1296,10 @@
     }
 
     async function loadRecipes() {
-      const res = await fetch("/api/recipes");
-      const data = await res.json();
-      state.recipes = data.recipes;
-      const sel = $("recipe-select");
-      sel.innerHTML = "";
-      const groups = new Map();
-      state.recipes.forEach((r) => {
-        const cat = r.category || "Structural Recipes";
-        if (!groups.has(cat)) {
-          const og = document.createElement("optgroup");
-          og.label = cat;
-          groups.set(cat, og);
-          sel.appendChild(og);
-        }
-        const opt = document.createElement("option");
-        opt.value = r.name;
-        opt.textContent = r.label;
-        groups.get(cat).appendChild(opt);
-      });
-      const def = state.recipes.find((r) => r.name === "rc_column") || state.recipes[0];
-      if (def) {
-        state.activeRecipe = def.name;
-        sel.value = def.name;
-        renderParamInputs(def.v1_params);
-        if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${def.name}`;
-      }
+      // Legacy recipe presets retired in favor of dynamic Ask Midusa + StructuralGraph synthesis.
     }
 
-    $("recipe-select").addEventListener("change", (e) => {
+    if ($("recipe-select")) $("recipe-select").addEventListener("change", (e) => {
       state.activeRecipe = e.target.value;
       state.briefDirty = false;
       if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${state.activeRecipe}`;
@@ -1361,12 +1308,12 @@
       syncStudioStatusPills(state.activeRecipe, state.workspaceId, state.activeCheckpoint, $("studio-status").textContent);
       broadcastStudioState();
     });
-    $("btn-load-v1").addEventListener("click", () => {
+    if ($("btn-load-v1")) $("btn-load-v1").addEventListener("click", () => {
       state.briefDirty = false;
       const r = state.recipes.find((x) => x.name === state.activeRecipe);
       if (r) { renderParamInputs(r.v1_params); broadcastStudioState(); toast(`Loaded ${r.name} v1 baseline`); }
     });
-    $("btn-load-v2").addEventListener("click", () => {
+    if ($("btn-load-v2")) $("btn-load-v2").addEventListener("click", () => {
       state.briefDirty = false;
       const r = state.recipes.find((x) => x.name === state.activeRecipe);
       if (r) { renderParamInputs(r.v2_params); broadcastStudioState(); toast(`Loaded ${r.name} v2 repaired`); }
@@ -1488,7 +1435,7 @@
     }
 
     // IR Parse & Compile
-    $("btn-parse-ir").addEventListener("click", async () => {
+    if ($("btn-parse-ir")) $("btn-parse-ir").addEventListener("click", async () => {
       try {
         const ir = await parseAndCompileBrief();
         toast(
@@ -1654,7 +1601,7 @@
       });
     }
 
-    $("btn-build").addEventListener("click", async () => {
+    if ($("btn-build")) $("btn-build").addEventListener("click", async () => {
       const btn = $("btn-build");
       btn.disabled = true;
       btn.textContent = "Building & Repairing...";
@@ -2040,10 +1987,12 @@
           dynamicParamMap[p.key] = p.value;
         }
       });
-      if (Object.keys(dynamicParamMap).length > 0 && typeof renderParamGrid === "function") {
+      if (Object.keys(dynamicParamMap).length > 0 && typeof renderParamInputs === "function") {
         state.params = dynamicParamMap;
-        renderParamGrid(dynamicParamMap);
+        if ($("param-empty")) $("param-empty").style.display = "none";
+        renderParamInputs(dynamicParamMap);
       }
+      renderAppliedResponses(data.answered_questions || basis.answered_questions || []);
 
       const citWrap = $("inquiry-citations");
       citWrap.innerHTML = "";
@@ -2108,6 +2057,8 @@
           body: JSON.stringify({
             brief,
             answers: state.inquiry.answers,
+            existing_questions: state.inquiry.lastResult?.questions || null,
+            refresh_questions: Boolean(opts.refresh),
             image_path: state.uploadedImagePath || null,
             provider: cfg.provider,
             model: cfg.model || null,
@@ -2246,7 +2197,33 @@
       scheduleLiveInquiryFeedback();
     });
 
-    $("btn-promote-si-params").addEventListener("click", () => {
+    function renderAppliedResponses(list) {
+      const card = $("applied-responses-card");
+      const wrap = $("applied-responses-list");
+      const count = $("applied-responses-count");
+      if (!card || !wrap) return;
+      if (!Array.isArray(list) || list.length === 0) {
+        card.style.display = "none";
+        return;
+      }
+      card.style.display = "flex";
+      if (count) count.textContent = `${list.length} items`;
+      wrap.innerHTML = "";
+      list.forEach((aq) => {
+        const row = document.createElement("div");
+        row.className = "log-line";
+        row.style.display = "flex";
+        row.style.justifyContent = "space-between";
+        row.style.gap = "8px";
+        row.style.borderBottom = "1px solid var(--border)";
+        row.style.paddingBottom = "3px";
+        const modBadge = aq.user_modified ? " <span class='pill' style='font-size:9px;'>user</span>" : "";
+        row.innerHTML = `<span><strong>${aq.id}</strong>${modBadge}<br/><small>${aq.eurocode_basis || ""}</small></span><span style="white-space:nowrap;"><strong>${aq.answer ?? ""}</strong> ${aq.unit || ""}</span>`;
+        wrap.appendChild(row);
+      });
+    }
+
+    if ($("btn-promote-si-params")) $("btn-promote-si-params").addEventListener("click", () => {
       const data = state.inquiry.lastResult;
       if (!data || !data.design_basis) return;
       const basis = data.design_basis;
@@ -2358,6 +2335,7 @@
             design_basis: basis,
             si_parameters: state.params,
             answers: state.inquiry.answers,
+            answered_questions: state.inquiry.lastResult?.answered_questions || basis?.answered_questions || null,
             provider: cfg.provider,
             model: cfg.model || null,
             api_key: cfg.api_key || null,
@@ -2371,6 +2349,7 @@
           state.inquiry.lastResult = { ...(state.inquiry.lastResult || {}), design_basis: data.design_basis };
         }
         renderCalcSheet(data.calc);
+        renderAppliedResponses(data.answered_questions || data.design_basis?.answered_questions || []);
         const pdfLink = $("dl-report-pdf");
         if (pdfLink && data.report_pdf_url) {
           pdfLink.href = data.report_pdf_url;

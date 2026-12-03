@@ -94,9 +94,8 @@ def test_ui_synthesize_and_run_endpoint_and_collapsed_templates() -> None:
     html_res = client.get("/")
     assert html_res.status_code == 200
     html = html_res.text
-    assert '<details id="templates-presets-details" class="card">' in html
-    assert '<details id="templates-presets-details" class="card" open' not in html
-    assert "Optional single-member shortcut only" in html
+    assert 'id="templates-presets-details"' not in html
+    assert 'id="recipe-select"' not in html
     assert "Generate Design, Calculations &amp; CAD" in html
 
     ws_id = "pytest_graph_thome_tower"
@@ -192,3 +191,45 @@ def test_surface_load_transfer_and_zero_length_member_filtering() -> None:
     assert len(norm.members) == 1
     assert len(norm.supports) == 4
     assert all(ld.target_type == "node" and ld.fz_kn < 0 for ld in norm.loads)
+
+
+def test_petrol_station_canopy_brief_and_llm_spec_composition(tmp_path: Path) -> None:
+    from engine.pdf_report import generate_calculation_pdf
+
+    brief = (
+        "Design a petrol station forecourt steel canopy with 12000 mm column spacing, "
+        "5500 mm clear height, 355 MPa steel, 300 kPa soil bearing, 30 m/s wind, and R60 fire resistance."
+    )
+    synth = synthesize_structural_graph(brief=brief, design_basis={})
+    graph = StructuralGraph.model_validate(synth["graph"])
+    assert graph.typology == "steel_canopy"
+    assert graph.typology != "water_tank_tower"
+    assert graph.metadata["archetype"] == "steel_canopy"
+    assert graph.metadata["column_spacing_mm"] == 12000.0
+    assert graph.metadata["clear_height_mm"] == 5500.0
+    assert graph.metadata["steel_grade"] == "S355"
+    assert graph.metadata["q_allow_kpa"] == 300.0
+    assert graph.metadata["vb0_m_s"] == 30.0
+    assert graph.metadata["fire_rating"] == "R60"
+
+    calc = run_graph_analysis_and_checks(graph, auto_repair=True)
+    assert calc["status"] == "PASS"
+    assert calc["max_utilization"] <= 1.0
+
+    cad = generate_cad_from_graph(calc["repaired_graph"], calc, tmp_path)
+    assert Path(cad["dxf_path"]).is_file()
+    assert Path(cad["png_2d_path"]).is_file()
+
+    pdf_path = generate_calculation_pdf(
+        design_basis={"project_summary": brief, "si_parameters": []},
+        graph=calc["repaired_graph"],
+        calc_report=calc,
+        output_path=tmp_path / "canopy.pdf",
+        mode=synth["mode"],
+    )
+    assert Path(pdf_path).is_file()
+    from pypdf import PdfReader
+    pdf_txt = "\n".join(p.extract_text() or "" for p in PdfReader(str(pdf_path)).pages)
+    assert "Canopy" in pdf_txt or "steel_canopy" in pdf_txt
+    assert "water_tank_tower" not in pdf_txt
+

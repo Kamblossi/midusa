@@ -160,6 +160,32 @@ def generate_calculation_pdf(
     else:
         story.append(_p("Parameters synthesized directly from structural brief and Eurocode defaults.", body))
 
+    # Section 1b: Applied Question Responses (User-Confirmed & Eurocode Defaults)
+    ans_qs = basis.get("answered_questions") or []
+    if isinstance(ans_qs, list) and ans_qs:
+        story.append(_p("Applied Question Responses", h2))
+        aq_rows = [[
+            _p("Question ID", cell_b),
+            _p("Engineering Question", cell_b),
+            _p("Answer", cell_b),
+            _p("Default", cell_b),
+            _p("Modified", cell_b),
+            _p("Eurocode Basis", cell_b),
+        ]]
+        for aq in ans_qs:
+            if not isinstance(aq, dict):
+                continue
+            aq_rows.append([
+                _p(aq.get("id", ""), cell_b),
+                _p(aq.get("question", ""), cell),
+                _p(f"{aq.get('answer', '')} {aq.get('unit', '')}".strip(), cell_b),
+                _p(f"{aq.get('default_value', '')}", cell),
+                _p("Yes" if aq.get("user_modified") else "No", cell),
+                _p(aq.get("eurocode_basis", ""), cell),
+            ])
+        if len(aq_rows) > 1:
+            story.append(_styled_table(aq_rows, [26 * mm, 52 * mm, 24 * mm, 20 * mm, 16 * mm, 40 * mm]))
+
     # Section 2: Structural Model & EN 1990 Load Combinations
     story.append(_p("2. Structural Model & EN 1990 Load Combinations", h2))
     nodes = g.get("nodes") or []
