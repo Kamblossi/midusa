@@ -30,6 +30,7 @@ from engine.engineering_agent import run_eurocode_inquiry
 from engine.eurocode_rag import get_corpus_status, index_eurocodes
 from engine.graph_cad import generate_cad_from_graph
 from engine.llm_provider import test_llm_connection
+from engine.pdf_report import generate_calculation_pdf
 from engine.repair_loop import run_bounded_repair
 from engine.sketch_ir import (
     TEMPLATE_REQUIRED_PARAMS,
@@ -84,7 +85,7 @@ RECIPE_CATEGORIES: dict[str, str] = {
     "layout_roof_spec": "Building Envelope & Site",
 }
 
-ALLOWED_FILE_SUFFIXES = {".png", ".dxf", ".usd", ".usda", ".dwg", ".json"}
+ALLOWED_FILE_SUFFIXES = {".png", ".dxf", ".usd", ".usda", ".dwg", ".json", ".pdf"}
 
 app = FastAPI(
     title="Midusa CAD Workbench",
@@ -391,6 +392,13 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
         auto_repair=True,
     )
     cad = generate_cad_from_graph(calc["repaired_graph"], calc, ws_dir)
+    pdf_path = generate_calculation_pdf(
+        design_basis=design_basis,
+        graph=calc["repaired_graph"],
+        calc_report=calc,
+        output_path=ws_dir / "calculation_report.pdf",
+        mode=synth["mode"],
+    )
     (ws_dir / "structural_graph.json").write_text(
         json.dumps(calc["repaired_graph"], indent=2), encoding="utf-8"
     )
@@ -398,6 +406,8 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
         json.dumps(calc, indent=2), encoding="utf-8"
     )
     files = _collect_workspace_files(ws_dir, workspace_id)
+    report_pdf_url = f"/api/workspace/{workspace_id}/report.pdf"
+    files["report_pdf"] = report_pdf_url
     return {
         "workspace_id": workspace_id,
         "mode": synth["mode"],
@@ -410,6 +420,8 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
         "scene_3d": cad["scene_3d"],
         "mesh_url": f"/api/workspace/{workspace_id}/mesh",
         "png_2d_url": files.get("png_2d"),
+        "report_pdf_url": report_pdf_url,
+        "report_pdf_path": str(pdf_path),
         "files": files,
     }
 
@@ -632,6 +644,15 @@ def api_workspace_mesh(workspace_id: str) -> dict[str, Any]:
         "bounds_mm": {"min": min_pt, "max": max_pt, "center": center, "size": span},
         "prims": prims,
     }
+
+
+@app.get("/api/workspace/{workspace_id}/report.pdf")
+def api_workspace_report_pdf(workspace_id: str) -> FileResponse:
+    ws_dir = _resolve_workspace_dir(workspace_id)
+    pdf_path = ws_dir / "calculation_report.pdf"
+    if not pdf_path.is_file():
+        raise HTTPException(status_code=404, detail="calculation_report.pdf not found in workspace")
+    return FileResponse(path=str(pdf_path), media_type="application/pdf", filename="calculation_report.pdf")
 
 
 @app.get("/api/workspace/{workspace_id}/files/{filename}")

@@ -323,7 +323,9 @@ def test_ui_has_byok_provider_and_dynamic_inquiry_controls() -> None:
         "Ask Eurocode Engineer",
         "Dynamic Eurocode Inquiry &amp; Design Basis",
         "Promote SI Params",
-        "Run Engineering Calculations",
+        "Generate Design, Calculations &amp; CAD",
+        "Download PDF Calculation Report",
+        "dl-report-pdf",
         "calc-sheet-card",
         "scheduleLiveInquiryFeedback",
         "BUTTON_EXPLAINERS",
@@ -331,6 +333,7 @@ def test_ui_has_byok_provider_and_dynamic_inquiry_controls() -> None:
         '"btn-build"',
     ):
         assert marker in html
+    assert 'id="btn-run-calc"' not in html
     for clutter in ('id="hdr-recipe"', 'id="hdr-ws"', 'id="hdr-ckpt"', 'id="hdr-status"', 'class="brand-sub"'):
         assert clutter not in html
 

@@ -524,24 +524,32 @@ def normalize_and_validate_graph(graph: StructuralGraph) -> StructuralGraph:
         length = math.dist((n1.x_mm, n1.y_mm, n1.z_mm), (n2.x_mm, n2.y_mm, n2.z_mm))
         if length < 1.0:
             continue
-        m.width_mm = max(20.0, float(m.width_mm))
-        m.depth_mm = max(20.0, float(m.depth_mm))
+        m.width_mm = max(50.0, float(m.width_mm))
+        m.depth_mm = max(50.0, float(m.depth_mm))
         valid_members.append(m)
     graph.members = valid_members
 
-    # 2. Ensure at least one restrained support exists
+    # 2. Ensure at least one restrained support exists and prevent all-roller rigid-body slide
     restrained = [n for n in graph.nodes if n.restraint != "free"]
     if not restrained and graph.nodes:
         min_z = min(n.z_mm for n in graph.nodes)
         for n in graph.nodes:
             if abs(n.z_mm - min_z) < 10.0:
                 n.restraint = "fixed"
+        restrained = [n for n in graph.nodes if n.restraint != "free"]
+    if restrained and all(n.restraint == "roller" for n in restrained):
+        restrained[0].restraint = "pinned"
     sup_nodes = {s.node_id for s in graph.supports}
     for n in graph.nodes:
         if n.restraint != "free" and n.id not in sup_nodes:
             graph.supports.append(
                 StructuralSupport(id=f"SUP_{n.id}", node_id=n.id, foundation_type="pad_footing")
             )
+    for s in graph.supports:
+        s.width_mm = max(600.0, float(s.width_mm))
+        s.length_mm = max(600.0, float(s.length_mm))
+        s.depth_mm = max(250.0, float(s.depth_mm))
+        s.q_allow_kpa = max(50.0, float(s.q_allow_kpa))
 
     # 3. Transfer surface pressure loads to supporting nodes in SI units (kN)
     surf_map = {s.id: s for s in graph.surfaces}

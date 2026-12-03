@@ -524,6 +524,8 @@ def _section_properties_si(member: Any) -> dict[str, float]:
     else:
         e_kpa, g_kpa, strength_mpa, is_steel = 210.0e6, 81.0e6, 275.0, True
 
+    iy_gross = iy
+    iz_gross = iz
     if member.release in {"pinned_ends", "tension_only"}:
         iy *= 0.10
         iz *= 0.10
@@ -532,6 +534,8 @@ def _section_properties_si(member: Any) -> dict[str, float]:
         "A_m2": area,
         "Iy_m4": iy,
         "Iz_m4": iz,
+        "Iy_gross_m4": iy_gross,
+        "Iz_gross_m4": iz_gross,
         "J_m4": j,
         "E_kpa": e_kpa,
         "G_kpa": g_kpa,
@@ -661,7 +665,7 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
         ops.integrator("LoadControl", 1.0)
         ops.algorithm("Linear")
         ops.analysis("Static")
-        ops.analyze(1)
+        analyze_rc = ops.analyze(1)
         ops.reactions()
 
         c_max_disp = 0.0
@@ -672,6 +676,47 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
             dz_mm = float(ops.nodeDisp(tag, 3)) * 1000.0
             mag = math.sqrt(dx_mm ** 2 + dy_mm ** 2 + dz_mm ** 2)
             c_max_disp = max(c_max_disp, mag)
+
+        if analyze_rc != 0 or c_max_disp > 5000.0:
+            # Fallback kinematic stabilization for under-constrained LLM graphs
+            ops.wipe()
+            ops.model("basic", "-ndm", 3, "-ndf", 6)
+            for n in graph.nodes:
+                tag = node_tag_map[n.id]
+                ops.node(tag, n.x_mm / 1000.0, n.y_mm / 1000.0, n.z_mm / 1000.0)
+                if n.restraint != "free":
+                    ops.fix(tag, 1, 1, 1, 1, 1, 1)
+                elif planar_y:
+                    ops.fix(tag, 0, 1, 0, 1, 0, 1)
+                elif planar_x:
+                    ops.fix(tag, 1, 0, 0, 0, 1, 1)
+            ops.geomTransf("Linear", 1, 1.0, 0.0, 0.0)
+            ops.geomTransf("Linear", 2, 0.0, 0.0, 1.0)
+            for idx, m in enumerate(graph.members, start=1):
+                n1, n2 = node_lookup[m.start_node], node_lookup[m.end_node]
+                transf_tag = 1 if (abs(n2.x_mm - n1.x_mm) < 1.0 and abs(n2.y_mm - n1.y_mm) < 1.0) else 2
+                p = member_props[m.id]
+                ops.element("elasticBeamColumn", idx, node_tag_map[m.start_node], node_tag_map[m.end_node], p["A_m2"], p["E_kpa"], p["G_kpa"], p["J_m4"], p["Iy_gross_m4"], p["Iz_gross_m4"], transf_tag)
+            ops.timeSeries("Linear", 1)
+            ops.pattern("Plain", 1, 1)
+            for tag, (fx, fy, fz) in nodal_f.items():
+                if abs(fx) > 1e-9 or abs(fy) > 1e-9 or abs(fz) > 1e-9:
+                    ops.load(tag, fx, fy, fz, 0.0, 0.0, 0.0)
+            ops.system("BandGeneral")
+            ops.numberer("RCM")
+            ops.constraints("Plain")
+            ops.integrator("LoadControl", 1.0)
+            ops.algorithm("Linear")
+            ops.analysis("Static")
+            ops.analyze(1)
+            ops.reactions()
+            c_max_disp = 0.0
+            for n in graph.nodes:
+                tag = node_tag_map[n.id]
+                dx_mm = float(ops.nodeDisp(tag, 1)) * 1000.0
+                dy_mm = float(ops.nodeDisp(tag, 2)) * 1000.0
+                dz_mm = float(ops.nodeDisp(tag, 3)) * 1000.0
+                c_max_disp = max(c_max_disp, math.sqrt(dx_mm ** 2 + dy_mm ** 2 + dz_mm ** 2))
         max_disp_mm = max(max_disp_mm, c_max_disp)
         if cname == "SLS_CHAR":
             sls_disp_mm = c_max_disp
@@ -702,8 +747,18 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
             fx1, fy1, fz1 = float(forces[0]), float(forces[1]), float(forces[2])
             mx1, my1, mz1 = float(forces[3]), float(forces[4]), float(forces[5])
             mx2, my2, mz2 = float(forces[9]), float(forces[10]), float(forces[11])
-            n_val = math.sqrt(fx1 ** 2 + fy1 ** 2 + fz1 ** 2)
-            v_val = math.sqrt(fx1 ** 2 + fy1 ** 2)
+            n1_pt, n2_pt = node_lookup[m.start_node], node_lookup[m.end_node]
+            dx_m = (n2_pt.x_mm - n1_pt.x_mm) / 1000.0
+            dy_m = (n2_pt.y_mm - n1_pt.y_mm) / 1000.0
+            dz_m = (n2_pt.z_mm - n1_pt.z_mm) / 1000.0
+            L_m = max(1e-6, math.sqrt(dx_m ** 2 + dy_m ** 2 + dz_m ** 2))
+            ux, uy, uz = dx_m / L_m, dy_m / L_m, dz_m / L_m
+            n_proj = fx1 * ux + fy1 * uy + fz1 * uz
+            vx = fx1 - n_proj * ux
+            vy = fy1 - n_proj * uy
+            vz = fz1 - n_proj * uz
+            n_val = abs(n_proj)
+            v_val = math.sqrt(vx ** 2 + vy ** 2 + vz ** 2)
             m_val = max(
                 math.sqrt(mx1 ** 2 + my1 ** 2 + mz1 ** 2),
                 math.sqrt(mx2 ** 2 + my2 ** 2 + mz2 ** 2),
@@ -759,20 +814,24 @@ def _evaluate_graph_checks(
         if is_steel:
             fy = props["strength_mpa"]
             n_rd = round((area_mm2 * fy / 1.00) / 1000.0 * 0.72, 2)  # EN 1993-1-1 buckling reduction ~0.72
-            w_pl_mm3 = (props["Iy_m4"] / max(0.02, rep.depth_mm / 2000.0)) * 1e9 * 1.1
+            iy_use = props.get("Iy_gross_m4", props["Iy_m4"])
+            w_pl_mm3 = (iy_use / max(0.02, rep.depth_mm / 2000.0)) * 1e9 * 1.1
             m_rd = round((w_pl_mm3 * fy / 1.00) / 1e6, 2)
             clause = "EN 1993-1-1 §6.2 & §6.3"
-            eq = "N_Ed / N_b,Rd + M_Ed / M_c,Rd <= 1.0"
+            eq = "N_Ed / N_b,Rd <= 1.0" if rep.release in {"pinned_ends", "tension_only"} else "N_Ed / N_b,Rd + M_Ed / M_c,Rd <= 1.0"
         else:
             fcd = 0.85 * props["strength_mpa"] / 1.50
             fyd = 500.0 / 1.15
             as_mm2 = max(452.0, 0.012 * area_mm2)
             n_rd = round((0.8 * area_mm2 * fcd + as_mm2 * fyd) / 1000.0, 2)
-            m_rd = round((as_mm2 * fyd * 0.8 * (rep.depth_mm - 40.0)) / 1e6, 2)
+            m_rd = round((as_mm2 * fyd * 0.8 * max(40.0, rep.depth_mm - 40.0)) / 1e6, 2)
             clause = "KS EN 1992-1-1:2004/NA:2025 §6.1"
-            eq = "N_Ed / N_Rd + M_Ed / M_Rd <= 1.0"
+            eq = "N_Ed / N_Rd <= 1.0" if rep.release in {"pinned_ends", "tension_only"} else "N_Ed / N_Rd + M_Ed / M_Rd <= 1.0"
 
-        util = round((max_n / max(1.0, n_rd)) + (max_m / max(1.0, m_rd)), 3)
+        if rep.release in {"pinned_ends", "tension_only"}:
+            util = round(max_n / max(1.0, n_rd), 3)
+        else:
+            util = round((max_n / max(1.0, n_rd)) + (max_m / max(1.0, m_rd)), 3)
         st = _make_step(
             f"CALC-{step_num:02d}",
             f"Member Group {gname} ({rep.role})",

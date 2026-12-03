@@ -129,6 +129,12 @@ def test_ui_synthesize_and_run_endpoint_and_collapsed_templates() -> None:
         mesh_res = client.get(data["mesh_url"])
         assert mesh_res.status_code == 200
         assert mesh_res.json()["prim_count"] == data["scene_3d"]["prim_count"]
+
+        assert data["report_pdf_url"]
+        pdf_res = client.get(data["report_pdf_url"])
+        assert pdf_res.status_code == 200
+        assert pdf_res.headers["content-type"].startswith("application/pdf")
+        assert pdf_res.content.startswith(b"%PDF-")
     finally:
         if ws_dir.exists():
             shutil.rmtree(ws_dir, ignore_errors=True)

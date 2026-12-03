@@ -169,3 +169,37 @@ def test_en1990_combinations_planar_frame_member_loads_and_calc_sheet() -> None:
             assert key in st
     assert "Eurocode Calculation Sheet" in report["calc_sheet_markdown"]
     assert "<table class='calc-sheet-table'>" in report["calc_sheet_html"]
+
+
+def test_utilization_stays_realistic_and_pdf_report_generates(tmp_path: Path) -> None:
+    from pypdf import PdfReader
+    from engine.pdf_report import generate_calculation_pdf
+    from engine.structural_graph import synthesize_structural_graph
+
+    for brief in (
+        "Design an elevated water tank tower for a 10-person bungalow in Thome, Nairobi",
+        "Design a small road bridge to cross a 3 m-wide stream in Rongo for local road traffic",
+    ):
+        synth = synthesize_structural_graph(brief=brief)
+        calc = run_graph_analysis_and_checks(synth["graph"], auto_repair=True)
+        assert calc["status"] == "PASS"
+        assert 0.0 < calc["max_utilization"] <= 1.0
+
+    pdf_path = generate_calculation_pdf(
+        design_basis={"project_summary": "10-person water tank tower in Thome, Nairobi", "si_parameters": [{"key": "tank_volume_m3", "label": "Tank Volume", "value": 5.0, "unit": "m³", "rationale": "EN 1991-4"}]},
+        graph=calc["repaired_graph"],
+        calc_report=calc,
+        output_path=tmp_path / "calculation_report.pdf",
+    )
+    assert pdf_path.is_file()
+    raw = pdf_path.read_bytes()
+    assert raw.startswith(b"%PDF-")
+
+    reader = PdfReader(str(pdf_path))
+    assert len(reader.pages) >= 1
+    full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    assert "Design Basis" in full_text
+    assert "OpenSeesPy" in full_text
+    assert "Eurocode" in full_text
+    assert "Utilization" in full_text or "Util" in full_text
+    assert not re.search(r"\bACI\b", full_text, re.IGNORECASE)
