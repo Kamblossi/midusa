@@ -1,0 +1,93 @@
+{
+  "domain": "building",
+  "components": [
+    {
+      "id": "rc_column_beam_frame",
+      "display_name": "RC Column & Beam Superstructure Frame",
+      "domain": "building",
+      "uniclass_ef": "EF_20_50",
+      "uniclass_ss": "Ss_20_10_30",
+      "uniclass_pr": "Pr_20_85_18_14",
+      "ifc_physical_entity": "IfcColumn",
+      "ifc_analytical_entity": "IfcStructuralCurveMember",
+      "tier1_fem_type": "fem_beam_column_1d",
+      "orthogonal_properties": {
+        "dimension": "D1_CURVE",
+        "force_states": ["AXIAL_N", "SHEAR_VY_VZ", "BENDING_MY_MZ"],
+        "nonlinearity": ["LINEAR_ELASTIC"],
+        "boundary_interface": "RIGID"
+      },
+      "default_si_parameters": {"width_mm": 300, "depth_mm": 300},
+      "default_material": "C25/30",
+      "eurocode_clauses": ["KS EN 1992-1-1:2004/NA:2025 §6.1", "EN 1998-1 §5.4"],
+      "bs8666_detailing_rule": "4T16/8T16 main bars + R10 links per BS 8666:2020",
+      "cad_render_spec": {"layer": "CONCRETE_OUTLINE", "color_hex": "#94a3b8"}
+    },
+    {
+      "id": "floor_slab_shell",
+      "display_name": "RC Floor / Roof Slab (ShellMITC4)",
+      "domain": "building",
+      "uniclass_ef": "EF_30",
+      "uniclass_ss": "Ss_15_95_30",
+      "uniclass_pr": "Pr_20_85_18",
+      "ifc_physical_entity": "IfcSlab",
+      "ifc_analytical_entity": "IfcStructuralSurfaceMember",
+      "tier1_fem_type": "fem_shell_2d",
+      "orthogonal_properties": {
+        "dimension": "D2_SURFACE",
+        "force_states": ["MEMBRANE_IN_PLANE", "PLATE_BENDING"],
+        "nonlinearity": ["LINEAR_ELASTIC"],
+        "boundary_interface": "RIGID"
+      },
+      "default_si_parameters": {"thickness_mm": 175},
+      "default_material": "C25/30",
+      "eurocode_clauses": ["EN 1991-1-1 §6.3", "KS EN 1992-1-1 §7.4"],
+      "bs8666_detailing_rule": "B1/B2 bottom mesh + T1 top edge strips per BS 8666:2020",
+      "cad_render_spec": {"layer": "CONCRETE_OUTLINE", "color_hex": "#cbd5e1"}
+    },
+    {
+      "id": "load_bearing_wall",
+      "display_name": "Load-Bearing Masonry / RC Wall",
+      "domain": "building",
+      "uniclass_ef": "EF_20_50",
+      "uniclass_ss": "Ss_20_50_10_50",
+      "uniclass_pr": "Pr_20_31_53_60",
+      "ifc_physical_entity": "IfcWall",
+      "ifc_analytical_entity": "IfcStructuralSurfaceMember",
+      "tier1_fem_type": "fem_shell_2d",
+      "orthogonal_properties": {
+        "dimension": "D2_SURFACE",
+        "force_states": ["MEMBRANE_IN_PLANE", "PLATE_BENDING"],
+        "nonlinearity": ["LINEAR_ELASTIC"],
+        "boundary_interface": "RIGID"
+      },
+      "default_si_parameters": {"thickness_mm": 200},
+      "default_material": "C25/30",
+      "eurocode_clauses": ["EN 1996-1-1", "KS EN 1992-1-1"],
+      "bs8666_detailing_rule": "Hoop iron / bed-joint mesh + RC lintel bearings",
+      "cad_render_spec": {"layer": "CONCRETE_OUTLINE", "color_hex": "#64748b"}
+    },
+    {
+      "id": "strip_footing",
+      "display_name": "RC Strip & Pad Foundation System",
+      "domain": "building",
+      "uniclass_ef": "EF_20_50",
+      "uniclass_ss": "Ss_20_05_15_70",
+      "uniclass_pr": "Pr_20_85_18_14",
+      "ifc_physical_entity": "IfcFooting",
+      "ifc_analytical_entity": "IfcStructuralCurveConnection",
+      "tier1_fem_type": "fem_zerolength_link",
+      "orthogonal_properties": {
+        "dimension": "D1_CURVE",
+        "force_states": ["AXIAL_N", "BENDING_MY_MZ"],
+        "nonlinearity": ["COMPRESSION_ONLY"],
+        "boundary_interface": "RIGID"
+      },
+      "default_si_parameters": {"width_mm": 1200, "depth_mm": 400, "q_allow_kpa": 150},
+      "default_material": "C25/30",
+      "eurocode_clauses": ["EN 1997-1 §6.5", "Kenya National Building Code 2024"],
+      "bs8666_detailing_rule": "Transverse B1 + longitudinal B2 distribution bars per BS 8666:2020",
+      "cad_render_spec": {"layer": "CONCRETE_OUTLINE", "color_hex": "#94a3b8"}
+    }
+  ]
+}

@@ -29,6 +29,7 @@ from engine.dwg_bridge import DwgBridge
 from engine.engineering_agent import run_eurocode_inquiry
 from engine.eurocode_rag import get_corpus_status, index_eurocodes
 from engine.graph_cad import generate_cad_from_graph
+from engine.ifc_exporter import export_graph_to_ifc4x3
 from engine.llm_provider import test_llm_connection
 from engine.pdf_report import generate_calculation_pdf
 from engine.repair_loop import run_bounded_repair
@@ -38,7 +39,7 @@ from engine.sketch_ir import (
     make_env_vision_extractor,
     parse_sketch_brief,
 )
-from engine.structural_graph import synthesize_structural_graph
+from engine.structural_graph import StructuralGraph, synthesize_structural_graph
 from engine.workspace import WorkspaceManager
 
 RECIPES_DIR = REPO_ROOT / "recipes"
@@ -123,6 +124,7 @@ class IndexCodesRequest(BaseModel):
 class AgentInquireRequest(BaseModel):
     brief: str = ""
     answers: dict[str, Any] = Field(default_factory=dict)
+    image_path: str | None = None
     provider: str | None = None
     model: str | None = None
     api_key: str | None = None
@@ -295,8 +297,17 @@ async def api_codes_index(request: Request) -> dict[str, Any]:
 
 @app.post("/api/agent/inquire")
 def api_agent_inquire(req: AgentInquireRequest) -> dict[str, Any]:
+    brief_text = req.brief
+    if req.image_path:
+        try:
+            vision_fn = make_env_vision_extractor()
+            parsed = parse_sketch_brief(text_or_notes=req.brief, image_path=req.image_path, vision_extractor=vision_fn)
+            if parsed and parsed.get("extracted_notes"):
+                brief_text = f"{req.brief}\nSketch notes: {parsed['extracted_notes']}".strip()
+        except Exception:
+            pass
     return run_eurocode_inquiry(
-        brief=req.brief,
+        brief=brief_text,
         answers=req.answers,
         provider=req.provider,
         model=req.model,
@@ -392,6 +403,17 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
         auto_repair=True,
     )
     cad = generate_cad_from_graph(calc["repaired_graph"], calc, ws_dir)
+    g_model = (
+        calc["repaired_graph"]
+        if isinstance(calc["repaired_graph"], StructuralGraph)
+        else StructuralGraph.model_validate(calc["repaired_graph"])
+    )
+    ifc_info = export_graph_to_ifc4x3(
+        g_model,
+        design_basis=design_basis,
+        calc_report=calc,
+        output_path=ws_dir / "model.ifc",
+    )
     pdf_path = generate_calculation_pdf(
         design_basis=design_basis,
         graph=calc["repaired_graph"],
@@ -407,7 +429,9 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
     )
     files = _collect_workspace_files(ws_dir, workspace_id)
     report_pdf_url = f"/api/workspace/{workspace_id}/report.pdf"
+    model_ifc_url = f"/api/workspace/{workspace_id}/model.ifc"
     files["report_pdf"] = report_pdf_url
+    files["model_ifc"] = model_ifc_url
     return {
         "workspace_id": workspace_id,
         "mode": synth["mode"],
@@ -422,8 +446,23 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
         "png_2d_url": files.get("png_2d"),
         "report_pdf_url": report_pdf_url,
         "report_pdf_path": str(pdf_path),
+        "model_ifc_url": model_ifc_url,
+        "ifc_info": ifc_info,
         "files": files,
     }
+
+
+@app.get("/api/workspace/{workspace_id}/model.ifc")
+def api_workspace_model_ifc(workspace_id: str) -> FileResponse:
+    ws_dir = _resolve_workspace_dir(workspace_id)
+    ifc_path = ws_dir / "model.ifc"
+    if not ifc_path.is_file():
+        raise HTTPException(status_code=404, detail="IFC4X3_ADD2 model.ifc not found in workspace")
+    return FileResponse(
+        path=ifc_path,
+        media_type="application/x-step",
+        filename=f"midusa_{workspace_id}.ifc",
+    )
 
 
 @app.get("/api/recipes")

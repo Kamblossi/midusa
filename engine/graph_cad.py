@@ -325,6 +325,27 @@ def _build_multi_view_2d(graph: StructuralGraph, calc_report: dict[str, Any]) ->
             cx = sum(p.x_mm for p in pts) / len(pts) + elev_ox
             cz = sum(p.z_mm for p in pts) / len(pts) + elev_oy + 150.0
             d2.add_rectangle(cx - s.diameter_mm / 2.0, cz, s.diameter_mm, s.height_mm, layer="HOLES")
+        elif s.role in {"deck", "slab", "footpath"} and pts:
+            sxs = [p.x_mm + elev_ox for p in pts]
+            szs = [p.z_mm + elev_oy for p in pts]
+            d2.add_rectangle(min(sxs), min(szs), max(500.0, max(sxs) - min(sxs)), max(50.0, s.thickness_mm), layer="CONCRETE_OUTLINE")
+
+    # Domain-specific elevation annotations (Stream Bridge scour/freeboard, Footpath subgrade)
+    topo_low = (graph.typology or "").lower()
+    if "bridge" in topo_low:
+        scour_mm = float(graph.metadata.get("scour_depth_mm", 1200.0) or 1200.0)
+        freeboard_mm = float(graph.metadata.get("freeboard_mm", 1200.0) or 1200.0)
+        bed_z = elev_oy + min(scour_mm, span_z * 0.45)
+        flood_z = elev_oy + max(bed_z - elev_oy + 300.0, span_z - freeboard_mm)
+        d2.add_line((-300.0, bed_z), (span_x + 300.0, bed_z), layer="SOIL_GROUND")
+        d2.add_text_note(f"STREAM BED / SCOUR DEPTH {int(scour_mm)} mm", (150.0, bed_z + 70.0), height=80.0)
+        d2.add_line((-200.0, flood_z), (span_x + 200.0, flood_z), layer="CENTERLINES")
+        d2.add_text_note(f"HIGH FLOOD LEVEL (FREEBOARD {int(freeboard_mm)} mm)", (150.0, flood_z + 70.0), height=80.0)
+    elif "footpath" in topo_low:
+        ks_val = float(graph.metadata.get("subgrade_ks_kn_m3", 20000.0) or 20000.0)
+        d2.add_line((-300.0, elev_oy - 150.0), (span_x + 300.0, elev_oy - 150.0), layer="SOIL_GROUND")
+        d2.add_text_note(f"COMPACTED SUB-BASE 150 mm ON WINKLER SUBGRADE (ks={int(ks_val)} kN/m3)", (120.0, elev_oy - 290.0), height=80.0)
+
     d2.add_linear_dim((-500.0, elev_oy), (0.0, elev_oy), (0.0, elev_oy + span_z), angle=90.0, text_height=110.0)
 
     # 3. SIDE ELEVATION (YZ) to the right of Front Elevation
@@ -358,6 +379,11 @@ def _build_multi_view_2d(graph: StructuralGraph, calc_report: dict[str, Any]) ->
         f"GRAPH: {len(graph.nodes)} nodes, {len(graph.members)} members, {len(graph.supports)} supports, {len(graph.surfaces)} surfaces",
         (tx + 120.0, max(1400.0, span_y) - 960.0),
         height=90.0,
+    )
+    d2.add_text_note(
+        f"BS 8666:2020 / IFC4X3_ADD2: {graph.metadata.get('ifc_entity', 'IfcBuilding')} | Uniclass: {graph.metadata.get('uniclass_entity', 'EF_20')}",
+        (tx + 120.0, max(1400.0, span_y) - 1140.0),
+        height=85.0,
     )
     return d2
 

@@ -6,6 +6,8 @@ import math
 from typing import Any
 
 from engine.code_registry import get_kenya_code_status
+from engine.primitives.fem_core import kpa_to_mpa, knm3_to_nmm3, n_to_kn
+from engine.primitives.mesher import mesh_surface_to_quads
 from engine.structural_graph import StructuralGraph, normalize_and_validate_graph
 
 
@@ -557,6 +559,188 @@ def generate_en1990_combinations() -> dict[str, dict[str, float]]:
     }
 
 
+def _solve_surface_shell_opensees(
+    surf: Any,
+    graph: StructuralGraph,
+    node_lookup: dict[str, Any],
+    combos: dict[str, dict[str, float]],
+) -> dict[str, Any]:
+    """Solve a 4-node 2D surface in OpenSeesPy using ShellMITC4 + optional Winkler zeroLength springs (N, mm, MPa)."""
+    import openseespy.opensees as ops
+
+    if len(surf.node_ids) != 4 or any(nid not in node_lookup for nid in surf.node_ids):
+        return {}
+    corner_dicts = [
+        {"id": nid, "x_mm": node_lookup[nid].x_mm, "y_mm": node_lookup[nid].y_mm, "z_mm": node_lookup[nid].z_mm}
+        for nid in surf.node_ids
+    ]
+    corners = [(c["x_mm"], c["y_mm"], c["z_mm"]) for c in corner_dicts]
+    # Surface pressures by load case
+    uls_pressure_kpa = 0.0
+    sls_pressure_kpa = 0.0
+    for cname, factors in combos.items():
+        p_c = 0.0
+        for ld in graph.loads:
+            if ld.target_type == "surface" and ld.target_id == surf.id:
+                p_c += factors.get(ld.load_case, 0.0) * ld.pressure_kpa
+        if cname == "SLS_CHAR":
+            sls_pressure_kpa = max(sls_pressure_kpa, abs(p_c))
+        else:
+            uls_pressure_kpa = max(uls_pressure_kpa, abs(p_c))
+
+    if uls_pressure_kpa == 0.0:
+        uls_pressure_kpa = 1.35 * (surf.thickness_mm / 1000.0) * surf.unit_weight_kn_m3 + 1.50 * 5.0
+        sls_pressure_kpa = 1.00 * (surf.thickness_mm / 1000.0) * surf.unit_weight_kn_m3 + 1.00 * 5.0
+
+    ks_kn_m3 = float(getattr(surf, "subgrade_ks_kn_m3", 0.0) or 0.0)
+    if ks_kn_m3 <= 0.0 and surf.role == "footpath":
+        for sup in graph.supports:
+            if getattr(sup, "subgrade_ks_kn_m3", 0.0) > 0.0:
+                ks_kn_m3 = float(sup.subgrade_ks_kn_m3)
+                break
+
+    bundle = mesh_surface_to_quads(
+        surface_id=surf.id,
+        corner_nodes=corner_dicts,
+        thickness_mm=surf.thickness_mm,
+        material=surf.material,
+        nx=4,
+        ny=4,
+        pressure_kpa=uls_pressure_kpa,
+        subgrade_ks_kn_m3=ks_kn_m3,
+        start_ele_tag=1,
+    )
+
+    mat_upper = (surf.material or "C25/30").upper()
+    if "C30" in mat_upper:
+        e_mpa, strength_mpa = 33000.0, 30.0
+    elif "C25" in mat_upper or "C20" in mat_upper or "RC" in mat_upper or "CONC" in mat_upper:
+        e_mpa, strength_mpa = 31000.0, 25.0
+    else:
+        e_mpa, strength_mpa = 210000.0, 275.0
+
+    # Build unified node map (corner nodes + extra mesh/ground nodes)
+    all_nodes: dict[str, tuple[float, float, float, str]] = {
+        c["id"]: (c["x_mm"], c["y_mm"], c["z_mm"], "free") for c in corner_dicts
+    }
+    for nd in bundle.extra_nodes:
+        all_nodes[nd["id"]] = (nd["x_mm"], nd["y_mm"], nd["z_mm"], nd.get("restraint", "free"))
+    nid_to_tag = {nid: idx + 1 for idx, nid in enumerate(all_nodes)}
+
+    # Estimate tributary area per node from total surface area / 25
+    lx_mm = math.dist(corners[0], corners[1])
+    ly_mm = math.dist(corners[1], corners[2])
+    total_area_mm2 = max(1.0, lx_mm * ly_mm)
+    surface_nids = [nid for nid, (_, _, _, rst) in all_nodes.items() if rst != "fixed"]
+
+    def _run_shell_pass(pressure_kpa: float) -> tuple[float, float]:
+        ops.wipe()
+        ops.model("basic", "-ndm", 3, "-ndf", 6)
+        for nid, (x, y, z, rst) in all_nodes.items():
+            tag = nid_to_tag[nid]
+            ops.node(tag, x, y, z)
+            if rst == "fixed":
+                ops.fix(tag, 1, 1, 1, 1, 1, 1)
+
+        if ks_kn_m3 > 0.0 and bundle.winkler_springs:
+            # Restrain in-plane rigid-body motion on 2 corners; Z is carried by Winkler springs
+            ops.fix(nid_to_tag[corner_dicts[0]["id"]], 1, 1, 0, 0, 0, 1)
+            ops.fix(nid_to_tag[corner_dicts[1]["id"]], 0, 1, 0, 0, 0, 0)
+            for idx_sp, sp in enumerate(bundle.winkler_springs, start=1):
+                ops.uniaxialMaterial("Elastic", idx_sp, sp.kz_n_mm)
+                ops.element(
+                    "zeroLength",
+                    10000 + idx_sp,
+                    nid_to_tag[sp.ground_node_id],
+                    nid_to_tag[sp.top_node_id],
+                    "-mat",
+                    idx_sp,
+                    "-dir",
+                    3,
+                )
+        else:
+            # Pin corner nodes in Z (and X/Y on first 2 corners) for supported slabs/decks
+            for c_idx, c in enumerate(corner_dicts):
+                tag = nid_to_tag[c["id"]]
+                if c_idx == 0:
+                    ops.fix(tag, 1, 1, 1, 0, 0, 1)
+                elif c_idx == 1:
+                    ops.fix(tag, 0, 1, 1, 0, 0, 0)
+                else:
+                    ops.fix(tag, 0, 0, 1, 0, 0, 0)
+
+        ops.section("ElasticMembranePlateSection", 1, e_mpa, 0.2, surf.thickness_mm, 2.5e-9)
+        for q in bundle.shell_elements:
+            ops.element(
+                "ShellMITC4",
+                q.tag,
+                nid_to_tag[q.node_ids[0]],
+                nid_to_tag[q.node_ids[1]],
+                nid_to_tag[q.node_ids[2]],
+                nid_to_tag[q.node_ids[3]],
+                1,
+            )
+
+        ops.timeSeries("Linear", 1)
+        ops.pattern("Plain", 1, 1)
+        p_mpa = kpa_to_mpa(pressure_kpa)
+        scale = pressure_kpa / max(uls_pressure_kpa, 1e-6)
+        if bundle.nodal_loads_n:
+            for nid, fvec in bundle.nodal_loads_n.items():
+                if nid in nid_to_tag:
+                    ops.load(nid_to_tag[nid], 0.0, 0.0, fvec[2] * scale, 0.0, 0.0, 0.0)
+        elif p_mpa > 0.0 and surface_nids:
+            fz_each = -p_mpa * (total_area_mm2 / len(surface_nids))
+            for nid in surface_nids:
+                ops.load(nid_to_tag[nid], 0.0, 0.0, fz_each, 0.0, 0.0, 0.0)
+
+        ops.system("BandGeneral")
+        ops.numberer("RCM")
+        ops.constraints("Plain")
+        ops.integrator("LoadControl", 1.0)
+        ops.algorithm("Linear")
+        ops.analysis("Static")
+        rc = ops.analyze(1)
+        w_max = 0.0
+        if rc == 0:
+            for nid in surface_nids:
+                w_max = max(w_max, abs(float(ops.nodeDisp(nid_to_tag[nid], 3))))
+        ops.wipe()
+        return w_max, p_mpa
+
+    w_uls_mm, _ = _run_shell_pass(uls_pressure_kpa)
+    w_sls_mm, _ = _run_shell_pass(sls_pressure_kpa)
+
+    # Effective shorter span for strip moment estimate if ShellMITC4 is on Winkler springs
+    l_eff_m = min(max(lx_mm, 500.0), max(ly_mm, 500.0)) / 1000.0
+    if ks_kn_m3 > 0.0:
+        d_knm = (e_mpa * 1000.0) * ((surf.thickness_mm / 1000.0) ** 3) / (12.0 * (1.0 - 0.2 ** 2))
+        l_elastic_m = (d_knm / max(ks_kn_m3, 1.0)) ** 0.25
+        m_ed_knm_m = round(0.18 * uls_pressure_kpa * (l_elastic_m ** 2), 2)
+        q_soil_sls_kpa = round(max((w_sls_mm / 1000.0) * ks_kn_m3, sls_pressure_kpa), 2)
+    else:
+        m_ed_knm_m = round(uls_pressure_kpa * (l_eff_m ** 2) / 8.0, 2)
+        q_soil_sls_kpa = 0.0
+
+    return {
+        "surface_id": surf.id,
+        "role": surf.role,
+        "material": surf.material,
+        "thickness_mm": surf.thickness_mm,
+        "strength_mpa": strength_mpa,
+        "quad_count": len(bundle.shell_elements),
+        "winkler_spring_count": len(bundle.winkler_springs),
+        "subgrade_ks_kn_m3": ks_kn_m3,
+        "uls_pressure_kpa": round(uls_pressure_kpa, 2),
+        "sls_pressure_kpa": round(sls_pressure_kpa, 2),
+        "w_uls_mm": round(w_uls_mm, 3),
+        "w_sls_mm": round(w_sls_mm, 3),
+        "m_ed_knm_m": m_ed_knm_m,
+        "q_soil_sls_kpa": q_soil_sls_kpa,
+        "span_eff_m": round(l_eff_m, 3),
+    }
+
+
 def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
     """Assemble and solve a 3D StructuralGraph in OpenSeesPy across EN 1990 load combinations."""
     import openseespy.opensees as ops
@@ -776,6 +960,16 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
         combo_results[cname] = {"max_disp_mm": round(c_max_disp, 3)}
 
     ops.wipe()
+    surface_results: dict[str, dict[str, Any]] = {}
+    for surf in graph.surfaces:
+        if (surf.role in {"slab", "footpath"} or (surf.role == "deck" and surf.thickness_mm >= 80.0)) and len(surf.node_ids) == 4:
+            sres = _solve_surface_shell_opensees(surf, graph, node_lookup, combos)
+            if sres:
+                surface_results[surf.id] = sres
+                if surf.role == "footpath" or not graph.members:
+                    max_disp_mm = max(max_disp_mm, sres.get("w_uls_mm", 0.0))
+                    sls_disp_mm = max(sls_disp_mm, sres.get("w_sls_mm", 0.0))
+
     return {
         "backend": "openseespy_3d",
         "openseespy_installed": True,
@@ -785,6 +979,7 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
         "member_forces": peak_member_forces,
         "support_reactions": peak_reactions,
         "sls_support_rz_kn": sls_reactions,
+        "surface_results": surface_results,
     }
 
 
@@ -900,6 +1095,81 @@ def _evaluate_graph_checks(
             failing_targets.append("supports")
         step_num += 1
 
+    # Surface ShellMITC4 Slab / Deck Flexure & Winkler Subgrade Checks
+    for sid, sres in sorted((solved.get("surface_results") or {}).items()):
+        t_mm = float(sres.get("thickness_mm", 150.0))
+        mat_s = str(sres.get("material", "C25/30")).upper()
+        is_steel_surf = "S275" in mat_s or "S355" in mat_s or "STEEL" in mat_s
+        m_ed_knm_m = float(sres.get("m_ed_knm_m", 0.0))
+        if is_steel_surf:
+            fy_s = float(sres.get("strength_mpa", 275.0))
+            m_rd_knm_m = round((1000.0 * (t_mm ** 2) / 4.0) * fy_s / 1e6, 2)
+            clause_s = "EN 1993-1-1 §6.2.5 (Steel Deck Plate)"
+            factors_s = {"gamma_M0": 1.0}
+        else:
+            d_eff_mm = max(60.0, t_mm - 35.0)
+            fyd = 500.0 / 1.15
+            as_mm2_m = max(754.0, 0.004 * 1000.0 * d_eff_mm)
+            m_rd_knm_m = round((as_mm2_m * fyd * 0.88 * d_eff_mm) / 1e6, 2)
+            clause_s = "KS EN 1992-1-1:2004/NA:2025 §6.1"
+            factors_s = {"gamma_c": 1.50, "gamma_s": 1.15}
+        st_shell = _make_step(
+            f"CALC-{step_num:02d}",
+            "2D Shell / Slab Design",
+            f"Surface {sid} ({sres.get('role', 'slab')}) ShellMITC4 Flexure",
+            "M_Ed <= M_Rd",
+            {"M_Ed_knm_m": m_ed_knm_m, "M_Rd_knm_m": m_rd_knm_m, "quads": sres.get("quad_count", 16)},
+            factors_s,
+            m_ed_knm_m,
+            "kN·m/m",
+            m_rd_knm_m,
+            "kN·m/m",
+            clause_s,
+        )
+        st_shell.update({
+            "step_id": st_shell["id"],
+            "category": "2D Shell / Slab Design",
+            "code_clause": st_shell["clause"],
+            "substituted_values": f"M_Ed={m_ed_knm_m} kN·m/m <= M_Rd={m_rd_knm_m} kN·m/m (t={int(t_mm)} mm, {sres.get('quad_count', 16)} ShellMITC4 quads)",
+            "design_effect_ed": m_ed_knm_m,
+            "design_resistance_rd": m_rd_knm_m,
+            "unit": "kN·m/m",
+        })
+        steps.append(st_shell)
+        if st_shell["status"] == "FAIL":
+            failing_targets.append(f"surface:{sid}")
+        step_num += 1
+
+        if float(sres.get("subgrade_ks_kn_m3", 0.0)) > 0.0:
+            q_soil = float(sres.get("q_soil_sls_kpa", 0.0))
+            q_allow_sub = min([s.q_allow_kpa for s in graph.supports], default=100.0)
+            st_wink = _make_step(
+                f"CALC-{step_num:02d}",
+                "Winkler Subgrade",
+                f"Surface {sid} Winkler Subgrade Contact Pressure",
+                "q_soil = k_s * w_SLS <= q_allow",
+                {"k_s_kn_m3": sres.get("subgrade_ks_kn_m3"), "w_SLS_mm": sres.get("w_sls_mm"), "q_allow_kpa": q_allow_sub},
+                {"SLS_char": 1.0},
+                q_soil,
+                "kPa",
+                q_allow_sub,
+                "kPa",
+                "EN 1997-1 §6.5 & Kenya Roads Design Manual",
+            )
+            st_wink.update({
+                "step_id": st_wink["id"],
+                "category": "Geotechnical Bearing & Stability",
+                "code_clause": st_wink["clause"],
+                "substituted_values": f"q_soil={q_soil} kPa (w_SLS={sres.get('w_sls_mm')} mm, k_s={sres.get('subgrade_ks_kn_m3')} kN/m³) <= {q_allow_sub} kPa",
+                "design_effect_ed": q_soil,
+                "design_resistance_rd": q_allow_sub,
+                "unit": "kPa",
+            })
+            steps.append(st_wink)
+            if st_wink["status"] == "FAIL":
+                failing_targets.append("supports")
+            step_num += 1
+
     # SLS Drift / Deflection check (EN 1990 Annex A1.4)
     span_or_h_mm = max(
         [abs(n.z_mm) for n in graph.nodes] + [abs(n.x_mm) for n in graph.nodes] + [3000.0]
@@ -996,6 +1266,12 @@ def run_graph_analysis_and_checks(
                             m.width_mm = round(m.width_mm * 1.25, 0)
                             m.depth_mm = round(m.depth_mm * 1.25, 0)
                     repair_actions.append(f"Upsized member group {gname} by 1.25x for Eurocode utilization <= 1.0")
+                elif target.startswith("surface:"):
+                    sid = target.split(":", 1)[1]
+                    for sf in g_model.surfaces:
+                        if sf.id == sid:
+                            sf.thickness_mm = round(sf.thickness_mm * 1.4, 0)
+                    repair_actions.append(f"Increased surface {sid} thickness by 1.4x for ShellMITC4 flexural compliance")
                 elif target == "supports":
                     for s in g_model.supports:
                         s.width_mm += 300.0

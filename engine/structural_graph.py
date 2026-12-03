@@ -83,6 +83,10 @@ class StructuralMember(BaseModel):
         Literal["column", "beam", "bracing", "girder", "chord", "slab_strip", "container_frame", "pole"],
         BeforeValidator(_norm_role),
     ] = "beam"
+    primitive_id: str | None = None
+    tier1_fem_type: str | None = None
+    uniclass_code: str | None = None
+    ifc_entity: str | None = None
 
 
 class StructuralSurface(BaseModel):
@@ -94,6 +98,11 @@ class StructuralSurface(BaseModel):
     diameter_mm: float = 0.0
     material: str = "C25/30"
     unit_weight_kn_m3: float = 25.0
+    subgrade_ks_kn_m3: float = 0.0
+    primitive_id: str | None = None
+    tier1_fem_type: str | None = None
+    uniclass_code: str | None = None
+    ifc_entity: str | None = None
 
 
 class StructuralSupport(BaseModel):
@@ -104,6 +113,11 @@ class StructuralSupport(BaseModel):
     length_mm: float = 1200.0
     depth_mm: float = 400.0
     q_allow_kpa: float = 150.0
+    subgrade_ks_kn_m3: float = 0.0
+    primitive_id: str | None = None
+    tier1_fem_type: str | None = None
+    uniclass_code: str | None = None
+    ifc_entity: str | None = None
 
 
 class StructuralLoad(BaseModel):
@@ -497,13 +511,268 @@ def _build_container_or_frame_graph(brief: str, params: dict[str, Any], is_conta
     return StructuralGraph(title=title, typology=topo, nodes=nodes, members=members, surfaces=surfaces, supports=supports, loads=loads, metadata={"q_allow_kpa": q_allow})
 
 
+def _build_stream_road_bridge_graph(brief: str, params: dict[str, Any]) -> StructuralGraph:
+    """Build a single-span stream road bridge with RC abutments, scour-depth footings, and ShellMITC4 deck."""
+    span_mm = max(2000.0, _num(params.get("clear_span_mm"), 6000.0))
+    width_mm = max(3000.0, _num(params.get("carriageway_width_mm"), 4200.0))
+    freeboard_mm = max(600.0, _num(params.get("freeboard_mm"), 1200.0))
+    scour_mm = max(500.0, _num(params.get("scour_depth_mm"), 1200.0))
+    deck_t_mm = max(250.0, _num(params.get("deck_thickness_mm"), 350.0))
+    q_allow = max(80.0, _num(params.get("q_allow_kpa"), 150.0))
+    abut_h_mm = max(2200.0, freeboard_mm + scour_mm + 600.0)
+    conc_mat = str(params.get("concrete_grade") or "C30/37")
+    axle_kn = max(40.0, _num(params.get("design_axle_kn"), 115.0))
+    udl_kpa = max(2.5, _num(params.get("live_load_kpa"), 9.0))
+
+    nodes = [
+        StructuralNode(id="N_B1", x_mm=0.0, y_mm=0.0, z_mm=0.0, restraint="fixed", label="West Abutment Base S"),
+        StructuralNode(id="N_B2", x_mm=0.0, y_mm=width_mm, z_mm=0.0, restraint="fixed", label="West Abutment Base N"),
+        StructuralNode(id="N_B3", x_mm=span_mm, y_mm=0.0, z_mm=0.0, restraint="fixed", label="East Abutment Base S"),
+        StructuralNode(id="N_B4", x_mm=span_mm, y_mm=width_mm, z_mm=0.0, restraint="fixed", label="East Abutment Base N"),
+        StructuralNode(id="N_D1", x_mm=0.0, y_mm=0.0, z_mm=abut_h_mm, restraint="free", label="West Deck Corner S"),
+        StructuralNode(id="N_D2", x_mm=0.0, y_mm=width_mm, z_mm=abut_h_mm, restraint="free", label="West Deck Corner N"),
+        StructuralNode(id="N_D3", x_mm=span_mm, y_mm=0.0, z_mm=abut_h_mm, restraint="free", label="East Deck Corner S"),
+        StructuralNode(id="N_D4", x_mm=span_mm, y_mm=width_mm, z_mm=abut_h_mm, restraint="free", label="East Deck Corner N"),
+    ]
+    members = [
+        StructuralMember(
+            id="M_ABUT_W1", group="ABUTMENT", start_node="N_B1", end_node="N_D1",
+            material=conc_mat, section_type="rect", width_mm=450.0, depth_mm=width_mm * 0.45,
+            role="column", primitive_id="abutment_wall", tier1_fem_type="fem_beam_column_1d",
+            uniclass_code="Ss_20_10_30", ifc_entity="IfcWall",
+        ),
+        StructuralMember(
+            id="M_ABUT_W2", group="ABUTMENT", start_node="N_B2", end_node="N_D2",
+            material=conc_mat, section_type="rect", width_mm=450.0, depth_mm=width_mm * 0.45,
+            role="column", primitive_id="abutment_wall", tier1_fem_type="fem_beam_column_1d",
+            uniclass_code="Ss_20_10_30", ifc_entity="IfcWall",
+        ),
+        StructuralMember(
+            id="M_ABUT_E1", group="ABUTMENT", start_node="N_B3", end_node="N_D3",
+            material=conc_mat, section_type="rect", width_mm=450.0, depth_mm=width_mm * 0.45,
+            role="column", primitive_id="abutment_wall", tier1_fem_type="fem_beam_column_1d",
+            uniclass_code="Ss_20_10_30", ifc_entity="IfcWall",
+        ),
+        StructuralMember(
+            id="M_ABUT_E2", group="ABUTMENT", start_node="N_B4", end_node="N_D4",
+            material=conc_mat, section_type="rect", width_mm=450.0, depth_mm=width_mm * 0.45,
+            role="column", primitive_id="abutment_wall", tier1_fem_type="fem_beam_column_1d",
+            uniclass_code="Ss_20_10_30", ifc_entity="IfcWall",
+        ),
+        StructuralMember(
+            id="M_CAP_W", group="CAP_BEAM", start_node="N_D1", end_node="N_D2",
+            material=conc_mat, section_type="rect", width_mm=500.0, depth_mm=550.0,
+            role="beam", primitive_id="rc_beam_girder", tier1_fem_type="fem_beam_column_1d",
+            uniclass_code="Ss_20_05_15_70", ifc_entity="IfcBeam",
+        ),
+        StructuralMember(
+            id="M_CAP_E", group="CAP_BEAM", start_node="N_D3", end_node="N_D4",
+            material=conc_mat, section_type="rect", width_mm=500.0, depth_mm=550.0,
+            role="beam", primitive_id="rc_beam_girder", tier1_fem_type="fem_beam_column_1d",
+            uniclass_code="Ss_20_05_15_70", ifc_entity="IfcBeam",
+        ),
+        StructuralMember(
+            id="M_GIRDER_S", group="DECK_EDGE", start_node="N_D1", end_node="N_D3",
+            material=conc_mat, section_type="rect", width_mm=350.0, depth_mm=max(450.0, deck_t_mm + 150.0),
+            role="girder", primitive_id="rc_beam_girder", tier1_fem_type="fem_beam_column_1d",
+            uniclass_code="Ss_20_05_15_70", ifc_entity="IfcBeam",
+        ),
+        StructuralMember(
+            id="M_GIRDER_N", group="DECK_EDGE", start_node="N_D2", end_node="N_D4",
+            material=conc_mat, section_type="rect", width_mm=350.0, depth_mm=max(450.0, deck_t_mm + 150.0),
+            role="girder", primitive_id="rc_beam_girder", tier1_fem_type="fem_beam_column_1d",
+            uniclass_code="Ss_20_05_15_70", ifc_entity="IfcBeam",
+        ),
+    ]
+    surfaces = [
+        StructuralSurface(
+            id="DECK_SLAB",
+            role="deck",
+            node_ids=["N_D1", "N_D3", "N_D4", "N_D2"],
+            thickness_mm=deck_t_mm,
+            material=conc_mat,
+            unit_weight_kn_m3=25.0,
+            primitive_id="rc_deck_slab",
+            tier1_fem_type="fem_shell_2d",
+            uniclass_code="Ss_20_50_10_70",
+            ifc_entity="IfcSlab",
+        )
+    ]
+    supports = [
+        StructuralSupport(
+            id=f"F{idx}",
+            node_id=nid,
+            foundation_type="strip_footing",
+            width_mm=1600.0,
+            length_mm=max(1800.0, width_mm * 0.55),
+            depth_mm=550.0,
+            q_allow_kpa=q_allow,
+            primitive_id="abutment_footing",
+            tier1_fem_type="fem_node_0d",
+            uniclass_code="Pr_20_85_10_27",
+            ifc_entity="IfcFooting",
+        )
+        for idx, nid in enumerate(("N_B1", "N_B2", "N_B3", "N_B4"), start=1)
+    ]
+    area_m2 = (span_mm / 1000.0) * (width_mm / 1000.0)
+    self_weight_kn = round(area_m2 * (deck_t_mm / 1000.0) * 25.0, 2)
+    live_total_kn = round(area_m2 * udl_kpa + axle_kn, 2)
+    loads = [
+        StructuralLoad(
+            id="LG_DECK", load_case="G_k", target_type="surface", target_id="DECK_SLAB",
+            pressure_kpa=round((deck_t_mm / 1000.0) * 25.0 + 1.8, 2),
+            description="RC deck self-weight + asphalt wearing course (EN 1991-1-1)",
+        ),
+        StructuralLoad(
+            id="LQ_TRAFFIC", load_case="Q_k", target_type="surface", target_id="DECK_SLAB",
+            pressure_kpa=round(udl_kpa + axle_kn / max(area_m2, 1.0), 2),
+            description=f"EN 1991-2 LM1 traffic UDL ({udl_kpa} kPa) + {axle_kn} kN axle equivalent",
+        ),
+        *[
+            StructuralLoad(
+                id=f"LG_N{i}", load_case="G_k", target_type="node", target_id=nid,
+                fz_kn=round(-self_weight_kn / 4.0, 2),
+                description="Deck dead reaction at abutment cap",
+            )
+            for i, nid in enumerate(("N_D1", "N_D2", "N_D3", "N_D4"), start=1)
+        ],
+        *[
+            StructuralLoad(
+                id=f"LQ_N{i}", load_case="Q_k", target_type="node", target_id=nid,
+                fz_kn=round(-live_total_kn / 4.0, 2),
+                description="Traffic live reaction at abutment cap",
+            )
+            for i, nid in enumerate(("N_D1", "N_D2", "N_D3", "N_D4"), start=1)
+        ],
+    ]
+    return StructuralGraph(
+        title=f"Single-Span Stream Road Bridge ({int(span_mm)} x {int(width_mm)} mm)",
+        typology="stream_road_bridge",
+        nodes=nodes,
+        members=members,
+        surfaces=surfaces,
+        supports=supports,
+        loads=loads,
+        metadata={
+            "domain": "bridge",
+            "clear_span_mm": span_mm,
+            "width_mm": width_mm,
+            "carriageway_width_mm": width_mm,
+            "freeboard_mm": freeboard_mm,
+            "scour_depth_mm": scour_mm,
+            "deck_thickness_mm": deck_t_mm,
+            "q_allow_kpa": q_allow,
+            "uniclass_entity": "EF_20_50_10",
+            "ifc_entity": "IfcBridge",
+        },
+    )
+
+
+def _build_footpath_civil_graph(brief: str, params: dict[str, Any]) -> StructuralGraph:
+    """Build a concrete pedestrian footpath slab-on-grade on a Winkler clay/subgrade bed."""
+    length_mm = max(3000.0, _num(params.get("footpath_length_mm") or params.get("clear_span_mm"), 12000.0))
+    width_mm = max(1200.0, _num(params.get("footpath_width_mm") or params.get("carriageway_width_mm"), 2000.0))
+    slab_t_mm = max(100.0, _num(params.get("slab_thickness_mm") or params.get("deck_thickness_mm"), 150.0))
+    ks_kn_m3 = max(5000.0, _num(params.get("subgrade_ks_kn_m3"), 20000.0))
+    q_allow = max(50.0, _num(params.get("q_allow_kpa"), 100.0))
+    ped_kpa = max(2.5, _num(params.get("live_load_kpa"), 5.0))
+    conc_mat = str(params.get("concrete_grade") or "C25/30")
+
+    nodes = [
+        StructuralNode(id="N1", x_mm=0.0, y_mm=0.0, z_mm=0.0, restraint="pinned", label="Slab Corner SW"),
+        StructuralNode(id="N2", x_mm=length_mm, y_mm=0.0, z_mm=0.0, restraint="pinned", label="Slab Corner SE"),
+        StructuralNode(id="N3", x_mm=length_mm, y_mm=width_mm, z_mm=0.0, restraint="pinned", label="Slab Corner NE"),
+        StructuralNode(id="N4", x_mm=0.0, y_mm=width_mm, z_mm=0.0, restraint="pinned", label="Slab Corner NW"),
+    ]
+    members = [
+        StructuralMember(
+            id="M_KERB_S", group="KERB", start_node="N1", end_node="N2",
+            material=conc_mat, section_type="rect", width_mm=150.0, depth_mm=250.0,
+            role="slab_strip", primitive_id="precast_kerb", tier1_fem_type="fem_beam_column_1d",
+            uniclass_code="Pr_20_85_18_14", ifc_entity="IfcKerb",
+        ),
+        StructuralMember(
+            id="M_KERB_N", group="KERB", start_node="N4", end_node="N3",
+            material=conc_mat, section_type="rect", width_mm=150.0, depth_mm=250.0,
+            role="slab_strip", primitive_id="precast_kerb", tier1_fem_type="fem_beam_column_1d",
+            uniclass_code="Pr_20_85_18_14", ifc_entity="IfcKerb",
+        ),
+    ]
+    surfaces = [
+        StructuralSurface(
+            id="FOOTPATH_SLAB",
+            role="footpath",
+            node_ids=["N1", "N2", "N3", "N4"],
+            thickness_mm=slab_t_mm,
+            material=conc_mat,
+            unit_weight_kn_m3=25.0,
+            subgrade_ks_kn_m3=ks_kn_m3,
+            primitive_id="footpath_slab_on_grade",
+            tier1_fem_type="fem_shell_2d",
+            uniclass_code="Pr_20_85_18_85",
+            ifc_entity="IfcPavement",
+        )
+    ]
+    supports = [
+        StructuralSupport(
+            id="SUBGRADE_1",
+            node_id="N1",
+            foundation_type="raft",
+            width_mm=width_mm,
+            length_mm=length_mm,
+            depth_mm=slab_t_mm,
+            q_allow_kpa=q_allow,
+            subgrade_ks_kn_m3=ks_kn_m3,
+            primitive_id="winkler_subgrade",
+            tier1_fem_type="fem_zerolength_link",
+            uniclass_code="Ss_15_10_30_31",
+            ifc_entity="IfcGeotechnicalStratum",
+        )
+    ]
+    loads = [
+        StructuralLoad(
+            id="LG_SLAB", load_case="G_k", target_type="surface", target_id="FOOTPATH_SLAB",
+            pressure_kpa=round((slab_t_mm / 1000.0) * 25.0, 2),
+            description="Concrete footpath slab self-weight (EN 1991-1-1)",
+        ),
+        StructuralLoad(
+            id="LQ_PED", load_case="Q_k", target_type="surface", target_id="FOOTPATH_SLAB",
+            pressure_kpa=ped_kpa,
+            description=f"Pedestrian + light maintenance wheel load ({ped_kpa} kPa, EN 1991-2)",
+        ),
+    ]
+    return StructuralGraph(
+        title=f"Concrete Footpath on Winkler Subgrade ({int(length_mm)} x {int(width_mm)} mm)",
+        typology="footpath_civil",
+        nodes=nodes,
+        members=members,
+        surfaces=surfaces,
+        supports=supports,
+        loads=loads,
+        metadata={
+            "domain": "footpath_civil",
+            "footpath_length_mm": length_mm,
+            "footpath_width_mm": width_mm,
+            "slab_thickness_mm": slab_t_mm,
+            "subgrade_ks_kn_m3": ks_kn_m3,
+            "q_allow_kpa": q_allow,
+            "uniclass_entity": "EF_30",
+            "ifc_entity": "IfcRoad",
+        },
+    )
+
+
 def _synthesize_fallback_graph(brief: str, design_basis: dict[str, Any] | None) -> StructuralGraph:
     low = f"{brief} {(design_basis or {}).get('project_summary', '')}".lower()
     params = _extract_param_map(design_basis)
+    if any(w in low for w in ("footpath", "sidewalk", "pavement", "walkway", "slab on grade", "winkler")):
+        return _build_footpath_civil_graph(brief, params)
+    if any(w in low for w in ("footbridge", "pedestrian")):
+        return _build_pedestrian_footbridge_graph(brief, params)
+    if any(w in low for w in ("stream", "culvert", "road bridge", "vehicular", "single-lane", "rural bridge", "river", "bridge")):
+        return _build_stream_road_bridge_graph(brief, params)
     if any(w in low for w in ("tank", "water", "tower", "cistern", "reservoir")):
         return _build_water_tank_tower_graph(brief, params)
-    if any(w in low for w in ("footbridge", "bridge", "pedestrian")):
-        return _build_pedestrian_footbridge_graph(brief, params)
     if "container" in low:
         return _build_container_or_frame_graph(brief, params, is_container=True)
     return _build_container_or_frame_graph(brief, params, is_container=False)

@@ -457,8 +457,7 @@
             </div>
           </div>
           <div class="btn-row">
-            <button id="btn-parse-ir" class="primary">Parse Sketch / Brief (IR)</button>
-            <button id="btn-inquire-eurocode" class="ghost">Ask Eurocode Engineer</button>
+            <button id="btn-inquire-eurocode" class="primary">Ask Midusa</button>
           </div>
           <div id="ir-gate" style="display:none; flex-direction:column; gap:6px; border-top:1px solid var(--border); padding-top:8px;">
             <div id="ir-resolved-banner" class="log-line" style="display:none; color:var(--ink); background:var(--bg-muted); border:1px solid var(--border-strong); border-radius:6px; padding:6px 8px; font-weight:500;"></div>
@@ -476,7 +475,7 @@
           </div>
           <div id="inquiry-progress-banner" class="log-line" style="display:none; color:var(--ink); background:var(--bg-muted); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:500;"></div>
           <div id="inquiry-empty" class="log-line">
-            Describe any structure in the brief (e.g. "design a water tank tower for our six-person house in Isinya") and click <strong>Ask Eurocode Engineer</strong>.
+            Describe any structure in the brief (e.g. "design a water tank tower for our six-person house in Isinya") and click <strong>Ask Midusa</strong>.
           </div>
           <div id="inquiry-body" style="display:none; flex-direction:column; gap:8px;">
             <div id="inquiry-fallback-alert" class="log-line" style="display:none; color:var(--ink); background:var(--bg-muted); border:1px solid var(--border-strong); border-radius:6px; padding:6px 8px;"></div>
@@ -507,6 +506,10 @@
               <button id="btn-load-v1" class="ghost btn-sm">Load v1 Baseline</button>
               <button id="btn-load-v2" class="ghost btn-sm">Load v2 Repaired</button>
             </div>
+            <div class="btn-row">
+              <button id="btn-parse-ir" class="ghost btn-sm">Parse Sketch / Brief (IR)</button>
+              <button id="btn-build" class="primary btn-sm">Build &amp; Self-Repair</button>
+            </div>
           </div>
         </details>
 
@@ -532,7 +535,6 @@
               <span>Strict Warnings</span>
             </label>
           </div>
-          <button id="btn-build" class="primary">Build &amp; Self-Repair</button>
         </div>
       </div>
     </section>
@@ -615,6 +617,7 @@
       <div class="pane-header">
         <span>3. Provenance, Rules &amp; BBS</span>
         <div style="display:flex; align-items:center; gap:6px;">
+          <a id="dl-model-ifc" class="btn-link btn-sm" href="#" download="model.ifc" style="display:none; text-transform:none; letter-spacing:0;" title="Download the ISO 16739-1:2024 (IFC4X3_ADD2) BIM &amp; Structural Analysis model.">.IFC</a>
           <a id="dl-report-pdf" class="btn-link btn-sm primary" href="#" download="calculation_report.pdf" style="display:none; text-transform:none; letter-spacing:0;" title="Download the consulting-grade A4 Eurocode PDF Calculation Report.">Download PDF Calculation Report</a>
           <span id="rule-summary-pill" class="pill">0 errors</span>
         </div>
@@ -2024,6 +2027,7 @@
 
       const siWrap = $("inquiry-si-params");
       siWrap.innerHTML = "";
+      const dynamicParamMap = {};
       (basis.si_parameters || []).forEach((p) => {
         const row = document.createElement("div");
         row.className = "log-line";
@@ -2032,7 +2036,14 @@
         row.style.gap = "6px";
         row.innerHTML = `<span><strong>${p.label}</strong> (${p.key})</span><span>${p.value} ${p.unit}</span>`;
         siWrap.appendChild(row);
+        if (p.key && p.value !== undefined && p.value !== null) {
+          dynamicParamMap[p.key] = p.value;
+        }
       });
+      if (Object.keys(dynamicParamMap).length > 0 && typeof renderParamGrid === "function") {
+        state.params = dynamicParamMap;
+        renderParamGrid(dynamicParamMap);
+      }
 
       const citWrap = $("inquiry-citations");
       citWrap.innerHTML = "";
@@ -2097,6 +2108,7 @@
           body: JSON.stringify({
             brief,
             answers: state.inquiry.answers,
+            image_path: state.uploadedImagePath || null,
             provider: cfg.provider,
             model: cfg.model || null,
             api_key: cfg.api_key || null,
@@ -2127,7 +2139,7 @@
         if (!quiet) {
           askBtn.disabled = false;
           updateBtn.disabled = false;
-          askBtn.textContent = "Ask Eurocode Engineer";
+          askBtn.textContent = "Ask Midusa";
           updateBtn.textContent = "Update Design Basis";
         }
       }
@@ -2143,7 +2155,7 @@
         body: "Runs the single-member parametric recipe (from Template & Presets or Parse IR) through PlaneGCS, usd-brep, ezdxf, and bounded Eurocode self-repair.",
       },
       "btn-inquire-eurocode": {
-        title: "Ask Eurocode Engineer",
+        title: "Ask Midusa",
         body: "Searches the indexed Eurocode PDFs and generates tailored SI engineering questions plus a dynamic Design Basis for any structure.",
       },
       "btn-accept-si-defaults": {
@@ -2161,6 +2173,10 @@
       "btn-synth-and-run": {
         title: "Generate Design, Calculations & CAD",
         body: "Runs the full end-to-end pipeline: synthesizes a 3D StructuralGraph, solves EN 1990 combinations in OpenSeesPy 3D, verifies Eurocode checks (with auto-upsizing), generates 2D DXF/PNG + 3D CAD, and compiles an A4 PDF Calculation Report.",
+      },
+      "dl-model-ifc": {
+        title: "Download .IFC (IFC4X3_ADD2)",
+        body: "Downloads the ISO 16739-1:2024 (IFC4X3_ADD2) BIM & Structural Analysis model with Uniclass 2015 classification.",
       },
       "dl-report-pdf": {
         title: "Download PDF Calculation Report",
@@ -2359,6 +2375,11 @@
         if (pdfLink && data.report_pdf_url) {
           pdfLink.href = data.report_pdf_url;
           pdfLink.style.display = "inline-flex";
+        }
+        const ifcLink = $("dl-model-ifc");
+        if (ifcLink && data.model_ifc_url) {
+          ifcLink.href = data.model_ifc_url;
+          ifcLink.style.display = "inline-flex";
         }
         const wsPayload = {
           workspace_id: data.workspace_id,

@@ -296,6 +296,62 @@ def generate_calculation_pdf(
             ])
     story.append(_styled_table(q_rows, [22 * mm, 28 * mm, 24 * mm, 56 * mm, 16 * mm, 32 * mm]))
 
+    # Section 6: 3-Tier Primitives Provenance & Uniclass 2015 Schedule
+    story.append(_p("6. 3-Tier Primitives Provenance & IFC4X3_ADD2 / Uniclass 2015", h2))
+    p_rows = [[_p("Element / Group", cell_b), _p("Tier 1 FEM", cell_b), _p("IFC4X3_ADD2 Entity", cell_b), _p("Uniclass 2015", cell_b)]]
+    seen_prov: set[str] = set()
+    for item in members + surfaces + supports:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("primitive_id") or item.get("group") or item.get("role") or item.get("id"))
+        if key in seen_prov:
+            continue
+        seen_prov.add(key)
+        p_rows.append([
+            _p(key, cell_b),
+            _p(item.get("tier1_fem_type") or ("fem_shell_2d" if item in surfaces else "fem_beam_column_1d"), cell),
+            _p(item.get("ifc_entity") or "IfcBuildingElement", cell),
+            _p(item.get("uniclass_code") or g.get("metadata", {}).get("uniclass_entity", "EF_20"), cell),
+        ])
+    if len(p_rows) > 1:
+        story.append(_styled_table(p_rows, [52 * mm, 44 * mm, 46 * mm, 36 * mm]))
+
+    # Section 7: BS 8666:2020 Bar Bending / Steel Member Schedule
+    story.append(_p("7. BS 8666:2020 Bar Bending & Steel Fabrication Schedule", h2))
+    bbs_rows = [[_p("Mark", cell_b), _p("Member / Surface", cell_b), _p("Type & Size", cell_b), _p("Shape / Grade", cell_b), _p("Est. Mass (kg)", cell_b)]]
+    mark_idx = 1
+    for m in members[:10]:
+        if not isinstance(m, dict):
+            continue
+        mat = str(m.get("material", "S275")).upper()
+        n1 = node_map.get(m.get("start_node"))
+        n2 = node_map.get(m.get("end_node"))
+        L_m = 1.0
+        if n1 and n2:
+            L_m = math.dist(
+                (float(n1["x_mm"]), float(n1["y_mm"]), float(n1["z_mm"])),
+                (float(n2["x_mm"]), float(n2["y_mm"]), float(n2["z_mm"])),
+            ) / 1000.0
+        if "C2" in mat or "C3" in mat or "RC" in mat or "CONC" in mat:
+            # Estimate 1.2% longitudinal rebar (B500B Shape 00)
+            area_m2 = (float(m.get("width_mm", 300)) / 1000.0) * (float(m.get("depth_mm", 300)) / 1000.0)
+            mass_kg = round(0.012 * area_m2 * L_m * 7850.0, 1)
+            bbs_rows.append([_p(f"0{mark_idx}", cell_b), _p(m.get("id", ""), cell), _p("H16 Main + H8 Links", cell), _p("BS 8666 Shape 00 / 51 (B500B)", cell), _p(mass_kg, cell)])
+        else:
+            w_m = float(m.get("width_mm", 120)) / 1000.0
+            d_m = float(m.get("depth_mm", 120)) / 1000.0
+            t_m = float(m.get("wall_thick_mm", 6)) / 1000.0
+            area_m2 = max(1e-4, 2 * (w_m + d_m - 2 * t_m) * t_m)
+            mass_kg = round(area_m2 * L_m * 7850.0, 1)
+            bbs_rows.append([_p(f"S{mark_idx}", cell_b), _p(m.get("id", ""), cell), _p(f"{m.get('section_type', 'rhs').upper()} {int(w_m*1000)}x{int(d_m*1000)}", cell), _p(f"EN 10025 ({mat})", cell), _p(mass_kg, cell)])
+        mark_idx += 1
+    for s in surfaces[:4]:
+        if isinstance(s, dict) and s.get("role") in {"slab", "deck", "footpath"}:
+            t_m = float(s.get("thickness_mm", 150)) / 1000.0
+            bbs_rows.append([_p(f"M{mark_idx}", cell_b), _p(s.get("id", ""), cell), _p("B500B T12@150 T&B", cell), _p("BS 8666 Shape 00 Mesh", cell), _p(round(t_m * 78.5 * 10.0, 1), cell)])
+            mark_idx += 1
+    story.append(_styled_table(bbs_rows, [16 * mm, 32 * mm, 44 * mm, 56 * mm, 30 * mm]))
+
     doc.build(
         story,
         canvasmaker=lambda *args, **kwargs: _NumberedCanvas(*args, project_title=title, **kwargs),

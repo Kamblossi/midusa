@@ -1,0 +1,93 @@
+{
+  "domain": "water_tower",
+  "components": [
+    {
+      "id": "cylindrical_water_tank",
+      "display_name": "Elevated Cylindrical Water Tank Vessel",
+      "domain": "water_tower",
+      "uniclass_ef": "EF_20_50",
+      "uniclass_ss": "Ss_20_10_30",
+      "uniclass_pr": "Pr_20_85_18",
+      "ifc_physical_entity": "IfcSlab",
+      "ifc_analytical_entity": "IfcStructuralSurfaceMember",
+      "tier1_fem_type": "fem_shell_2d",
+      "orthogonal_properties": {
+        "dimension": "D2_SURFACE",
+        "force_states": ["MEMBRANE_IN_PLANE", "PLATE_BENDING"],
+        "nonlinearity": ["LINEAR_ELASTIC"],
+        "boundary_interface": "RIGID"
+      },
+      "default_si_parameters": {"tank_volume_m3": 5.0, "unit_weight_kn_m3": 9.81},
+      "default_material": "HDPE/Steel",
+      "eurocode_clauses": ["EN 1991-4 §2", "EN 1992-3", "EN 1998-4"],
+      "bs8666_detailing_rule": "Supporting ring deck & tank hold-down straps",
+      "cad_render_spec": {"layer": "HOLES", "color_hex": "#34d399"}
+    },
+    {
+      "id": "staging_columns_4_leg",
+      "display_name": "4-Leg Braced Staging Tower Columns",
+      "domain": "water_tower",
+      "uniclass_ef": "EF_20_50",
+      "uniclass_ss": "Ss_20_10_30",
+      "uniclass_pr": "Pr_20_85_18_85",
+      "ifc_physical_entity": "IfcColumn",
+      "ifc_analytical_entity": "IfcStructuralCurveMember",
+      "tier1_fem_type": "fem_beam_column_1d",
+      "orthogonal_properties": {
+        "dimension": "D1_CURVE",
+        "force_states": ["AXIAL_N", "SHEAR_VY_VZ", "BENDING_MY_MZ"],
+        "nonlinearity": ["LINEAR_ELASTIC"],
+        "boundary_interface": "RIGID"
+      },
+      "default_si_parameters": {"width_mm": 120, "depth_mm": 120, "wall_thick_mm": 6},
+      "default_material": "S275",
+      "eurocode_clauses": ["EN 1993-1-1 §6.3", "EN 1991-1-4 §7.3", "EN 1998-6"],
+      "bs8666_detailing_rule": "Base plate + Grade 8.8 holding-down bolts (or RC ties per BS 8666)",
+      "cad_render_spec": {"layer": "OUTLINE", "color_hex": "#38bdf8"}
+    },
+    {
+      "id": "diagonal_wind_bracing",
+      "display_name": "Diagonal Wind Cross-Bracing Ties",
+      "domain": "water_tower",
+      "uniclass_ef": "EF_20_50",
+      "uniclass_ss": "Ss_20_10_30",
+      "uniclass_pr": "Pr_20_85_84_68",
+      "ifc_physical_entity": "IfcMember",
+      "ifc_analytical_entity": "IfcStructuralCurveMember",
+      "tier1_fem_type": "fem_truss_1d",
+      "orthogonal_properties": {
+        "dimension": "D1_CURVE",
+        "force_states": ["AXIAL_N"],
+        "nonlinearity": ["TENSION_ONLY"],
+        "boundary_interface": "PINNED"
+      },
+      "default_si_parameters": {"width_mm": 60.3, "depth_mm": 60.3, "wall_thick_mm": 3.6},
+      "default_material": "S275",
+      "eurocode_clauses": ["EN 1993-1-1 §6.2.3", "EN 1991-1-4"],
+      "bs8666_detailing_rule": "Gusset plate bolted/welded end connections",
+      "cad_render_spec": {"layer": "CENTERLINES", "color_hex": "#38bdf8"}
+    },
+    {
+      "id": "pad_footing_with_ties",
+      "display_name": "RC Pad Footings with Ground Tie Beams",
+      "domain": "water_tower",
+      "uniclass_ef": "EF_20_50",
+      "uniclass_ss": "Ss_20_05_15_70",
+      "uniclass_pr": "Pr_20_85_18_14",
+      "ifc_physical_entity": "IfcFooting",
+      "ifc_analytical_entity": "IfcStructuralPointConnection",
+      "tier1_fem_type": "fem_zerolength_link",
+      "orthogonal_properties": {
+        "dimension": "D0_POINT",
+        "force_states": ["AXIAL_N", "SHEAR_VY_VZ", "BENDING_MY_MZ"],
+        "nonlinearity": ["COMPRESSION_ONLY"],
+        "boundary_interface": "RIGID"
+      },
+      "default_si_parameters": {"width_mm": 1200, "length_mm": 1200, "depth_mm": 400, "q_allow_kpa": 150},
+      "default_material": "C25/30",
+      "eurocode_clauses": ["EN 1997-1 §6.5", "KS EN 1992-1-1:2004/NA:2025 §6.4"],
+      "bs8666_detailing_rule": "Bottom mat B1/B2 + starter dowels D1 per BS 8666:2020",
+      "cad_render_spec": {"layer": "CONCRETE_OUTLINE", "color_hex": "#94a3b8"}
+    }
+  ]
+}

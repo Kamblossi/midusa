@@ -415,6 +415,30 @@ def get_corpus_status(
     }
 
 
+_BOILERPLATE_PHRASES = (
+    "interpretative documents",
+    "art. 12 of the cpd",
+    "etags/etas",
+    "national annex may contain",
+    "this european standard shall be given the status",
+    "foreword",
+    "table of contents",
+)
+
+
+def _detect_rag_domain(query: str) -> str:
+    low = (query or "").lower()
+    if any(w in low for w in ("bridge", "culvert", "stream", "abutment", "scour", "footbridge", "crossing")):
+        return "bridge"
+    if any(w in low for w in ("tank", "water", "tower", "reservoir", "silo")):
+        return "water_tower"
+    if any(w in low for w in ("footpath", "pavement", "winkler", "subgrade", "kerb", "retaining")):
+        return "footpath_civil"
+    if any(w in low for w in ("house", "building", "storey", "story", "container", "warehouse", "masonry")):
+        return "building"
+    return "general"
+
+
 def query_eurocodes(
     query: str,
     top_k: int = 5,
@@ -481,7 +505,32 @@ def query_eurocodes(
             if ref in doc_upper:
                 score *= 1.35
 
+        # Down-rank front-matter / CPD foreword boilerplate
         raw_text = str(ch.get("text", "")).strip()
+        low_text = raw_text.lower()
+        page_num = int(ch.get("page", 1) or 1)
+        if page_num <= 10 and any(bp in low_text for bp in _BOILERPLATE_PHRASES):
+            score *= 0.15
+
+        # Domain-aware Eurocode part boosts / penalties
+        rag_domain = _detect_rag_domain(query)
+        if rag_domain == "bridge":
+            if any(c in doc_upper for c in ("EN 1991-2", "EN 1992-2", "EN 1993-2", "EN 1997-1")):
+                score *= 2.0
+            elif any(c in doc_upper for c in ("EN 1992-1-1", "EN 1990", "EN 1991-1-5", "EN 1991-1-6")):
+                score *= 1.35
+            if any(c in doc_upper for c in ("EN 1991-4", "EN 1998-4")):
+                score *= 0.20
+        elif rag_domain == "water_tower":
+            if any(c in doc_upper for c in ("EN 1991-4", "EN 1992-3", "EN 1998-4", "EN 1998-6", "EN 1991-1-4")):
+                score *= 1.85
+        elif rag_domain == "building":
+            if any(c in doc_upper for c in ("EN 1991-1-1", "EN 1992-1-1", "EN 1993-1-1", "EN 1996-1-1", "EN 1998-1")):
+                score *= 1.65
+        elif rag_domain == "footpath_civil":
+            if any(c in doc_upper for c in ("EN 1997-1", "EN 1991-1-1", "EN 1992-1-1", "EN 1990")):
+                score *= 1.65
+
         excerpt = raw_text if len(raw_text) <= 440 else raw_text[:437].rstrip() + "..."
         scored.append(
             (

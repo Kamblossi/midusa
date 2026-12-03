@@ -1,0 +1,71 @@
+{
+  "domain": "footpath_civil",
+  "components": [
+    {
+      "id": "pavement_slab_shell",
+      "display_name": "Concrete Pedestrian Footpath Slab",
+      "domain": "footpath_civil",
+      "uniclass_ef": "EF_30",
+      "uniclass_ss": "Ss_15_95_30",
+      "uniclass_pr": "Pr_20_31_53_60",
+      "ifc_physical_entity": "IfcPavement",
+      "ifc_analytical_entity": "IfcStructuralSurfaceMember",
+      "tier1_fem_type": "fem_shell_2d",
+      "orthogonal_properties": {
+        "dimension": "D2_SURFACE",
+        "force_states": ["MEMBRANE_IN_PLANE", "PLATE_BENDING"],
+        "nonlinearity": ["LINEAR_ELASTIC"],
+        "boundary_interface": "WINKLER_SOIL_SSI"
+      },
+      "default_si_parameters": {"thickness_mm": 150, "width_mm": 2000},
+      "default_material": "C25/30",
+      "eurocode_clauses": ["EN 1991-1-1 §6.3", "KS EN 1992-1-1 §6.1"],
+      "bs8666_detailing_rule": "A142/A193 crack-control steel mesh per BS 8666:2020",
+      "cad_render_spec": {"layer": "CONCRETE_OUTLINE", "color_hex": "#cbd5e1"}
+    },
+    {
+      "id": "winkler_subgrade_support",
+      "display_name": "Winkler Clay/Granular Subgrade Bed (ks)",
+      "domain": "footpath_civil",
+      "uniclass_ef": "EF_15",
+      "uniclass_ss": "Ss_15_10_30_31",
+      "uniclass_pr": "Pr_20_85_47_22",
+      "ifc_physical_entity": "IfcCourse",
+      "ifc_analytical_entity": "IfcStructuralSurfaceConnection",
+      "tier1_fem_type": "fem_zerolength_link",
+      "orthogonal_properties": {
+        "dimension": "D2_SURFACE",
+        "force_states": ["AXIAL_N"],
+        "nonlinearity": ["COMPRESSION_ONLY"],
+        "boundary_interface": "WINKLER_SOIL_SSI"
+      },
+      "default_si_parameters": {"subgrade_ks_kn_m3": 25000, "q_allow_kpa": 120},
+      "default_material": "Granular Sub-base",
+      "eurocode_clauses": ["EN 1997-1 §6.5", "EN 1997-1 §6.6"],
+      "bs8666_detailing_rule": "150 mm compacted GCS sub-base + blinding",
+      "cad_render_spec": {"layer": "BLINDING", "color_hex": "#64748b"}
+    },
+    {
+      "id": "edge_kerb_beam",
+      "display_name": "Precast / In-Situ Edge Kerb & Drainage Channel",
+      "domain": "footpath_civil",
+      "uniclass_ef": "EF_30",
+      "uniclass_ss": "Ss_15_95_30",
+      "uniclass_pr": "Pr_20_31_53_61",
+      "ifc_physical_entity": "IfcKerb",
+      "ifc_analytical_entity": "IfcStructuralCurveMember",
+      "tier1_fem_type": "fem_beam_column_1d",
+      "orthogonal_properties": {
+        "dimension": "D1_CURVE",
+        "force_states": ["AXIAL_N", "SHEAR_VY_VZ", "BENDING_MY_MZ"],
+        "nonlinearity": ["LINEAR_ELASTIC"],
+        "boundary_interface": "RIGID"
+      },
+      "default_si_parameters": {"width_mm": 150, "depth_mm": 250},
+      "default_material": "C25/30",
+      "eurocode_clauses": ["EN 1992-1-1", "Kenya Roads Design Manual"],
+      "bs8666_detailing_rule": "Concrete haunching + mortar bedding joints",
+      "cad_render_spec": {"layer": "OUTLINE", "color_hex": "#94a3b8"}
+    }
+  ]
+}

@@ -57,6 +57,8 @@ def _build_rag_query(brief: str, answers: dict[str, Any]) -> str:
         terms.append("EN 1990 combinations EN 1991-1-1 imposed loads EN 1992-1-1 column beam slab EN 1998-1 seismic")
     elif any(w in low for w in ("retaining", "basement", "earth", "slope")):
         terms.append("EN 1997-1 geotechnical retaining earth pressure sliding overturning EN 1992-1-1 cover")
+    elif any(w in low for w in ("footpath", "sidewalk", "pavement", "walkway", "slab on grade", "winkler")):
+        terms.append("EN 1991-2 pedestrian footpath EN 1992-1-1 concrete slab EN 1997-1 subgrade Winkler Kenya Roads")
     elif any(w in low for w in ("culvert", "bridge", "drainage", "crossing")):
         terms.append("EN 1991-2 traffic loads bridges EN 1992-2 concrete bridges EN 1997-1 geotechnical")
     else:
@@ -68,6 +70,8 @@ def _detect_typology(brief: str) -> str:
     low = brief.lower()
     if any(w in low for w in ("tank", "water", "tower", "cistern", "reservoir")):
         return "water_tank_tower"
+    if any(w in low for w in ("footpath", "sidewalk", "pavement", "walkway", "slab on grade", "winkler")):
+        return "footpath_civil"
     if any(w in low for w in ("culvert", "bridge", "drainage", "crossing")):
         return "culvert_bridge"
     if any(w in low for w in ("warehouse", "portal", "shed", "hangar", "factory", "workshop")):
@@ -217,6 +221,63 @@ def _deterministic_inquiry(
             {"key": "vb0_m_s", "label": "Basic Wind Velocity (vb,0)", "unit": "m/s", "value": wind_val, "source": wind_src, "rationale": "EN 1991-1-4 §4.2 open-terrain wind action basis."},
             {"key": "wind_pressure_kpa", "label": "Basic Wind Pressure (qb)", "unit": "kPa", "value": qb_kpa, "source": "derived_si", "rationale": "EN 1991-1-4 §4.5: qb = 0.5 × 1.25 kg/m³ × vb,0²."},
             {"key": "tower_frame_material", "label": "Tower Framing System", "unit": "enum", "value": frame_val, "source": frame_src, "rationale": "Governs EN 1993-1-1 steel vs. EN 1992-1-1 RC member checks."},
+        ]
+
+    elif typology == "footpath_civil":
+        governing_codes.extend([
+            "EN 1991-2:2003 (Pedestrian & Light Maintenance Loads)",
+            "EN 1997-1:2004 (Geotechnical Subgrade & Bearing)",
+            "Kenya Roads Design Manual Part III (Pavement & Footpath)",
+        ])
+        recommended_recipe = None
+        len_val, len_src = _ans("footpath_length_mm", hints.get("span_mm", 12000))
+        wid_val, wid_src = _ans("footpath_width_mm", 2000)
+        t_val, t_src = _ans("slab_thickness_mm", 150)
+        ks_val, ks_src = _ans("subgrade_ks_kn_m3", 20000)
+        q_val, q_src = _ans("q_allow_kpa", 100)
+        ped_val, ped_src = _ans("live_load_kpa", 5.0)
+        fc_val, fc_src = _ans("fc_mpa", hints.get("fc_mpa", 25))
+        project_summary = (
+            f"Concrete pedestrian footpath slab-on-grade ({len_val} mm × {wid_val} mm × {t_val} mm thick) "
+            f"on Winkler subgrade (k_s = {ks_val} kN/m³, q_allow = {q_val} kPa) with {ped_val} kPa pedestrian loading."
+        )
+        questions = [
+            {
+                "id": "footpath_width_mm",
+                "question": "What clear footpath width (mm) is required between precast kerbs?",
+                "eurocode_basis": "Kenya Roads Design Manual / EN 1991-2 §5.3.2",
+                "why_it_matters": "Governs transverse slab bending, kerb spacing, and pedestrian capacity.",
+                "suggested_si_default": 2000,
+                "unit": "mm",
+                "options": ["1500", "2000", "2500", "3000"],
+            },
+            {
+                "id": "slab_thickness_mm",
+                "question": "What concrete footpath slab thickness (mm) is proposed?",
+                "eurocode_basis": "KS EN 1992-1-1:2004/NA:2025 §6.1 & §7.3 (Crack control)",
+                "why_it_matters": "Controls flexural capacity under wheel/pedestrian loads and shrinkage cracking.",
+                "suggested_si_default": 150,
+                "unit": "mm",
+                "options": ["125", "150", "175", "200"],
+            },
+            {
+                "id": "subgrade_ks_kn_m3",
+                "question": "What is the compacted subgrade modulus k_s (kN/m³) — e.g. 15,000 for stiff clay, 30,000 for murram/granular sub-base?",
+                "eurocode_basis": "EN 1997-1 §6.5 (Winkler elastic subgrade reaction)",
+                "why_it_matters": "Determines elastic slab settlement and Westergaard flexural moments.",
+                "suggested_si_default": 20000,
+                "unit": "kN/m³",
+                "options": ["12000", "20000", "30000", "45000"],
+            },
+        ]
+        si_parameters = [
+            {"key": "footpath_length_mm", "label": "Footpath Segment Length", "unit": "mm", "value": len_val, "source": len_src, "rationale": "Expansion joint spacing / panel length."},
+            {"key": "footpath_width_mm", "label": "Footpath Clear Width", "unit": "mm", "value": wid_val, "source": wid_src, "rationale": "Pedestrian corridor width between kerbs."},
+            {"key": "slab_thickness_mm", "label": "Concrete Slab Thickness", "unit": "mm", "value": t_val, "source": t_src, "rationale": "KS EN 1992-1-1 slab-on-grade thickness."},
+            {"key": "subgrade_ks_kn_m3", "label": "Winkler Subgrade Modulus (ks)", "unit": "kN/m³", "value": ks_val, "source": ks_src, "rationale": "EN 1997-1 subgrade spring stiffness."},
+            {"key": "q_allow_kpa", "label": "Allowable Subgrade Bearing", "unit": "kPa", "value": q_val, "source": q_src, "rationale": "EN 1997-1 §6.5 soil bearing limit."},
+            {"key": "live_load_kpa", "label": "Pedestrian / Maintenance Load", "unit": "kPa", "value": ped_val, "source": ped_src, "rationale": "EN 1991-2 §5.3.2 footway loading."},
+            {"key": "fc_mpa", "label": "Concrete Strength (fck)", "unit": "MPa", "value": fc_val, "source": fc_src, "rationale": "C25/30 concrete for external XC4 exposure."},
         ]
 
     elif typology == "culvert_bridge":

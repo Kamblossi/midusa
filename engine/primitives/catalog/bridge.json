@@ -1,0 +1,93 @@
+{
+  "domain": "bridge",
+  "components": [
+    {
+      "id": "rc_solid_slab_deck",
+      "display_name": "RC Solid Slab Bridge Deck",
+      "domain": "bridge",
+      "uniclass_ef": "EF_20_50_10",
+      "uniclass_ss": "Ss_20_10_30",
+      "uniclass_pr": "Pr_20_85_18",
+      "ifc_physical_entity": "IfcSlab",
+      "ifc_analytical_entity": "IfcStructuralSurfaceMember",
+      "tier1_fem_type": "fem_shell_2d",
+      "orthogonal_properties": {
+        "dimension": "D2_SURFACE",
+        "force_states": ["MEMBRANE_IN_PLANE", "PLATE_BENDING"],
+        "nonlinearity": ["LINEAR_ELASTIC"],
+        "boundary_interface": "RIGID"
+      },
+      "default_si_parameters": {"thickness_mm": 350, "cover_mm": 50},
+      "default_material": "C30/37",
+      "eurocode_clauses": ["EN 1991-2 §4.3", "EN 1992-2 §6.1", "KS EN 1992-1-1:2004/NA:2025"],
+      "bs8666_detailing_rule": "B500B main longitudinal + transverse distribution bars per BS 8666:2020",
+      "cad_render_spec": {"layer": "CONCRETE_OUTLINE", "color_hex": "#94a3b8"}
+    },
+    {
+      "id": "gravity_rc_abutment",
+      "display_name": "RC Bridge Abutment Wall & Spread Footing",
+      "domain": "bridge",
+      "uniclass_ef": "EF_20_50",
+      "uniclass_ss": "Ss_20_50_10_70",
+      "uniclass_pr": "Pr_20_85_18_14",
+      "ifc_physical_entity": "IfcBridgePart",
+      "ifc_analytical_entity": "IfcStructuralCurveConnection",
+      "tier1_fem_type": "fem_beam_column_1d",
+      "orthogonal_properties": {
+        "dimension": "D1_CURVE",
+        "force_states": ["AXIAL_N", "SHEAR_VY_VZ", "BENDING_MY_MZ"],
+        "nonlinearity": ["LINEAR_ELASTIC"],
+        "boundary_interface": "RIGID"
+      },
+      "default_si_parameters": {"abutment_base_width_mm": 1500, "design_scour_depth_mm": 1500},
+      "default_material": "C30/37",
+      "eurocode_clauses": ["EN 1997-1 §6.5", "EN 1997-1 §9", "Kenya Roads Design Manual"],
+      "bs8666_detailing_rule": "Vertical stem & base heel/toe starter dowels per BS 8666:2020",
+      "cad_render_spec": {"layer": "CONCRETE_OUTLINE", "color_hex": "#64748b"}
+    },
+    {
+      "id": "elastomeric_bearing_pad",
+      "display_name": "Elastomeric Bridge Bearing Pad",
+      "domain": "bridge",
+      "uniclass_ef": "EF_20_50",
+      "uniclass_ss": "Ss_20_50",
+      "uniclass_pr": "Pr_20_85_10_27",
+      "ifc_physical_entity": "IfcBearing",
+      "ifc_analytical_entity": "IfcBoundaryNodeCondition",
+      "tier1_fem_type": "fem_zerolength_link",
+      "orthogonal_properties": {
+        "dimension": "D0_POINT",
+        "force_states": ["AXIAL_N", "SHEAR_VY_VZ"],
+        "nonlinearity": ["LINEAR_ELASTIC"],
+        "boundary_interface": "SEMI_RIGID_SPRING"
+      },
+      "default_si_parameters": {"stiffness_kn_mm": 80.0},
+      "default_material": "Elastomer",
+      "eurocode_clauses": ["EN 1337-3", "EN 1991-1-5"],
+      "bs8666_detailing_rule": "N/A (Pre-manufactured elastomeric bearing)",
+      "cad_render_spec": {"layer": "CALLOUTS", "color_hex": "#38bdf8"}
+    },
+    {
+      "id": "edge_kerb_and_parapet",
+      "display_name": "RC Edge Kerb & Traffic Parapet Beam",
+      "domain": "bridge",
+      "uniclass_ef": "EF_20_50_10",
+      "uniclass_ss": "Ss_20_10_30",
+      "uniclass_pr": "Pr_20_85_18",
+      "ifc_physical_entity": "IfcKerb",
+      "ifc_analytical_entity": "IfcStructuralCurveMember",
+      "tier1_fem_type": "fem_beam_column_1d",
+      "orthogonal_properties": {
+        "dimension": "D1_CURVE",
+        "force_states": ["AXIAL_N", "SHEAR_VY_VZ", "BENDING_MY_MZ"],
+        "nonlinearity": ["LINEAR_ELASTIC"],
+        "boundary_interface": "RIGID"
+      },
+      "default_si_parameters": {"width_mm": 300, "depth_mm": 450},
+      "default_material": "C30/37",
+      "eurocode_clauses": ["EN 1991-2 §4.7.3", "EN 1992-2"],
+      "bs8666_detailing_rule": "Closed shear links + longitudinal edge bars per BS 8666:2020",
+      "cad_render_spec": {"layer": "CONCRETE_OUTLINE", "color_hex": "#cbd5e1"}
+    }
+  ]
+}
