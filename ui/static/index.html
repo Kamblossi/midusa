@@ -2256,6 +2256,27 @@
 
     loadCorpusStatus();
 
+    state.structuralGraph = null;
+
+    function formatApiError(payload, statusCode) {
+      if (!payload) return `HTTP ${statusCode || 500}`;
+      const detail = payload.detail !== undefined ? payload.detail : payload;
+      if (typeof detail === "string") return detail;
+      if (Array.isArray(detail)) {
+        return detail
+          .map((d) => {
+            if (typeof d === "string") return d;
+            const loc = Array.isArray(d.loc) ? d.loc.join(".") : "";
+            return loc ? `${loc}: ${d.msg || JSON.stringify(d)}` : (d.msg || JSON.stringify(d));
+          })
+          .join("; ");
+      }
+      if (typeof detail === "object") {
+        return detail.message || detail.msg || JSON.stringify(detail);
+      }
+      return String(detail);
+    }
+
     function renderCalcSheet(calc) {
       $("calc-empty").style.display = "none";
       $("calc-body").style.display = "flex";
@@ -2266,9 +2287,14 @@
       const an = calc.analysis || {};
       const disp = an.nodal_displacements_mm || {};
       const react = an.base_reactions_si || {};
+      const maxDisp = an.max_disp_mm ?? disp.top_lateral_mm ?? "—";
+      const slsDisp = an.sls_disp_mm ?? "—";
+      const comboCount = an.combinations ? Object.keys(an.combinations).length : 0;
+      const repairNote = (calc.repair_actions || []).length ? ` | Repairs: ${calc.repair_actions.join("; ")}` : "";
       $("calc-backend-note").textContent =
-        `Backend: ${an.backend || "analytical"} | Top Drift: ${disp.top_lateral_mm ?? "—"} mm | ` +
-        `Base Moment: ${react.moment_Mz_knm ?? "—"} kN·m | ${an.note || ""}`;
+        `Backend: ${an.backend || "analytical"} | Max Disp: ${maxDisp} mm | SLS Disp: ${slsDisp} mm` +
+        (comboCount ? ` | EN 1990 Combos: ${comboCount}` : ` | Base Moment: ${react.moment_Mz_knm ?? "—"} kN·m`) +
+        repairNote;
 
       const subWrap = $("calc-subsystems");
       subWrap.innerHTML = "";
@@ -2284,9 +2310,13 @@
       tb.innerHTML = "";
       (calc.steps || []).forEach((st) => {
         const tr = document.createElement("tr");
+        const sid = st.step_id || st.id || "";
+        const cat = st.category || st.subsystem || "";
+        const clause = st.code_clause || st.clause || "";
+        const subVals = st.substituted_values ? `<div class="log-line" style="font-size:10px; color:var(--ink-muted);">${st.substituted_values}</div>` : "";
         tr.innerHTML =
-          `<td><strong>${st.id}</strong><br/><span style="color:var(--ink-secondary)">${st.title}</span></td>` +
-          `<td><code>${st.equation}</code><br/><span class="unit-pill">${st.clause}</span></td>` +
+          `<td><strong>${sid}</strong><br/><span style="color:var(--ink-secondary)">${st.title}</span>${cat ? `<div style="font-size:10px; color:var(--ink-muted);">${cat}</div>` : ""}</td>` +
+          `<td><code>${st.equation}</code>${subVals}<span class="unit-pill">${clause}</span></td>` +
           `<td>${st.result_si}<br/><span style="color:var(--ink-muted)">Limit: ${st.limit_si}</span></td>` +
           `<td>${st.utilization}</td>` +
           `<td><span class="pill ${st.status === "PASS" ? "pass" : "warn"}">${st.status}</span></td>`;
@@ -2296,8 +2326,10 @@
 
     $("btn-run-calc").addEventListener("click", async () => {
       const btn = $("btn-run-calc");
+      const cfg = getByokConfig();
       btn.disabled = true;
-      btn.textContent = "Calculating...";
+      btn.textContent = "Verifying Eurocode Clauses...";
+      toast("Solving OpenSeesPy / Eurocode calculation checks...");
       try {
         const basis = state.inquiry.lastResult ? state.inquiry.lastResult.design_basis : null;
         const res = await fetch("/api/calc/run", {
@@ -2306,11 +2338,17 @@
           body: JSON.stringify({
             design_basis: basis,
             si_parameters: state.params,
+            answers: state.inquiry.answers,
+            structural_graph: state.structuralGraph,
             brief: $("ir-brief").value.trim(),
+            provider: cfg.provider,
+            model: cfg.model || null,
+            api_key: cfg.api_key || null,
+            base_url: cfg.base_url || null,
           }),
         });
         const calc = await res.json();
-        if (!res.ok) throw new Error(calc.detail || "Calculation failed");
+        if (!res.ok) throw new Error(formatApiError(calc, res.status));
         renderCalcSheet(calc);
         toast(`Calculations ${calc.status} (max utilization ${calc.max_utilization})`);
       } catch (err) {
@@ -2326,8 +2364,8 @@
       const cfg = getByokConfig();
       const basis = state.inquiry.lastResult ? state.inquiry.lastResult.design_basis : null;
       btn.disabled = true;
-      btn.textContent = "Synthesizing Graph, OpenSeesPy & CAD...";
-      toast("Synthesizing 3D StructuralGraph, solving in OpenSeesPy, and generating 2D/3D CAD...");
+      btn.textContent = "Synthesizing 3D Structural Graph...";
+      toast("Synthesizing 3D Structural Graph, solving OpenSeesPy 3D model, and verifying Eurocode clauses...");
       try {
         const res = await fetch("/api/design/synthesize-and-run", {
           method: "POST",
@@ -2335,6 +2373,8 @@
           body: JSON.stringify({
             brief: $("ir-brief").value.trim(),
             design_basis: basis,
+            si_parameters: state.params,
+            answers: state.inquiry.answers,
             provider: cfg.provider,
             model: cfg.model || null,
             api_key: cfg.api_key || null,
@@ -2342,7 +2382,11 @@
           }),
         });
         const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Synthesis failed");
+        if (!res.ok) throw new Error(formatApiError(data, res.status));
+        state.structuralGraph = data.graph;
+        if (data.design_basis && !basis) {
+          state.inquiry.lastResult = { ...(state.inquiry.lastResult || {}), design_basis: data.design_basis };
+        }
         renderCalcSheet(data.calc);
         const wsPayload = {
           workspace_id: data.workspace_id,

@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 from engine.code_registry import get_kenya_code_status
-from engine.structural_graph import StructuralGraph
+from engine.structural_graph import StructuralGraph, normalize_and_validate_graph
 
 
 def _to_float(val: Any, default: float) -> float:
@@ -540,27 +540,43 @@ def _section_properties_si(member: Any) -> dict[str, float]:
     }
 
 
+def generate_en1990_combinations() -> dict[str, dict[str, float]]:
+    """Return EN 1990 Eq. 6.10, 6.10a, 6.10b, wind, and SLS combinations."""
+    return {
+        "ULS_GRAVITY": {"G_k": 1.35, "Q_k": 1.50, "W_k": 0.0, "E_k": 0.0},
+        "ULS_6_10a": {"G_k": 1.35, "Q_k": 1.05, "W_k": 0.0, "E_k": 0.0},
+        "ULS_6_10b": {"G_k": 1.15, "Q_k": 1.50, "W_k": 0.0, "E_k": 0.0},
+        "ULS_WIND_FULL": {"G_k": 1.35, "Q_k": 1.05, "W_k": 1.50, "E_k": 0.0},
+        "ULS_WIND_UPLIFT": {"G_k": 1.00, "Q_k": 0.0, "W_k": 1.50, "E_k": 0.0},
+        "SLS_CHAR": {"G_k": 1.00, "Q_k": 1.00, "W_k": 0.0, "E_k": 0.0},
+        "SLS_FREQ": {"G_k": 1.00, "Q_k": 0.50, "W_k": 0.0, "E_k": 0.0},
+    }
+
+
 def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
     """Assemble and solve a 3D StructuralGraph in OpenSeesPy across EN 1990 load combinations."""
     import openseespy.opensees as ops
 
-    combos = {
-        "ULS_GRAVITY": {"G_k": 1.35, "Q_k": 1.50, "W_k": 0.0, "E_k": 0.0},
-        "ULS_WIND_FULL": {"G_k": 1.35, "Q_k": 1.05, "W_k": 1.50, "E_k": 0.0},
-        "ULS_WIND_UPLIFT": {"G_k": 1.00, "Q_k": 0.0, "W_k": 1.50, "E_k": 0.0},
-        "SLS_CHAR": {"G_k": 1.00, "Q_k": 1.00, "W_k": 0.0, "E_k": 0.0},
-    }
+    combos = generate_en1990_combinations()
 
     node_tag_map = {n.id: idx + 1 for idx, n in enumerate(graph.nodes)}
     member_props = {m.id: _section_properties_si(m) for m in graph.members}
+    member_lookup = {m.id: m for m in graph.members}
     node_lookup = {n.id: n for n in graph.nodes}
+
+    xs_all = [n.x_mm for n in graph.nodes]
+    ys_all = [n.y_mm for n in graph.nodes]
+    planar_y = (max(ys_all) - min(ys_all)) < 1.0 if ys_all else False
+    planar_x = (max(xs_all) - min(xs_all)) < 1.0 if xs_all else False
 
     combo_results: dict[str, Any] = {}
     peak_member_forces: dict[str, dict[str, float]] = {
-        m.id: {"N_kn": 0.0, "V_kn": 0.0, "M_knm": 0.0} for m in graph.members
+        m.id: {"N_kn": 0.0, "Vy_kn": 0.0, "Vz_kn": 0.0, "V_kn": 0.0, "My_knm": 0.0, "Mz_knm": 0.0, "T_knm": 0.0, "M_knm": 0.0}
+        for m in graph.members
     }
     peak_reactions: dict[str, dict[str, float]] = {
-        s.node_id: {"Rx_kn": 0.0, "Ry_kn": 0.0, "Rz_kn": 0.0, "M_knm": 0.0} for s in graph.supports
+        s.node_id: {"Rx_kn": 0.0, "Ry_kn": 0.0, "Rz_kn": 0.0, "Mx_knm": 0.0, "My_knm": 0.0, "Mz_knm": 0.0, "M_knm": 0.0}
+        for s in graph.supports
     }
     sls_reactions: dict[str, float] = {s.node_id: 0.0 for s in graph.supports}
     max_disp_mm = 0.0
@@ -576,11 +592,15 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
             if n.restraint == "fixed":
                 ops.fix(tag, 1, 1, 1, 1, 1, 1)
             elif n.restraint == "pinned":
-                ops.fix(tag, 1, 1, 1, 0, 0, 0)
+                ops.fix(tag, 1, 1, 1, 1 if planar_y else 0, 1 if planar_x else 0, 1 if (planar_x or planar_y) else 0)
             elif n.restraint == "roller":
                 ops.fix(tag, 0, 1, 1, 0, 0, 0)
+            elif planar_y:
+                ops.fix(tag, 0, 1, 0, 1, 0, 1)
+            elif planar_x:
+                ops.fix(tag, 1, 0, 0, 0, 1, 1)
 
-        # Two geometric transformations: tag 1 for vertical members, tag 2 for horizontal/inclined
+        # Two geometric transformations: tag 1 for vertical Z-columns, tag 2 for horizontal/inclined members
         ops.geomTransf("Linear", 1, 1.0, 0.0, 0.0)
         ops.geomTransf("Linear", 2, 0.0, 0.0, 1.0)
 
@@ -608,6 +628,8 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
         ops.timeSeries("Linear", 1)
         ops.pattern("Plain", 1, 1)
         nodal_f: dict[int, list[float]] = {tag: [0.0, 0.0, 0.0] for tag in node_tag_map.values()}
+        member_extra_moment: dict[str, float] = {m.id: 0.0 for m in graph.members}
+
         for ld in graph.loads:
             gamma = factors.get(ld.load_case, 0.0)
             if gamma == 0.0:
@@ -617,6 +639,17 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
                 nodal_f[t][0] += gamma * ld.fx_kn
                 nodal_f[t][1] += gamma * ld.fy_kn
                 nodal_f[t][2] += gamma * ld.fz_kn
+            elif ld.target_type == "member" and ld.target_id in member_lookup:
+                m = member_lookup[ld.target_id]
+                n1, n2 = node_lookup[m.start_node], node_lookup[m.end_node]
+                length_m = math.dist((n1.x_mm, n1.y_mm, n1.z_mm), (n2.x_mm, n2.y_mm, n2.z_mm)) / 1000.0
+                for nid in (m.start_node, m.end_node):
+                    t = node_tag_map[nid]
+                    nodal_f[t][0] += gamma * ld.qx_kn_m * length_m * 0.5
+                    nodal_f[t][1] += gamma * ld.qy_kn_m * length_m * 0.5
+                    nodal_f[t][2] += gamma * ld.qz_kn_m * length_m * 0.5
+                q_mag = math.sqrt(ld.qx_kn_m ** 2 + ld.qy_kn_m ** 2 + ld.qz_kn_m ** 2)
+                member_extra_moment[m.id] += gamma * q_mag * (length_m ** 2) / 12.0
 
         for tag, (fx, fy, fz) in nodal_f.items():
             if abs(fx) > 1e-9 or abs(fy) > 1e-9 or abs(fz) > 1e-9:
@@ -659,20 +692,30 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
                 pr["Rx_kn"] = round(rx, 2)
                 pr["Ry_kn"] = round(ry, 2)
                 pr["Rz_kn"] = round(rz, 2)
+                pr["Mx_knm"] = round(mx, 2)
+                pr["My_knm"] = round(my, 2)
+                pr["Mz_knm"] = round(mz, 2)
                 pr["M_knm"] = round(m_res, 2)
 
         for idx, m in enumerate(graph.members, start=1):
             forces = ops.eleForce(idx)
-            # Local/global 6-DOF end forces [fx1, fy1, fz1, mx1, my1, mz1, ...]
-            n_val = math.sqrt(float(forces[0]) ** 2 + float(forces[1]) ** 2 + float(forces[2]) ** 2)
-            v_val = math.sqrt(float(forces[0]) ** 2 + float(forces[1]) ** 2)
+            fx1, fy1, fz1 = float(forces[0]), float(forces[1]), float(forces[2])
+            mx1, my1, mz1 = float(forces[3]), float(forces[4]), float(forces[5])
+            mx2, my2, mz2 = float(forces[9]), float(forces[10]), float(forces[11])
+            n_val = math.sqrt(fx1 ** 2 + fy1 ** 2 + fz1 ** 2)
+            v_val = math.sqrt(fx1 ** 2 + fy1 ** 2)
             m_val = max(
-                math.sqrt(float(forces[3]) ** 2 + float(forces[4]) ** 2 + float(forces[5]) ** 2),
-                math.sqrt(float(forces[9]) ** 2 + float(forces[10]) ** 2 + float(forces[11]) ** 2),
-            )
+                math.sqrt(mx1 ** 2 + my1 ** 2 + mz1 ** 2),
+                math.sqrt(mx2 ** 2 + my2 ** 2 + mz2 ** 2),
+            ) + member_extra_moment[m.id]
             pm = peak_member_forces[m.id]
             pm["N_kn"] = max(pm["N_kn"], round(n_val, 2))
+            pm["Vy_kn"] = max(pm["Vy_kn"], round(abs(fy1), 2))
+            pm["Vz_kn"] = max(pm["Vz_kn"], round(abs(fz1), 2))
             pm["V_kn"] = max(pm["V_kn"], round(v_val, 2))
+            pm["My_knm"] = max(pm["My_knm"], round(max(abs(my1), abs(my2)), 2))
+            pm["Mz_knm"] = max(pm["Mz_knm"], round(max(abs(mz1), abs(mz2)), 2))
+            pm["T_knm"] = max(pm["T_knm"], round(max(abs(mx1), abs(mx2)), 2))
             pm["M_knm"] = max(pm["M_knm"], round(m_val, 2))
 
         combo_results[cname] = {"max_disp_mm": round(c_max_disp, 3)}
@@ -743,6 +786,15 @@ def _evaluate_graph_checks(
             "ratio",
             clause,
         )
+        st.update({
+            "step_id": st["id"],
+            "category": "RC/Steel Member Design",
+            "code_clause": clause,
+            "substituted_values": f"N_Ed={max_n} kN, M_Ed={max_m} kN·m, N_Rd={n_rd} kN, M_Rd={m_rd} kN·m",
+            "design_effect_ed": util,
+            "design_resistance_rd": 1.0,
+            "unit": "ratio",
+        })
         steps.append(st)
         if st["status"] == "FAIL":
             failing_targets.append(f"group:{gname}")
@@ -775,6 +827,15 @@ def _evaluate_graph_checks(
             "kPa",
             "EN 1997-1 §6.5 & Kenya Building Code 2024",
         )
+        st_sup.update({
+            "step_id": st_sup["id"],
+            "category": "Geotechnical Bearing & Stability",
+            "code_clause": st_sup["clause"],
+            "substituted_values": f"R_z,SLS={round(solved['sls_support_rz_kn'].get(worst_sup.node_id, 0.0), 2)} kN / ({worst_sup.width_mm/1000:.2f}m × {worst_sup.length_mm/1000:.2f}m)",
+            "design_effect_ed": max_q_sls,
+            "design_resistance_rd": max_q_allow,
+            "unit": "kPa",
+        })
         steps.append(st_sup)
         if st_sup["status"] == "FAIL":
             failing_targets.append("supports")
@@ -798,8 +859,57 @@ def _evaluate_graph_checks(
         "mm",
         "EN 1990 Annex A1.4 / EN 1993-1-1 §7.2",
     )
+    st_sls.update({
+        "step_id": st_sls["id"],
+        "category": "Serviceability Limit State",
+        "code_clause": st_sls["clause"],
+        "substituted_values": f"delta_SLS={solved['sls_disp_mm']} mm <= {span_or_h_mm:.0f}/300 = {drift_limit_mm} mm",
+        "design_effect_ed": solved["sls_disp_mm"],
+        "design_resistance_rd": drift_limit_mm,
+        "unit": "mm",
+    })
     steps.append(st_sls)
     return steps, failing_targets
+
+
+def render_calculation_sheet_markdown(calc_report: dict[str, Any]) -> str:
+    """Render an auditable Eurocode Calculation Sheet in Markdown (100% SI Metric)."""
+    lines = [
+        f"# Eurocode Calculation Sheet — {calc_report.get('title', 'Structural Design')}",
+        f"**Overall Status:** {calc_report.get('status', 'PASS')} | **Max Utilization:** {calc_report.get('max_utilization', 0.0)}",
+        "",
+        "| Step | Category | Title | Code Clause | Equation | Result / Limit | Util | Status |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for st in calc_report.get("steps", []):
+        lines.append(
+            f"| {st.get('step_id', st.get('id', ''))} | {st.get('category', st.get('subsystem', ''))} | "
+            f"{st.get('title', '')} | {st.get('code_clause', st.get('clause', ''))} | "
+            f"`{st.get('equation', '')}` | {st.get('result_si', '')} / {st.get('limit_si', '')} | "
+            f"{st.get('utilization', '')} | **{st.get('status', '')}** |"
+        )
+    return "\n".join(lines)
+
+
+def render_calculation_sheet_html(calc_report: dict[str, Any]) -> str:
+    """Render a clean HTML Eurocode Calculation Sheet snippet."""
+    rows = []
+    for st in calc_report.get("steps", []):
+        rows.append(
+            f"<tr><td><strong>{st.get('step_id', st.get('id', ''))}</strong></td>"
+            f"<td>{st.get('category', st.get('subsystem', ''))}</td>"
+            f"<td>{st.get('title', '')}</td>"
+            f"<td><code>{st.get('equation', '')}</code><br/><small>{st.get('code_clause', st.get('clause', ''))}</small></td>"
+            f"<td>{st.get('result_si', '')} / {st.get('limit_si', '')}</td>"
+            f"<td>{st.get('utilization', '')}</td>"
+            f"<td><strong>{st.get('status', '')}</strong></td></tr>"
+        )
+    return (
+        "<table class='calc-sheet-table'><thead><tr>"
+        "<th>Step</th><th>Category</th><th>Check</th><th>Equation &amp; Clause</th>"
+        "<th>Effect / Limit</th><th>Util</th><th>Status</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    )
 
 
 def run_graph_analysis_and_checks(
@@ -808,7 +918,8 @@ def run_graph_analysis_and_checks(
     auto_repair: bool = True,
 ) -> dict[str, Any]:
     """Solve any StructuralGraph in 3D OpenSeesPy, run Eurocode checks, and auto-upsize if needed."""
-    g_model = graph if isinstance(graph, StructuralGraph) else StructuralGraph.model_validate(graph)
+    raw_model = graph if isinstance(graph, StructuralGraph) else StructuralGraph.model_validate(graph)
+    g_model = normalize_and_validate_graph(raw_model)
     repair_actions: list[str] = []
 
     solved = _solve_graph_opensees_3d(g_model)
@@ -837,7 +948,7 @@ def run_graph_analysis_and_checks(
     overall_status = "PASS" if all(s["status"] == "PASS" for s in steps) else "FAIL"
     max_util = max((s["utilization"] for s in steps), default=0.0)
 
-    return {
+    report = {
         "status": overall_status,
         "title": g_model.title,
         "typology": g_model.typology,
@@ -855,3 +966,6 @@ def run_graph_analysis_and_checks(
             "Kenya National Building Code 2024",
         ],
     }
+    report["calc_sheet_markdown"] = render_calculation_sheet_markdown(report)
+    report["calc_sheet_html"] = render_calculation_sheet_html(report)
+    return report

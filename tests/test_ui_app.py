@@ -396,6 +396,33 @@ def test_ui_calc_run_endpoint_returns_step_by_step_eurocode_sheet() -> None:
     assert not re.search(r"\bACI\b", json.dumps(data), re.IGNORECASE)
 
 
+def test_ui_cold_and_warm_calc_and_synthesize_flows() -> None:
+    html = client.get("/").text
+    assert "formatApiError" in html
+
+    for brief in (
+        "Design a small road bridge to cross a 3 m-wide stream in Rongo for local road traffic",
+        "Design an elevated water tank tower for a 10-person bungalow in Thome, Nairobi",
+    ):
+        cold_calc = client.post("/api/calc/run", json={"brief": brief})
+        assert cold_calc.status_code == 200, cold_calc.text
+        assert cold_calc.json()["status"] in {"PASS", "FAIL"}
+
+        ws_id = f"pytest_cold_{uuid.uuid4().hex[:6]}" if "uuid" in globals() else f"pytest_cold_{abs(hash(brief)) % 100000}"
+        cold_synth = client.post("/api/design/synthesize-and-run", json={"brief": brief, "workspace_id": ws_id})
+        try:
+            assert cold_synth.status_code == 200, cold_synth.text
+            sdata = cold_synth.json()
+            assert sdata["design_basis"] is not None
+            assert sdata["calc"]["status"] == "PASS"
+            assert sdata["calc"]["analysis"]["backend"] == "openseespy_3d"
+            assert sdata["scene_3d"]["prim_count"] >= 8
+        finally:
+            ws_dir = WORKSPACES_ROOT / ws_id
+            if ws_dir.exists():
+                shutil.rmtree(ws_dir, ignore_errors=True)
+
+
 def test_ui_eurocode_corpus_status_index_and_inquire_endpoints(tmp_path: Path, monkeypatch) -> None:
     import engine.eurocode_rag as rag
 

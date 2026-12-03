@@ -12,7 +12,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from engine.calc_engine import run_eurocode_calculations
+from engine.calc_engine import (
+    generate_en1990_combinations,
+    run_eurocode_calculations,
+    run_graph_analysis_and_checks,
+)
 from engine.llm_provider import (
     DEFAULT_LLM_TIMEOUT_S,
     DEFAULT_TEST_TIMEOUT_S,
@@ -125,3 +129,43 @@ def test_calc_engine_uses_openseespy_when_available() -> None:
     assert res["analysis"]["openseespy_installed"] is True
     assert res["analysis"]["nodal_displacements_mm"]["top_lateral_mm"] == 8.5
     assert res["analysis"]["base_reactions_si"]["axial_Ry_kn"] == 95.0
+
+
+def test_en1990_combinations_planar_frame_member_loads_and_calc_sheet() -> None:
+    combos = generate_en1990_combinations()
+    assert {"ULS_GRAVITY", "ULS_6_10a", "ULS_6_10b", "ULS_WIND_FULL", "ULS_WIND_UPLIFT", "SLS_CHAR", "SLS_FREQ"}.issubset(combos.keys())
+
+    # Planar XZ portal frame with integer IDs, member uniform load, and surface load
+    planar_graph = {
+        "title": "Planar Portal Frame",
+        "typology": "portal_frame",
+        "nodes": [
+            {"id": 1, "x_mm": 0, "y_mm": 0, "z_mm": 0, "restraint": "fixed"},
+            {"id": 2, "x_mm": 6000, "y_mm": 0, "z_mm": 0, "restraint": "fixed"},
+            {"id": 3, "x_mm": 0, "y_mm": 0, "z_mm": 4000, "restraint": "free"},
+            {"id": 4, "x_mm": 6000, "y_mm": 0, "z_mm": 4000, "restraint": "free"},
+        ],
+        "members": [
+            {"id": 10, "group": "COL", "start_node": 1, "end_node": 3, "material": "S275", "section_type": "i_section", "width_mm": 200, "depth_mm": 200, "role": "column"},
+            {"id": 11, "group": "COL", "start_node": 2, "end_node": 4, "material": "S275", "section_type": "i_section", "width_mm": 200, "depth_mm": 200, "role": "column"},
+            {"id": 12, "group": "BEAM", "start_node": 3, "end_node": 4, "material": "S275", "section_type": "i_section", "width_mm": 180, "depth_mm": 300, "role": "beam"},
+        ],
+        "supports": [
+            {"id": 100, "node_id": 1, "foundation_type": "pad_footing", "width_mm": 1200, "length_mm": 1200, "depth_mm": 400, "q_allow_kpa": 150},
+            {"id": 101, "node_id": 2, "foundation_type": "pad_footing", "width_mm": 1200, "length_mm": 1200, "depth_mm": 400, "q_allow_kpa": 150},
+        ],
+        "loads": [
+            {"id": 200, "load_case": "Q_k", "target_type": "member", "target_id": 12, "qz_kn_m": -10.0, "description": "Uniform roof load"},
+        ],
+    }
+
+    report = run_graph_analysis_and_checks(planar_graph, auto_repair=True)
+    assert report["status"] == "PASS"
+    assert report["analysis"]["backend"] == "openseespy_3d"
+    assert len(report["analysis"]["combinations"]) == 7
+    assert report["analysis"]["member_forces"]["12"]["M_knm"] > 0
+    for st in report["steps"]:
+        for key in ("step_id", "category", "code_clause", "substituted_values", "design_effect_ed", "design_resistance_rd", "unit"):
+            assert key in st
+    assert "Eurocode Calculation Sheet" in report["calc_sheet_markdown"]
+    assert "<table class='calc-sheet-table'>" in report["calc_sheet_html"]

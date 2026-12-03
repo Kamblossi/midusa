@@ -138,13 +138,22 @@ class LLMTestRequest(BaseModel):
 class CalcRunRequest(BaseModel):
     design_basis: dict[str, Any] | None = None
     si_parameters: dict[str, Any] | list[dict[str, Any]] | None = None
+    answers: dict[str, Any] = Field(default_factory=dict)
+    structural_graph: dict[str, Any] | None = None
     brief: str = ""
     typology: str | None = None
+    provider: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    base_url: str | None = None
 
 
 class SynthesizeAndRunRequest(BaseModel):
     brief: str = ""
     design_basis: dict[str, Any] | None = None
+    si_parameters: dict[str, Any] | list[dict[str, Any]] | None = None
+    answers: dict[str, Any] = Field(default_factory=dict)
+    structural_graph: dict[str, Any] | None = None
     provider: str | None = None
     model: str | None = None
     api_key: str | None = None
@@ -307,8 +316,26 @@ def api_llm_test(req: LLMTestRequest) -> dict[str, Any]:
 
 @app.post("/api/calc/run")
 def api_calc_run(req: CalcRunRequest) -> dict[str, Any]:
+    design_basis = req.design_basis
+    if design_basis is None and req.brief.strip():
+        inq = run_eurocode_inquiry(
+            brief=req.brief,
+            answers=req.answers,
+            provider=req.provider,
+            model=req.model,
+            api_key=req.api_key,
+            base_url=req.base_url,
+        )
+        design_basis = inq.get("design_basis")
+
+    if req.structural_graph is not None:
+        return run_graph_analysis_and_checks(
+            req.structural_graph,
+            design_basis=design_basis,
+            auto_repair=True,
+        )
     return run_eurocode_calculations(
-        design_basis=req.design_basis,
+        design_basis=design_basis,
         si_parameters=req.si_parameters,
         brief=req.brief,
         typology=req.typology,
@@ -327,17 +354,40 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
     ws_dir = (WORKSPACES_ROOT / workspace_id).resolve()
     ws_dir.mkdir(parents=True, exist_ok=True)
 
-    synth = synthesize_structural_graph(
-        brief=req.brief,
-        design_basis=req.design_basis,
-        provider=req.provider,
-        model=req.model,
-        api_key=req.api_key,
-        base_url=req.base_url,
-    )
+    design_basis = req.design_basis
+    if design_basis is None and req.brief.strip():
+        inq = run_eurocode_inquiry(
+            brief=req.brief,
+            answers=req.answers,
+            provider=req.provider,
+            model=req.model,
+            api_key=req.api_key,
+            base_url=req.base_url,
+        )
+        design_basis = inq.get("design_basis")
+
+    if req.structural_graph is not None:
+        synth = {
+            "graph": req.structural_graph,
+            "mode": "user_graph",
+            "provider": req.provider or "local",
+            "model": req.model or "graph",
+            "fallback_reason": None,
+        }
+    else:
+        synth = synthesize_structural_graph(
+            brief=req.brief,
+            design_basis=design_basis,
+            answers=req.answers,
+            si_parameters=req.si_parameters,
+            provider=req.provider,
+            model=req.model,
+            api_key=req.api_key,
+            base_url=req.base_url,
+        )
     calc = run_graph_analysis_and_checks(
         synth["graph"],
-        design_basis=req.design_basis,
+        design_basis=design_basis,
         auto_repair=True,
     )
     cad = generate_cad_from_graph(calc["repaired_graph"], calc, ws_dir)
@@ -354,6 +404,7 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
         "provider": synth["provider"],
         "model": synth["model"],
         "fallback_reason": synth["fallback_reason"],
+        "design_basis": design_basis,
         "graph": calc["repaired_graph"],
         "calc": calc,
         "scene_3d": cad["scene_3d"],

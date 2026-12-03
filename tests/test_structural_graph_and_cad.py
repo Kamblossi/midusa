@@ -48,12 +48,15 @@ def test_water_tank_tower_thome_nairobi_full_pipeline(tmp_path: Path) -> None:
     assert calc["status"] == "PASS"
     assert calc["analysis"]["backend"] == "openseespy_3d"
     assert calc["analysis"]["openseespy_installed"] is True
-    assert set(calc["analysis"]["combinations"].keys()) == {
+    assert {
         "ULS_GRAVITY",
+        "ULS_6_10a",
+        "ULS_6_10b",
         "ULS_WIND_FULL",
         "ULS_WIND_UPLIFT",
         "SLS_CHAR",
-    }
+        "SLS_FREQ",
+    }.issubset(calc["analysis"]["combinations"].keys())
     assert len(calc["steps"]) >= 3
     assert not re.search(r"\bACI\b", json.dumps(calc), re.IGNORECASE)
 
@@ -153,3 +156,33 @@ def test_rongo_3m_stream_bridge_dynamic_si_and_graph_pipeline(tmp_path: Path) ->
     cad = generate_cad_from_graph(calc["repaired_graph"], calc, tmp_path / "rongo_bridge")
     assert Path(cad["dxf_path"]).is_file()
     assert Path(cad["png_2d_path"]).is_file()
+
+
+def test_surface_load_transfer_and_zero_length_member_filtering() -> None:
+    from engine.structural_graph import normalize_and_validate_graph
+
+    raw = StructuralGraph.model_validate(
+        {
+            "title": "Surface Load Bridge Deck",
+            "nodes": [
+                {"id": 1, "x_mm": 0, "y_mm": 0, "z_mm": 0, "restraint": "pinned"},
+                {"id": 2, "x_mm": 3000, "y_mm": 0, "z_mm": 0, "restraint": "roller"},
+                {"id": 3, "x_mm": 3000, "y_mm": 4500, "z_mm": 0, "restraint": "roller"},
+                {"id": 4, "x_mm": 0, "y_mm": 4500, "z_mm": 0, "restraint": "pinned"},
+            ],
+            "members": [
+                {"id": 10, "start_node": 1, "end_node": 2, "role": "girder"},
+                {"id": 11, "start_node": 1, "end_node": 1, "role": "beam"},  # zero-length -> filtered
+            ],
+            "surfaces": [
+                {"id": "DECK", "role": "bridge_deck", "node_ids": [1, 2, 3, 4], "thickness_mm": 200},
+            ],
+            "loads": [
+                {"id": "L1", "load_case": "Q_k", "target_type": "surface", "target_id": "DECK", "pressure_kpa": 5.0},
+            ],
+        }
+    )
+    norm = normalize_and_validate_graph(raw)
+    assert len(norm.members) == 1
+    assert len(norm.supports) == 4
+    assert all(ld.target_type == "node" and ld.fz_kn < 0 for ld in norm.loads)

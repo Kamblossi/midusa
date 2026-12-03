@@ -4,49 +4,91 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 from engine.llm_provider import call_llm_json
 
 
+def _coerce_str(v: Any) -> str:
+    if v is None:
+        return ""
+    return str(v).strip()
+
+
+def _coerce_str_list(v: Any) -> list[str]:
+    if not isinstance(v, list):
+        return []
+    return [str(x).strip() for x in v if x is not None and str(x).strip()]
+
+
+def _norm_restraint(v: Any) -> str:
+    s = str(v or "free").strip().lower()
+    return s if s in {"fixed", "pinned", "roller", "free"} else "free"
+
+
+def _norm_section(v: Any) -> str:
+    s = str(v or "rhs").strip().lower().replace("-", "_").replace(" ", "_")
+    if s in {"i", "i_beam", "h_section", "ub", "uc", "ipe", "hea"}:
+        return "i_section"
+    if s in {"hss", "box", "shs"}:
+        return "rhs"
+    if s in {"pipe", "tube"}:
+        return "chs"
+    if s in {"rectangular", "square"}:
+        return "rect"
+    if s in {"circular", "round"}:
+        return "circ"
+    return s if s in {"rect", "circ", "chs", "rhs", "i_section"} else "rhs"
+
+
+def _norm_role(v: Any) -> str:
+    s = str(v or "beam").strip().lower().replace("-", "_").replace(" ", "_")
+    return s if s in {"column", "beam", "bracing", "girder", "chord", "slab_strip", "container_frame", "pole"} else "beam"
+
+
+def _norm_surface_role(v: Any) -> str:
+    s = str(v or "slab").strip().lower().replace("-", "_").replace(" ", "_")
+    if s in {"bridge_deck", "roof_deck"}:
+        return "deck"
+    return s if s in {"slab", "deck", "tank_vessel", "footpath", "wall", "membrane"} else "slab"
+
+
+StrId = Annotated[str, BeforeValidator(_coerce_str)]
+StrIdList = Annotated[list[str], BeforeValidator(_coerce_str_list)]
+
+
 class StructuralNode(BaseModel):
-    id: str
+    id: StrId
     x_mm: float
     y_mm: float
     z_mm: float
-    restraint: Literal["fixed", "pinned", "roller", "free"] = "free"
+    restraint: Annotated[Literal["fixed", "pinned", "roller", "free"], BeforeValidator(_norm_restraint)] = "free"
     label: str = ""
 
 
 class StructuralMember(BaseModel):
-    id: str
+    id: StrId
     group: str = "G1"
-    start_node: str
-    end_node: str
+    start_node: StrId
+    end_node: StrId
     material: str = "S275"
-    section_type: Literal["rect", "circ", "chs", "rhs", "i_section"] = "rhs"
+    section_type: Annotated[Literal["rect", "circ", "chs", "rhs", "i_section"], BeforeValidator(_norm_section)] = "rhs"
     width_mm: float = 150.0
     depth_mm: float = 150.0
     wall_thick_mm: float = 6.0
     release: Literal["rigid", "pinned_ends", "tension_only"] = "rigid"
-    role: Literal[
-        "column",
-        "beam",
-        "bracing",
-        "girder",
-        "chord",
-        "slab_strip",
-        "container_frame",
-        "pole",
+    role: Annotated[
+        Literal["column", "beam", "bracing", "girder", "chord", "slab_strip", "container_frame", "pole"],
+        BeforeValidator(_norm_role),
     ] = "beam"
 
 
 class StructuralSurface(BaseModel):
-    id: str
-    role: Literal["slab", "deck", "tank_vessel", "footpath", "wall", "membrane"] = "slab"
-    node_ids: list[str] = Field(default_factory=list)
+    id: StrId
+    role: Annotated[Literal["slab", "deck", "tank_vessel", "footpath", "wall", "membrane"], BeforeValidator(_norm_surface_role)] = "slab"
+    node_ids: StrIdList = Field(default_factory=list)
     thickness_mm: float = 150.0
     height_mm: float = 0.0
     diameter_mm: float = 0.0
@@ -55,8 +97,8 @@ class StructuralSurface(BaseModel):
 
 
 class StructuralSupport(BaseModel):
-    id: str
-    node_id: str
+    id: StrId
+    node_id: StrId
     foundation_type: Literal["pad_footing", "strip_footing", "raft", "anchor"] = "pad_footing"
     width_mm: float = 1200.0
     length_mm: float = 1200.0
@@ -65,10 +107,10 @@ class StructuralSupport(BaseModel):
 
 
 class StructuralLoad(BaseModel):
-    id: str
+    id: StrId
     load_case: Literal["G_k", "Q_k", "W_k", "E_k"] = "G_k"
     target_type: Literal["node", "member", "surface"] = "node"
-    target_id: str
+    target_id: StrId
     fx_kn: float = 0.0
     fy_kn: float = 0.0
     fz_kn: float = 0.0
@@ -467,21 +509,104 @@ def _synthesize_fallback_graph(brief: str, design_basis: dict[str, Any] | None) 
     return _build_container_or_frame_graph(brief, params, is_container=False)
 
 
+def normalize_and_validate_graph(graph: StructuralGraph) -> StructuralGraph:
+    """Validate geometry, filter zero-length members, transfer surface loads, and ensure 3D stability."""
+    node_map = {n.id: n for n in graph.nodes}
+
+    # 1. Filter invalid / zero-length members
+    valid_members: list[StructuralMember] = []
+    for m in graph.members:
+        if m.start_node == m.end_node:
+            continue
+        n1, n2 = node_map.get(m.start_node), node_map.get(m.end_node)
+        if not n1 or not n2:
+            continue
+        length = math.dist((n1.x_mm, n1.y_mm, n1.z_mm), (n2.x_mm, n2.y_mm, n2.z_mm))
+        if length < 1.0:
+            continue
+        m.width_mm = max(20.0, float(m.width_mm))
+        m.depth_mm = max(20.0, float(m.depth_mm))
+        valid_members.append(m)
+    graph.members = valid_members
+
+    # 2. Ensure at least one restrained support exists
+    restrained = [n for n in graph.nodes if n.restraint != "free"]
+    if not restrained and graph.nodes:
+        min_z = min(n.z_mm for n in graph.nodes)
+        for n in graph.nodes:
+            if abs(n.z_mm - min_z) < 10.0:
+                n.restraint = "fixed"
+    sup_nodes = {s.node_id for s in graph.supports}
+    for n in graph.nodes:
+        if n.restraint != "free" and n.id not in sup_nodes:
+            graph.supports.append(
+                StructuralSupport(id=f"SUP_{n.id}", node_id=n.id, foundation_type="pad_footing")
+            )
+
+    # 3. Transfer surface pressure loads to supporting nodes in SI units (kN)
+    surf_map = {s.id: s for s in graph.surfaces}
+    expanded_loads: list[StructuralLoad] = []
+    for ld in graph.loads:
+        if ld.target_type == "surface" and ld.target_id in surf_map and abs(ld.pressure_kpa) > 1e-6:
+            surf = surf_map[ld.target_id]
+            pts = [node_map[nid] for nid in surf.node_ids if nid in node_map]
+            if pts:
+                xs = [p.x_mm / 1000.0 for p in pts]
+                ys = [p.y_mm / 1000.0 for p in pts]
+                area_m2 = max(0.5, (max(xs) - min(xs)) * (max(ys) - min(ys)))
+                if surf.role == "tank_vessel" and surf.diameter_mm > 0:
+                    area_m2 = math.pi * ((surf.diameter_mm / 2000.0) ** 2)
+                total_fz_kn = -abs(ld.pressure_kpa) * area_m2
+                per_node_fz = round(total_fz_kn / len(pts), 3)
+                for idx, p in enumerate(pts, start=1):
+                    expanded_loads.append(
+                        StructuralLoad(
+                            id=f"{ld.id}_N{idx}",
+                            load_case=ld.load_case,
+                            target_type="node",
+                            target_id=p.id,
+                            fz_kn=per_node_fz,
+                            description=ld.description or f"Transferred from surface {surf.id} ({ld.pressure_kpa} kPa)",
+                        )
+                    )
+                continue
+        expanded_loads.append(ld)
+    graph.loads = expanded_loads
+    return graph
+
+
 def synthesize_structural_graph(
     brief: str,
     design_basis: dict[str, Any] | None = None,
     *,
+    answers: dict[str, Any] | None = None,
+    si_parameters: dict[str, Any] | list[dict[str, Any]] | None = None,
     provider: str | None = None,
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
     http_post: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
 ) -> dict[str, Any]:
-    """Synthesize a universal SI-metric StructuralGraph from any brief + Design Basis."""
+    """Synthesize a universal SI-metric StructuralGraph from any brief + Design Basis / answers / SI params."""
     clean_brief = (brief or "").strip()
+    merged_basis = dict(design_basis or {})
+    if answers or si_parameters:
+        existing = _extract_param_map(merged_basis)
+        if isinstance(si_parameters, dict):
+            existing.update(si_parameters)
+        elif isinstance(si_parameters, list):
+            for p in si_parameters:
+                if isinstance(p, dict) and p.get("key"):
+                    existing[str(p["key"])] = p.get("value")
+        if isinstance(answers, dict):
+            for k, v in answers.items():
+                if v not in (None, ""):
+                    existing[k] = v
+        merged_basis["si_parameters"] = [{"key": k, "value": v} for k, v in existing.items()]
+
     user_prompt = (
         f"USER BRIEF:\n{clean_brief or 'Structural design'}\n\n"
-        f"CONFIRMED DESIGN BASIS (SI METRIC):\n{json.dumps(design_basis or {}, ensure_ascii=False, indent=2)[:2800]}\n"
+        f"CONFIRMED DESIGN BASIS (SI METRIC):\n{json.dumps(merged_basis, ensure_ascii=False, indent=2)[:2800]}\n"
     )
     llm_res = call_llm_json(
         GRAPH_SYSTEM_PROMPT,
@@ -495,7 +620,7 @@ def synthesize_structural_graph(
 
     if llm_res["ok"] and isinstance(llm_res.get("data"), dict):
         try:
-            graph = StructuralGraph.model_validate(llm_res["data"])
+            graph = normalize_and_validate_graph(StructuralGraph.model_validate(llm_res["data"]))
             if graph.nodes and graph.members and graph.supports:
                 return {
                     "graph": graph.model_dump(),
@@ -507,7 +632,7 @@ def synthesize_structural_graph(
         except Exception as exc:
             llm_res["error"] = f"LLM StructuralGraph validation failed ({exc}); using deterministic graph synthesizer."
 
-    fallback_graph = _synthesize_fallback_graph(clean_brief, design_basis)
+    fallback_graph = normalize_and_validate_graph(_synthesize_fallback_graph(clean_brief, merged_basis))
     return {
         "graph": fallback_graph.model_dump(),
         "mode": "deterministic_fallback",
