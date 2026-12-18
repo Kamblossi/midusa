@@ -443,10 +443,10 @@
       </div>
       <div class="pane-scroll">
         <div class="card">
-          <div class="card-title">Rough Sketch / Engineering Brief (IR)</div>
-          <textarea id="ir-brief" placeholder="e.g. Column 300x300mm, height 3.2m, 4xT16, R10@200, f'c 30 MPa"></textarea>
+          <div class="card-title">Engineering Brief &amp; Optional Sketch</div>
+          <textarea id="ir-brief" placeholder="e.g. 6-storey RC apartment building (3x2 bays, C30/37, pile foundation) OR 4000 x 2100 mm sliding steel gate OR stacked 20 ft container house"></textarea>
           <div>
-            <label for="sketch-image-input">Optional Sketch Image (PNG / JPG / WebP)</label>
+            <label for="sketch-image-input">Optional Sketch Image (PNG / JPG / WebP &rarr; Ask Midusa)</label>
             <input id="sketch-image-input" type="file" accept="image/*" />
           </div>
           <div id="sketch-preview-wrap" style="display:none; flex-direction:column; gap:6px; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; padding:6px;">
@@ -459,13 +459,6 @@
           <div class="btn-row">
             <button id="btn-inquire-eurocode" class="primary">Ask Midusa</button>
           </div>
-          <div id="ir-gate" style="display:none; flex-direction:column; gap:6px; border-top:1px solid var(--border); padding-top:8px;">
-            <div id="ir-resolved-banner" class="log-line" style="display:none; color:var(--ink); background:var(--bg-muted); border:1px solid var(--border-strong); border-radius:6px; padding:6px 8px; font-weight:500;"></div>
-            <div id="ir-image-badge" class="log-line" style="display:none; color:var(--ink); font-weight:500;"></div>
-            <div id="ir-summary" class="log-line"></div>
-            <div id="ir-missing-fields" style="display:flex; flex-direction:column; gap:5px;"></div>
-            <button id="btn-compile-ir" class="btn-sm">Apply Confirmed Values &rarr; Params</button>
-          </div>
         </div>
 
         <div id="eurocode-inquiry-card" class="card">
@@ -475,7 +468,7 @@
           </div>
           <div id="inquiry-progress-banner" class="log-line" style="display:none; color:var(--ink); background:var(--bg-muted); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:500;"></div>
           <div id="inquiry-empty" class="log-line">
-            Describe any structure in the brief (e.g. "design a water tank tower for our six-person house in Isinya") and click <strong>Ask Midusa</strong>.
+            Describe any structure in plain SI terms (e.g. multi-storey frame, stream bridge, pop-up gazebo canopy, stacked container house, or sliding steel gate) and click <strong>Ask Midusa</strong>.
           </div>
           <div id="inquiry-body" style="display:none; flex-direction:column; gap:8px;">
             <div id="inquiry-fallback-alert" class="log-line" style="display:none; color:var(--ink); background:var(--bg-muted); border:1px solid var(--border-strong); border-radius:6px; padding:6px 8px;"></div>
@@ -484,8 +477,9 @@
             <div id="inquiry-questions" style="display:flex; flex-direction:column; gap:6px;"></div>
             <div class="btn-row">
               <button id="btn-accept-si-defaults" class="ghost btn-sm" type="button" title="Fill all open Eurocode inquiry questions with their suggested SI metric defaults.">Accept SI Defaults</button>
-              <button id="btn-reinquire" class="btn-sm" type="button" title="Re-run Eurocode synthesis using your latest answers while preserving your question list.">Update Design Basis</button>
-              <button id="btn-synth-and-run" class="primary btn-sm" type="button" title="Runs the full pipeline: 3D StructuralGraph synthesis, OpenSeesPy 3D analysis, Eurocode checks & auto-repair, 2D DXF/PNG + 3D CAD, .IFC export, and A4 PDF calculation report.">Generate Design, Calculations &amp; CAD</button>
+              <button id="btn-reinquire" class="btn-sm" type="button" title="Update Design Basis using your latest answers while locking existing questions.">Update Design Basis</button>
+              <button id="btn-refresh-questions" class="ghost btn-sm" type="button" title="Re-generate inquiry questions from the current brief and uploaded sketch.">Refresh Questions</button>
+              <button id="btn-synth-and-run" class="primary btn-sm" type="button" title="Runs the full pipeline: 3D StructuralGraph synthesis (allow_fallback=False), OpenSeesPy 3D analysis, Eurocode checks & auto-repair, 2D DXF/PNG + 3D CAD, IFC4X3 export, and A4 PDF calculation report.">Generate Design, Calculations &amp; CAD</button>
             </div>
             <div id="inquiry-next-steps" style="display:flex; flex-direction:column; gap:3px;"></div>
             <div id="inquiry-si-params" style="display:flex; flex-direction:column; gap:4px;"></div>
@@ -509,7 +503,8 @@
       <div class="studio-status-bar">
         <div class="toolbar-group">
           <strong style="font-size:12px; letter-spacing:0.04em; color:#ffffff;">MIDUSA CAD STUDIO</strong>
-          <span id="studio-recipe" class="pill">archetype: dynamic</span>
+          <span id="studio-recipe" class="pill">graph: ready</span>
+          <span id="studio-ifc-badge" class="pill">IFC4X3</span>
           <span id="studio-ws" class="pill">workspace: —</span>
           <span id="studio-ckpt" class="pill">ckpt: —</span>
           <span id="studio-status" class="pill">READY</span>
@@ -549,7 +544,7 @@
           <div id="three-container"></div>
           <div class="hud-top">Z-Up · mm · Click prim to inspect</div>
           <div id="selection-hud" class="hud-badge">
-            No prim selected. Build a recipe to inspect 3D B-Rep solids and rebar cages.
+            No prim selected. Generate a StructuralGraph to inspect 3D members, shells, and connections.
           </div>
         </div>
 
@@ -570,31 +565,61 @@
             </div>
           </div>
           <div id="sheet-canvas" class="sheet-canvas">
-            <span id="sheet-empty" class="log-line">Run "Build &amp; Self-Repair" to view Plan / Elevation / BBS sheet.</span>
+            <span id="sheet-empty" class="log-line">Click "Generate Design, Calculations &amp; CAD" to view Plan / Elevation / Section / Schedule sheet.</span>
             <img id="sheet-img" alt="2D Engineering Sheet" style="display:none;" />
           </div>
         </div>
       </div>
     </section>
 
-    <!-- RIGHT PANE: Checkpoints, 31-Rule Inspector, BBS & Takeoff -->
+    <!-- RIGHT PANE: Provenance, Fidelity Contract, Eurocode Checks & Schedules -->
     <section class="pane">
       <div class="pane-header">
-        <span>3. Provenance, Rules &amp; BBS</span>
-        <div style="display:flex; align-items:center; gap:6px;">
-          <a id="dl-model-ifc" class="btn-link btn-sm" href="#" download="model.ifc" style="display:none; text-transform:none; letter-spacing:0;" title="Download the ISO 16739-1:2024 (IFC4X3_ADD2) BIM &amp; Structural Analysis model.">.IFC</a>
-          <a id="dl-report-pdf" class="btn-link btn-sm primary" href="#" download="calculation_report.pdf" style="display:none; text-transform:none; letter-spacing:0;" title="Download the consulting-grade A4 Eurocode PDF Calculation Report.">Download PDF Calculation Report</a>
+        <span>3. Provenance, Fidelity &amp; Checks</span>
+        <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+          <a id="dl-report-pdf" class="btn-link btn-sm primary" href="#" download="calculation_report.pdf" style="display:none; text-transform:none; letter-spacing:0;" title="Download the consulting-grade A4 Eurocode PDF Report.">Download PDF Report</a>
+          <a id="dl-dxf-right" class="btn-link btn-sm" href="#" download style="display:none; text-transform:none; letter-spacing:0;" title="Download the layered 2D SI .DXF drawing.">Download .DXF</a>
+          <a id="dl-model-ifc" class="btn-link btn-sm" href="#" download="model.ifc" style="display:none; text-transform:none; letter-spacing:0;" title="Download the ISO 16739-1:2024 (IFC4X3_ADD2) BIM &amp; Structural Analysis model.">Download .IFC (IFC4X3)</a>
+          <button id="btn-popout-cad-right" class="btn-sm" type="button" style="text-transform:none; letter-spacing:0;">Pop-Out CAD Studio &#8599;</button>
           <span id="rule-summary-pill" class="pill">0 errors</span>
         </div>
       </div>
       <div class="pane-scroll">
+        <div id="synth-error-card" class="card" style="display:none; border-color:var(--border-strong); background:var(--bg-surface);">
+          <div class="card-title">
+            <span>Assembly Synthesis Diagnostic (Fallback Disabled)</span>
+            <span id="synth-error-stage-pill" class="pill warn">failed</span>
+          </div>
+          <div id="synth-error-summary" class="log-line" style="color:var(--ink); font-weight:500;"></div>
+          <ul id="synth-error-critics" style="margin:4px 0 6px 16px; padding:0; font-size:11px; color:var(--ink-secondary);"></ul>
+          <div class="btn-row">
+            <button id="btn-retry-assembly" class="primary btn-sm" type="button">Retry Assembly</button>
+          </div>
+        </div>
+
+        <div id="provenance-fidelity-card" class="card" style="display:none;">
+          <div class="card-title">
+            <span>Provenance &amp; Fidelity Contract Verification</span>
+            <span id="fidelity-status-pill" class="pill">pending</span>
+          </div>
+          <div id="provenance-pills" style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:4px;"></div>
+          <div style="max-height:170px; overflow:auto;">
+            <table>
+              <thead>
+                <tr><th>Constraint</th><th>Expected Bound</th><th>Actual Graph</th><th>Status</th></tr>
+              </thead>
+              <tbody id="fidelity-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
         <div id="calc-sheet-card" class="card">
           <div class="card-title">
             <span>Eurocode Calculation Sheet &amp; Frame Analysis (SI)</span>
             <span id="calc-status-pill" class="pill">idle</span>
           </div>
           <div id="calc-empty" class="log-line">
-            Synthesize a Design Basis and click <strong>Generate Design, Calculations &amp; CAD</strong> for step-by-step EN 1990–1998 checks, OpenSeesPy 3D analysis, 2D/3D CAD, .IFC model, and A4 PDF report.
+            Synthesize a Design Basis and click <strong>Generate Design, Calculations &amp; CAD</strong> for step-by-step EN 1990–1998 checks, OpenSeesPy 3D analysis, 2D/3D CAD, IFC4X3 model, and A4 PDF report.
           </div>
           <div id="calc-body" style="display:none; flex-direction:column; gap:8px;">
             <div id="calc-backend-note" class="log-line" style="color:var(--ink); background:var(--bg-muted); border:1px solid var(--border); border-radius:6px; padding:6px 8px;"></div>
@@ -609,6 +634,7 @@
             </div>
           </div>
         </div>
+
         <div id="applied-responses-card" class="card" style="display:none;">
           <div class="card-title">
             <span>Applied Question Responses</span>
@@ -617,10 +643,25 @@
           <div id="applied-responses-list" style="display:flex; flex-direction:column; gap:4px;"></div>
         </div>
 
+        <div id="primitives-provenance-card" class="card" style="display:none;">
+          <div class="card-title">
+            <span>3-Tier Primitives + IFC4X3_ADD2 + Uniclass 2015</span>
+            <span id="primitives-count-pill" class="pill">0 items</span>
+          </div>
+          <div style="max-height:190px; overflow:auto;">
+            <table>
+              <thead>
+                <tr><th>ID</th><th>Role</th><th>IFC4X3 Entity</th><th>Uniclass 2015</th><th>FEM Type</th></tr>
+              </thead>
+              <tbody id="primitives-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="card">
-          <div class="card-title">Checkpoint &amp; Self-Repair Timeline</div>
+          <div class="card-title">Assembly Repair Log &amp; Checkpoints</div>
           <div id="checkpoint-list" style="display:flex; flex-direction:column; gap:6px;">
-            <span class="log-line">No build executed yet.</span>
+            <span class="log-line">No assembly run executed yet.</span>
           </div>
         </div>
 
@@ -673,10 +714,11 @@
     import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
     const state = {
-      recipes: [],
-      activeRecipe: "rc_column",
+      graphTitle: "ready",
+      ifcFacilityType: "IFC4X3",
       params: {},
-      lastIR: null,
+      uploadedImagePath: null,
+      uploadedSketchNotes: "",
       briefDirty: false,
       workspaceId: null,
       activeCheckpoint: null,
@@ -695,20 +737,19 @@
     const STUDIO_STORAGE_KEY = "midusa_cad_studio_state_v1";
     const studioChannel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("midusa_cad_studio") : null;
 
-    function syncStudioStatusPills(recipeName, wsId, ckpt, statusText) {
-      if (recipeName) {
-        if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${recipeName}`;
-        $("studio-recipe").textContent = `recipe: ${recipeName}`;
+    function syncStudioStatusPills(graphTitle, wsId, ckpt, statusText, ifcEntity) {
+      if (graphTitle) {
+        state.graphTitle = graphTitle;
+        const shortT = String(graphTitle).length > 36 ? `${String(graphTitle).slice(0, 33)}...` : String(graphTitle);
+        $("studio-recipe").textContent = `graph: ${shortT}`;
       }
-      if ($("hdr-ws")) $("hdr-ws").textContent = `workspace: ${wsId || "—"}`;
+      if (ifcEntity) {
+        state.ifcFacilityType = ifcEntity;
+        if ($("studio-ifc-badge")) $("studio-ifc-badge").textContent = ifcEntity;
+      }
       $("studio-ws").textContent = `workspace: ${wsId || "—"}`;
-      if ($("hdr-ckpt")) $("hdr-ckpt").textContent = `ckpt: v${ckpt || "—"}`;
-      $("studio-ckpt").textContent = `ckpt: v${ckpt || "—"}`;
+      $("studio-ckpt").textContent = `ckpt: ${ckpt ? (String(ckpt).startsWith("v") ? ckpt : `v${ckpt}`) : "—"}`;
       const cls = `pill ${statusText === "PASS" ? "pass" : statusText === "READY" ? "" : "warn"}`;
-      if ($("hdr-status")) {
-        $("hdr-status").textContent = statusText || "READY";
-        $("hdr-status").className = cls;
-      }
       $("studio-status").textContent = statusText || "READY";
       $("studio-status").className = cls;
     }
@@ -718,7 +759,8 @@
       const snap = {
         type: "STATE_UPDATE",
         workspace_id: state.workspaceId,
-        recipe_name: state.activeRecipe,
+        graph_title: state.graphTitle,
+        ifc_facility_type: state.ifcFacilityType,
         active_checkpoint: state.activeCheckpoint,
         params: state.params,
         build_result: state.lastBuildResult,
@@ -734,14 +776,15 @@
 
     function applyStudioSnapshot(snap) {
       if (!snap || typeof snap !== "object") return;
-      if (snap.recipe_name) state.activeRecipe = snap.recipe_name;
+      if (snap.graph_title) state.graphTitle = snap.graph_title;
+      if (snap.ifc_facility_type) state.ifcFacilityType = snap.ifc_facility_type;
       if (snap.workspace_id) state.workspaceId = snap.workspace_id;
       if (snap.active_checkpoint !== undefined) state.activeCheckpoint = snap.active_checkpoint;
       if (snap.build_result) {
         state.lastBuildResult = snap.build_result;
         applyWorkspaceState(snap.build_result, snap.active_checkpoint ?? snap.build_result.restored_checkpoint, true);
       } else {
-        syncStudioStatusPills(state.activeRecipe, state.workspaceId, state.activeCheckpoint, "READY");
+        syncStudioStatusPills(state.graphTitle, state.workspaceId, state.activeCheckpoint, "READY", state.ifcFacilityType);
       }
     }
 
@@ -767,10 +810,12 @@
         setFullscreenCAD(false);
       }
     });
-    $("btn-popout-cad").addEventListener("click", () => {
+    const openPopoutStudio = () => {
       broadcastStudioState();
       window.open("/?mode=studio", "midusa_cad_studio", "width=1440,height=920");
-    });
+    };
+    $("btn-popout-cad").addEventListener("click", openPopoutStudio);
+    if ($("btn-popout-cad-right")) $("btn-popout-cad-right").addEventListener("click", openPopoutStudio);
 
     if (studioChannel) {
       studioChannel.onmessage = (ev) => {
@@ -991,7 +1036,8 @@
       resize3D();
       setCameraView("iso");
       applyLayerVisibility();
-      $("selection-hud").textContent = `Loaded ${data.prim_count} prims from ${data.usd_file}. Click any solid/bar to inspect.`;
+      $("selection-hud").textContent = `Loaded ${data.prim_count} prims from ${data.usd_file}. Click any element to inspect.`;
+      toast(`Loaded workspace graph: ${data.usd_file} (${data.prim_count} 3D prims)`);
     }
 
     // ---- UI Bindings ----
@@ -1295,189 +1341,60 @@
       });
     }
 
-    async function loadRecipes() {
-      // Legacy recipe presets retired in favor of dynamic Ask Midusa + StructuralGraph synthesis.
-    }
-
-    if ($("recipe-select")) $("recipe-select").addEventListener("change", (e) => {
-      state.activeRecipe = e.target.value;
-      state.briefDirty = false;
-      if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${state.activeRecipe}`;
-      const r = state.recipes.find((x) => x.name === state.activeRecipe);
-      if (r) renderParamInputs(r.params);
-      syncStudioStatusPills(state.activeRecipe, state.workspaceId, state.activeCheckpoint, $("studio-status").textContent);
-      broadcastStudioState();
-    });
-    if ($("btn-load-v1")) $("btn-load-v1").addEventListener("click", () => {
-      state.briefDirty = false;
-      const r = state.recipes.find((x) => x.name === state.activeRecipe);
-      if (r) { renderParamInputs(r.v1_params); broadcastStudioState(); toast(`Loaded ${r.name} v1 baseline`); }
-    });
-    if ($("btn-load-v2")) $("btn-load-v2").addEventListener("click", () => {
-      state.briefDirty = false;
-      const r = state.recipes.find((x) => x.name === state.activeRecipe);
-      if (r) { renderParamInputs(r.v2_params); broadcastStudioState(); toast(`Loaded ${r.name} v2 repaired`); }
-    });
-
-    // Track brief edits so Build & Self-Repair auto-parses if user didn't click Parse first
+    // Track brief edits
     $("ir-brief").addEventListener("input", () => { state.briefDirty = true; });
 
-    // Sketch Image Preview & Clear
-    $("sketch-image-input").addEventListener("change", (e) => {
+    // Sketch Image Upload -> Ask Midusa (no legacy recipes coupling)
+    $("sketch-image-input").addEventListener("change", async (e) => {
       state.briefDirty = true;
       const file = e.target.files && e.target.files[0];
       if (!file) {
+        state.uploadedImagePath = null;
+        state.uploadedSketchNotes = "";
         $("sketch-preview-wrap").style.display = "none";
         return;
       }
       const reader = new FileReader();
       reader.onload = () => {
         $("sketch-preview-img").src = reader.result;
-        $("sketch-preview-name").textContent = `${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+        $("sketch-preview-name").textContent = `${file.name} (${(file.size / 1024).toFixed(1)} KB · uploading...)`;
         $("sketch-preview-wrap").style.display = "flex";
       };
       reader.readAsDataURL(file);
+      try {
+        const fd = new FormData();
+        fd.append("image", file);
+        const upRes = await fetch("/api/agent/upload-sketch", { method: "POST", body: fd });
+        if (upRes.ok) {
+          const upData = await upRes.json();
+          state.uploadedImagePath = upData.image_path || null;
+          state.uploadedSketchNotes = upData.sketch_notes || "";
+          const dims = upData.width_px && upData.height_px ? ` (${upData.width_px}x${upData.height_px} px)` : "";
+          $("sketch-preview-name").textContent = `${file.name}${dims} -> Ready for Ask Midusa`;
+        } else {
+          $("sketch-preview-name").textContent = `${file.name} (preview only)`;
+        }
+      } catch (_) {
+        $("sketch-preview-name").textContent = `${file.name} (preview only)`;
+      }
     });
     $("btn-clear-image").addEventListener("click", () => {
       $("sketch-image-input").value = "";
       $("sketch-preview-img").src = "";
       $("sketch-preview-wrap").style.display = "none";
-    });
-
-    async function parseAndCompileBrief() {
-      const text = $("ir-brief").value.trim();
-      const file = $("sketch-image-input").files && $("sketch-image-input").files[0];
-      let res;
-      if (file) {
-        const fd = new FormData();
-        fd.append("text_or_notes", text);
-        fd.append("image", file);
-        res = await fetch("/api/parse-ir", { method: "POST", body: fd });
-      } else {
-        res = await fetch("/api/parse-ir", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text_or_notes: text, template_hint: null }),
-        });
-      }
-      const ir = await res.json();
-      if (!res.ok) {
-        throw new Error(ir.detail || "IR parsing failed");
-      }
-      state.lastIR = ir;
-      state.briefDirty = false;
-      $("ir-gate").style.display = "flex";
-      const imgBadge = $("ir-image-badge");
-      if (ir.source_image) {
-        const dims = ir.source_image.width_px && ir.source_image.height_px
-          ? `${ir.source_image.width_px}x${ir.source_image.height_px} px`
-          : "unknown px";
-        imgBadge.textContent = `Source Image: ${ir.source_image.mime_type} (${dims})`;
-        imgBadge.style.display = "block";
-      } else {
-        imgBadge.style.display = "none";
-      }
-      $("ir-summary").textContent =
-        `Template: ${ir.target_template || "UNKNOWN"} | Extracted: ${Object.keys(ir.explicit_dimensions_mm).length} | ` +
-        `Missing: ${ir.missing_params.length} | Ambiguities: ${ir.ambiguities.length}`;
-
-      const mf = $("ir-missing-fields");
-      mf.innerHTML = "";
-      (ir.ambiguities || []).forEach((a) => {
-        const div = document.createElement("div");
-        div.className = "log-line";
-        div.style.color = "var(--ink)";
-        div.style.fontWeight = "600";
-        div.textContent = `Ambiguity: ${a}`;
-        mf.appendChild(div);
-      });
-      (ir.missing_params || []).forEach((p) => {
-        const row = document.createElement("div");
-        row.className = "param-item";
-        row.appendChild(buildParamLabelRow(p));
-        const inp = document.createElement("input");
-        inp.dataset.irParam = p;
-        inp.type = "number";
-        inp.step = "any";
-        inp.placeholder = "Leave blank for default";
-        row.appendChild(inp);
-        mf.appendChild(row);
-      });
-
-      const banner = $("ir-resolved-banner");
-      if (ir.target_template) {
-        const cRes = await fetch("/api/compile-ir", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ir_payload: ir, confirmed_updates: {}, fill_defaults: true }),
-        });
-        const out = await cRes.json();
-        if (cRes.ok && out.target_template) {
-          state.activeRecipe = out.target_template;
-          $("recipe-select").value = out.target_template;
-          if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${out.target_template}`;
-          renderParamInputs(out.params);
-          const appliedPairs = [
-            ...Object.entries(ir.explicit_params || {}),
-            ...Object.entries(ir.explicit_dimensions_mm || {}),
-          ]
-            .map(([k, v]) => `${k}=${v}`)
-            .join(", ");
-          banner.textContent = `Resolved Recipe: ${out.target_template}${appliedPairs ? ` | Applied: ${appliedPairs}` : " (defaults loaded)"}`;
-          banner.style.display = "block";
-          syncStudioStatusPills(out.target_template, state.workspaceId, state.activeCheckpoint, $("studio-status").textContent);
-          broadcastStudioState();
-        }
-      } else {
-        banner.style.display = "none";
-      }
-      return ir;
-    }
-
-    // IR Parse & Compile
-    if ($("btn-parse-ir")) $("btn-parse-ir").addEventListener("click", async () => {
-      try {
-        const ir = await parseAndCompileBrief();
-        toast(
-          ir.target_template
-            ? `Switched to ${ir.target_template} (${ir.needs_confirmation ? "review/confirm missing params or build" : "ready"})`
-            : "Could not detect recipe from brief — select recipe manually"
-        );
-      } catch (err) {
-        toast(err.message);
-      }
-    });
-
-    $("btn-compile-ir").addEventListener("click", async () => {
-      if (!state.lastIR) return;
-      const updates = {};
-      document.querySelectorAll("[data-ir-param]").forEach((inp) => {
-        if (inp.value.trim() !== "") updates[inp.dataset.irParam] = Number(inp.value);
-      });
-      const res = await fetch("/api/compile-ir", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ir_payload: state.lastIR, confirmed_updates: updates, fill_defaults: true }),
-      });
-      const out = await res.json();
-      if (out.target_template) {
-        state.activeRecipe = out.target_template;
-        $("recipe-select").value = out.target_template;
-        if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${out.target_template}`;
-      }
-      state.briefDirty = false;
-      renderParamInputs(out.params);
-      toast(`Applied confirmed parameters to ${state.activeRecipe}`);
+      state.uploadedImagePath = null;
+      state.uploadedSketchNotes = "";
     });
 
     function applyWorkspaceState(data, activeCkpt, fromBroadcast = false) {
       if (data.workspace_id) state.workspaceId = data.workspace_id;
-      if (data.recipe_name) state.activeRecipe = data.recipe_name;
+      if (data.graph_title || data.recipe_name) state.graphTitle = data.graph_title || data.recipe_name;
+      if (data.ifc_facility_type) state.ifcFacilityType = data.ifc_facility_type;
       if (activeCkpt !== undefined) state.activeCheckpoint = activeCkpt;
       if (!fromBroadcast) state.lastBuildResult = data;
 
       const status = (data.rules && data.rules.status) || data.final_status || "PASS";
-      syncStudioStatusPills(state.activeRecipe, state.workspaceId, state.activeCheckpoint, status);
+      syncStudioStatusPills(state.graphTitle, state.workspaceId, state.activeCheckpoint, status, state.ifcFacilityType);
 
       if (data.params) renderParamInputs(data.params);
 
@@ -1490,10 +1407,12 @@
       const files = data.files || {};
       const setLink = (id, url) => {
         const el = $(id);
+        if (!el) return;
         if (url) { el.href = url; el.style.display = "inline-flex"; }
         else el.style.display = "none";
       };
       setLink("dl-dxf", files.dxf);
+      setLink("dl-dxf-right", files.dxf);
       setLink("dl-usd", files.usd);
       setLink("dl-dwg", files.dwg);
       setLink("dl-prov", files.provenance);
@@ -1601,40 +1520,6 @@
       });
     }
 
-    if ($("btn-build")) $("btn-build").addEventListener("click", async () => {
-      const btn = $("btn-build");
-      btn.disabled = true;
-      btn.textContent = "Building & Repairing...";
-      try {
-        const hasBrief = Boolean($("ir-brief").value.trim() || ($("sketch-image-input").files && $("sketch-image-input").files[0]));
-        if (state.briefDirty && hasBrief) {
-          await parseAndCompileBrief();
-        }
-        toast(`Building ${state.activeRecipe}...`);
-        const res = await fetch("/api/build", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            recipe_name: state.activeRecipe,
-            params: state.params,
-            max_retries: Number($("max-retries").value),
-            strict_warnings: $("strict-warnings").checked,
-            sketch_ir: state.lastIR,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Build failed");
-        applyWorkspaceState(data, data.restored_checkpoint);
-        renderCheckpoints(data);
-        broadcastStudioState();
-        toast(`Build ${data.final_status} (${data.attempts_used} repair step(s))`);
-      } catch (err) {
-        toast(err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "Build & Self-Repair";
-      }
-    });
 
     $("btn-export-dwg").addEventListener("click", async () => {
       if (!state.workspaceId) return;
@@ -1706,7 +1591,6 @@
     });
 
     loadCodeStatus();
-    loadRecipes();
 
     // ---- Phase 2: BYOK LLM Provider, Eurocode Corpus Indexer & Dynamic Inquiry ----
     const PROVIDER_DEFAULT_MODELS = {
@@ -1903,13 +1787,18 @@
       (data.questions || []).forEach((q) => {
         const card = document.createElement("div");
         card.className = "inquiry-q";
+        const opts = Array.isArray(q.options) ? q.options : [];
+        const rawUnit = String(q.unit || "").trim();
+        const inferredType = q.input_type || (rawUnit === "enum" || opts.length ? "choice" : "number");
+        const isNumber = inferredType === "number";
+        const badgeLabel = isNumber ? (rawUnit || "SI") : (inferredType === "boolean" ? "Yes/No" : inferredType === "multi_choice" ? "Multi" : inferredType === "text" ? "Text" : "Choice");
 
         const head = document.createElement("div");
         head.className = "inquiry-q-head";
         head.innerHTML = `
           <span>${q.question}</span>
           <span class="inquiry-q-meta">
-            <span class="unit-pill">${q.unit || "SI"}</span>
+            <span class="unit-pill">${badgeLabel}</span>
             <i class="info-icon" tabindex="0" aria-label="Eurocode rationale">&#9432;</i>
           </span>
         `;
@@ -1928,30 +1817,62 @@
 
         const inp = document.createElement("input");
         inp.dataset.inquiryQ = q.id;
-        inp.value = state.inquiry.answers[q.id] ?? (q.suggested_si_default ?? "");
-        inp.placeholder = q.suggested_si_default !== undefined ? `Suggested SI: ${q.suggested_si_default} ${q.unit || ""}` : "";
+        inp.type = isNumber ? "number" : "text";
+        if (isNumber) inp.step = "any";
+        const curVal = state.inquiry.answers[q.id] ?? (q.suggested_si_default ?? "");
+        inp.value = curVal;
+        inp.placeholder = q.suggested_si_default !== undefined
+          ? (isNumber ? `Suggested SI: ${q.suggested_si_default} ${rawUnit}`.trim() : `Default: ${q.suggested_si_default}`)
+          : "";
         const commitAnswer = (rawVal) => {
-          const raw = String(rawVal || "").trim();
-          state.inquiry.answers[q.id] = raw === "" ? "" : (!Number.isNaN(Number(raw)) && q.unit !== "enum" ? Number(raw) : raw);
+          const raw = String(rawVal ?? "").trim();
+          if (raw === "") {
+            state.inquiry.answers[q.id] = "";
+          } else if (isNumber && !Number.isNaN(Number(raw))) {
+            state.inquiry.answers[q.id] = Number(raw);
+          } else if (inferredType === "boolean" && (raw.toLowerCase() === "true" || raw.toLowerCase() === "false")) {
+            state.inquiry.answers[q.id] = raw.toLowerCase() === "true";
+          } else {
+            state.inquiry.answers[q.id] = raw;
+          }
           scheduleLiveInquiryFeedback();
         };
         inp.addEventListener("input", () => commitAnswer(inp.value));
         inp.addEventListener("change", () => commitAnswer(inp.value));
 
-        if (Array.isArray(q.options) && q.options.length) {
+        const chipOpts = inferredType === "boolean" && !opts.length ? ["Yes", "No"] : opts;
+        if (chipOpts.length) {
           const chips = document.createElement("div");
           chips.className = "inquiry-chip-row";
-          q.options.forEach((opt) => {
+          const selectedMulti = new Set(
+            String(curVal || "").split(",").map((x) => x.trim()).filter(Boolean)
+          );
+          chipOpts.forEach((opt) => {
             const cb = document.createElement("button");
             cb.type = "button";
             cb.className = "chip-btn";
             cb.textContent = opt;
-            if (String(inp.value) === String(opt)) cb.classList.add("active");
-            cb.addEventListener("click", () => {
-              inp.value = opt;
-              chips.querySelectorAll(".chip-btn").forEach((b) => b.classList.remove("active"));
+            if (inferredType === "multi_choice" ? selectedMulti.has(String(opt)) : String(inp.value) === String(opt)) {
               cb.classList.add("active");
-              commitAnswer(opt);
+            }
+            cb.addEventListener("click", () => {
+              if (inferredType === "multi_choice") {
+                if (selectedMulti.has(String(opt))) {
+                  selectedMulti.delete(String(opt));
+                  cb.classList.remove("active");
+                } else {
+                  selectedMulti.add(String(opt));
+                  cb.classList.add("active");
+                }
+                const joined = Array.from(selectedMulti).join(", ");
+                inp.value = joined;
+                commitAnswer(joined);
+              } else {
+                inp.value = opt;
+                chips.querySelectorAll(".chip-btn").forEach((b) => b.classList.remove("active"));
+                cb.classList.add("active");
+                commitAnswer(opt);
+              }
             });
             chips.appendChild(cb);
           });
@@ -2057,9 +1978,10 @@
           body: JSON.stringify({
             brief,
             answers: state.inquiry.answers,
-            existing_questions: state.inquiry.lastResult?.questions || null,
+            existing_questions: opts.refresh ? null : (state.inquiry.lastResult?.questions || null),
             refresh_questions: Boolean(opts.refresh),
             image_path: state.uploadedImagePath || null,
+            sketch_notes: state.uploadedSketchNotes || null,
             provider: cfg.provider,
             model: cfg.model || null,
             api_key: cfg.api_key || null,
@@ -2090,6 +2012,7 @@
         if (!quiet) {
           askBtn.disabled = false;
           updateBtn.disabled = false;
+          if ($("btn-refresh-questions")) $("btn-refresh-questions").disabled = false;
           askBtn.textContent = "Ask Midusa";
           updateBtn.textContent = "Update Design Basis";
         }
@@ -2097,17 +2020,9 @@
     }
 
     const BUTTON_EXPLAINERS = {
-      "btn-parse-ir": {
-        title: "Parse Sketch / Brief (IR)",
-        body: "Extracts explicit SI dimensions from a single-member note or uploaded sketch image into the optional single-member recipe gate.",
-      },
-      "btn-build": {
-        title: "Build & Self-Repair",
-        body: "Runs the single-member parametric recipe (from Template & Presets or Parse IR) through PlaneGCS, usd-brep, ezdxf, and bounded Eurocode self-repair.",
-      },
       "btn-inquire-eurocode": {
         title: "Ask Midusa",
-        body: "Searches the indexed Eurocode PDFs and generates tailored SI engineering questions plus a dynamic Design Basis for any structure.",
+        body: "Searches indexed Eurocode PDFs + Uniclass 2015 and generates tailored SI engineering questions, Design Basis, and a locked FidelityContract for any structure.",
       },
       "btn-accept-si-defaults": {
         title: "Accept SI Defaults",
@@ -2115,27 +2030,27 @@
       },
       "btn-reinquire": {
         title: "Update Design Basis",
-        body: "Re-runs the Eurocode inquiry using your answered values to recompute characteristic loads, pressures, and governing clauses.",
+        body: "Updates Design Basis and FidelityContract using your current answers while keeping your question list locked (refresh_questions=false).",
       },
-      "btn-promote-si-params": {
-        title: "Promote SI Params -> Workbench",
-        body: "Transfers synthesized SI parameters into the CAD Parameter Grid and selects the recommended structural recipe for 3D/2D generation.",
+      "btn-refresh-questions": {
+        title: "Refresh Questions",
+        body: "Re-generates follow-up engineering questions from the updated brief and uploaded sketch (refresh_questions=true).",
       },
       "btn-synth-and-run": {
         title: "Generate Design, Calculations & CAD",
-        body: "Runs the full end-to-end pipeline: synthesizes a 3D StructuralGraph, solves EN 1990 combinations in OpenSeesPy 3D, verifies Eurocode checks (with auto-upsizing), generates 2D DXF/PNG + 3D CAD, and compiles an A4 PDF Calculation Report.",
+        body: "Runs the full compositional pipeline (allow_fallback=False): 11-op AssemblyPlan -> Gates 1/2/3 -> OpenSeesPy 3D -> Eurocodes -> 2D DXF/PNG + 3D CAD -> IFC4X3_ADD2 -> A4 PDF Report.",
       },
       "dl-model-ifc": {
         title: "Download .IFC (IFC4X3_ADD2)",
         body: "Downloads the ISO 16739-1:2024 (IFC4X3_ADD2) BIM & Structural Analysis model with Uniclass 2015 classification.",
       },
+      "dl-dxf-right": {
+        title: "Download .DXF",
+        body: "Downloads the layered 2D SI engineering drawing (Plan, Elevations, Section A-A, Annotations, and Schedules).",
+      },
       "dl-report-pdf": {
         title: "Download PDF Calculation Report",
-        body: "Downloads the formatted A4 Eurocode Calculation Report (Design Basis, EN 1990 combinations, OpenSeesPy 3D envelope, step-by-step equations, and quantity schedule).",
-      },
-      "templates-presets-summary": {
-        title: "Template & Presets (Optional Shortcut)",
-        body: "Optional single-member shortcut only (e.g. isolated pad footing, column, or beam). Not needed for full multi-part structures designed via the Eurocode Engineer.",
+        body: "Downloads the formatted A4 Eurocode Calculation Report (Design Basis, Fidelity Contract Verification, OpenSeesPy 3D envelope, Eurocode checks, and schedules).",
       },
       "btn-save-llm": {
         title: "Save & Confirm Settings",
@@ -2180,8 +2095,9 @@
       el.addEventListener("blur", hideParamTooltip);
     });
 
-    $("btn-inquire-eurocode").addEventListener("click", () => runEurocodeInquiryCall({ source: "inquire" }));
-    $("btn-reinquire").addEventListener("click", () => runEurocodeInquiryCall({ source: "update" }));
+    $("btn-inquire-eurocode").addEventListener("click", () => runEurocodeInquiryCall({ source: "inquire", refresh: true }));
+    $("btn-reinquire").addEventListener("click", () => runEurocodeInquiryCall({ source: "update", refresh: false }));
+    if ($("btn-refresh-questions")) $("btn-refresh-questions").addEventListener("click", () => runEurocodeInquiryCall({ source: "refresh", refresh: true }));
 
     $("btn-accept-si-defaults").addEventListener("click", () => {
       const data = state.inquiry.lastResult;
@@ -2218,36 +2134,132 @@
         row.style.borderBottom = "1px solid var(--border)";
         row.style.paddingBottom = "3px";
         const modBadge = aq.user_modified ? " <span class='pill' style='font-size:9px;'>user</span>" : "";
-        row.innerHTML = `<span><strong>${aq.id}</strong>${modBadge}<br/><small>${aq.eurocode_basis || ""}</small></span><span style="white-space:nowrap;"><strong>${aq.answer ?? ""}</strong> ${aq.unit || ""}</span>`;
+        const showUnit = !["choice", "multi_choice", "boolean", "text"].includes(String(aq.input_type || "").toLowerCase()) ? (aq.unit || "") : "";
+        row.innerHTML = `<span><strong>${aq.id}</strong>${modBadge}<br/><small>${aq.eurocode_basis || ""}</small></span><span style="white-space:nowrap;"><strong>${aq.answer ?? ""}</strong> ${showUnit}</span>`;
         wrap.appendChild(row);
       });
     }
 
-    if ($("btn-promote-si-params")) $("btn-promote-si-params").addEventListener("click", () => {
-      const data = state.inquiry.lastResult;
-      if (!data || !data.design_basis) return;
-      const basis = data.design_basis;
-      const target = basis.recommended_recipe;
-      const nextParams = {};
-      if (target && state.recipes.some((r) => r.name === target)) {
-        state.activeRecipe = target;
-        $("recipe-select").value = target;
-        if ($("hdr-recipe")) $("hdr-recipe").textContent = `recipe: ${target}`;
-        const r = state.recipes.find((x) => x.name === target);
-        if (r) Object.assign(nextParams, structuredClone(r.params));
-      }
-      let updatedCount = 0;
-      (basis.si_parameters || []).forEach((p) => {
-        if (p.key && p.value !== null && p.value !== undefined) {
-          nextParams[p.key] = p.value;
-          updatedCount += 1;
-        }
+    function renderSynthError(payload, statusCode) {
+      const card = $("synth-error-card");
+      if (!card) return;
+      card.style.display = "flex";
+      $("synth-error-stage-pill").textContent = `${payload?.stage || "error"} · HTTP ${statusCode} · fallback_used=false`;
+      const summary = payload?.llm_error || payload?.error || payload?.detail || `HTTP ${statusCode}`;
+      $("synth-error-summary").textContent = summary;
+      const ul = $("synth-error-critics");
+      ul.innerHTML = "";
+      (payload?.critic_errors || []).forEach((errTxt) => {
+        const li = document.createElement("li");
+        li.textContent = errTxt;
+        ul.appendChild(li);
       });
-      state.params = nextParams;
-      renderParamInputs(state.params);
-      broadcastStudioState();
-      toast(`Promoted ${updatedCount} dynamic SI parameter(s) into Workbench`);
-    });
+    }
+
+    function renderProvenanceAndFidelity(data) {
+      const card = $("provenance-fidelity-card");
+      if (!card) return;
+      card.style.display = "flex";
+      const fr = data.fidelity_report || data.graph?.fidelity_report || {};
+      const fc = data.design_basis?.fidelity_contract || {};
+      const pill = $("fidelity-status-pill");
+      const passed = fr.passed !== false && !(fr.errors && fr.errors.length);
+      pill.textContent = fr.checked ? (passed ? "PASS" : "FAIL") : "checked";
+      pill.className = `pill ${passed ? "pass" : "warn"}`;
+
+      const pillsEl = $("provenance-pills");
+      pillsEl.innerHTML = "";
+      [
+        `graph_source: ${data.graph_source || data.mode || "llm"}`,
+        `assembly_repairs: ${data.assembly_repair_count ?? 0}`,
+        `ifc_facility: ${data.ifc_facility_type || data.graph?.ifc_facility_type || "IfcBuilding"}`,
+        `model: ${data.provider || "—"} / ${data.model || "—"}`,
+      ].forEach((txt) => {
+        const sp = document.createElement("span");
+        sp.className = "pill";
+        sp.textContent = txt;
+        pillsEl.appendChild(sp);
+      });
+
+      const tb = $("fidelity-tbody");
+      tb.innerHTML = "";
+      const rows = [
+        ["Plan X Span (mm)", fc.x_bounds_mm ? `${fc.x_bounds_mm[0]}–${fc.x_bounds_mm[1]}` : "unconstrained", fr.span_x_mm ?? "—", true],
+        ["Plan Y Span (mm)", fc.y_bounds_mm ? `${fc.y_bounds_mm[0]}–${fc.y_bounds_mm[1]}` : "unconstrained", fr.span_y_mm ?? "—", true],
+        ["Height Z Span (mm)", fc.z_bounds_mm ? `${fc.z_bounds_mm[0]}–${fc.z_bounds_mm[1]}` : "unconstrained", fr.span_z_mm ?? "—", true],
+        ["Levels / Storeys", fc.min_levels ? `>= ${fc.min_levels} levels` : "—", `${fr.level_count ?? "—"} levels (${fr.storey_count ?? 0} storeys)`, true],
+        ["Materials", (fc.required_materials || []).join(", ") || "—", (fr.materials_present || []).join(", ") || "—", true],
+        ["Foundations", (fc.required_foundation_types || []).join(", ") || "—", (fr.foundation_types_present || []).join(", ") || "—", true],
+        ["Connection Links", (fc.required_link_types || []).join(", ") || "—", (fr.link_types_present || []).join(", ") || "none", true],
+      ];
+      rows.forEach(([k, exp, act, ok]) => {
+        const tr = document.createElement("tr");
+        const st = fr.errors && fr.errors.some((e) => e.toLowerCase().includes(k.split(" ")[0].toLowerCase())) ? "FAIL" : (ok ? "PASS" : "FAIL");
+        tr.innerHTML = `<td><strong>${k}</strong></td><td>${exp}</td><td>${act}</td><td><span class="pill ${st === "PASS" ? "pass" : "warn"}">${st}</span></td>`;
+        tb.appendChild(tr);
+      });
+    }
+
+    function renderPrimitivesProvenance(graph) {
+      const card = $("primitives-provenance-card");
+      const tb = $("primitives-tbody");
+      const countPill = $("primitives-count-pill");
+      if (!card || !tb || !graph) return;
+      const items = [
+        ...(graph.members || []).slice(0, 12).map((m) => [m.id, m.role, m.ifc_entity || "IfcMember", m.uniclass_code || "—", m.tier1_fem_type || "fem_beam_column_3d"]),
+        ...(graph.surfaces || []).slice(0, 6).map((s) => [s.id, s.role, s.ifc_entity || "IfcSlab", s.uniclass_code || "—", s.tier1_fem_type || "fem_shell_2d"]),
+        ...(graph.links || []).slice(0, 6).map((l) => [l.id, l.link_type, l.ifc_entity || "IfcMechanicalFastener", l.uniclass_code || "—", l.tier1_fem_type || "fem_zerolength_link"]),
+        ...(graph.supports || []).slice(0, 4).map((f) => [f.id, f.foundation_type, f.ifc_entity || "IfcFooting", f.uniclass_code || "—", f.tier1_fem_type || "fem_pad_footing"]),
+      ];
+      if (!items.length) {
+        card.style.display = "none";
+        return;
+      }
+      card.style.display = "flex";
+      if (countPill) countPill.textContent = `${items.length} shown`;
+      tb.innerHTML = "";
+      items.forEach(([id, role, ifcE, uc, fem]) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td><strong>${id}</strong></td><td>${role}</td><td><code>${ifcE}</code></td><td><code>${uc}</code></td><td><code>${fem}</code></td>`;
+        tb.appendChild(tr);
+      });
+    }
+
+    function renderAssemblyRepairLog(data) {
+      const list = $("checkpoint-list");
+      if (!list) return;
+      const logs = data.assembly_repair_log || [];
+      const calcRepairs = data.calc?.repair_actions || [];
+      list.innerHTML = "";
+      if (!logs.length && !calcRepairs.length) {
+        list.innerHTML = `<span class="log-line">Passed cleanly on attempt 1 (0 critic retries).</span>`;
+        return;
+      }
+      logs.forEach((entry) => {
+        const div = document.createElement("div");
+        div.className = "ckpt-item active";
+        const ok = entry.status === "passed";
+        const errs = (entry.errors || []).map((e) => `<li>${e}</li>`).join("");
+        div.innerHTML = `
+          <div class="ckpt-head">
+            <span><strong>Assembly Attempt ${entry.attempt}</strong> (${entry.stage})</span>
+            <span class="pill ${ok ? "pass" : "warn"}">${ok ? "PASS" : "REPAIRED"}</span>
+          </div>
+          ${errs ? `<ul style="margin:4px 0 0 14px; padding:0; font-size:11px; color:var(--ink-secondary);">${errs}</ul>` : `<div class="log-line">Gate 1, Gate 2, and Gate 3 OpenSeesPy smoke passed.</div>`}
+        `;
+        list.appendChild(div);
+      });
+      if (calcRepairs.length) {
+        const div = document.createElement("div");
+        div.className = "ckpt-item";
+        div.innerHTML = `<div class="ckpt-head"><strong>Solver Size/Capacity Auto-Repairs</strong><span class="pill pass">${calcRepairs.length} steps</span></div><div class="log-line">${calcRepairs.join("; ")}</div>`;
+        list.appendChild(div);
+      }
+    }
+
+    if ($("btn-retry-assembly")) {
+      $("btn-retry-assembly").addEventListener("click", () => $("btn-synth-and-run").click());
+    }
 
     loadCorpusStatus();
 
@@ -2323,9 +2335,11 @@
       const btn = $("btn-synth-and-run");
       const cfg = getByokConfig();
       const basis = state.inquiry.lastResult ? state.inquiry.lastResult.design_basis : null;
+      const fidelityContract = state.inquiry.lastResult?.fidelity_contract || basis?.fidelity_contract || null;
+      if ($("synth-error-card")) $("synth-error-card").style.display = "none";
       btn.disabled = true;
       btn.textContent = "Synthesizing 3D Structural Graph...";
-      toast("Synthesizing 3D Structural Graph, solving OpenSeesPy 3D model, verifying Eurocode clauses, and compiling PDF report...");
+      toast("Synthesizing 3D StructuralGraph (Gates 1/2/3), solving OpenSeesPy 3D, verifying Eurocodes, and compiling IFC4X3 & PDF...");
       try {
         const res = await fetch("/api/design/synthesize-and-run", {
           method: "POST",
@@ -2333,9 +2347,11 @@
           body: JSON.stringify({
             brief: $("ir-brief").value.trim(),
             design_basis: basis,
+            fidelity_contract: fidelityContract,
             si_parameters: state.params,
             answers: state.inquiry.answers,
             answered_questions: state.inquiry.lastResult?.answered_questions || basis?.answered_questions || null,
+            allow_fallback: false,
             provider: cfg.provider,
             model: cfg.model || null,
             api_key: cfg.api_key || null,
@@ -2343,12 +2359,18 @@
           }),
         });
         const data = await res.json();
-        if (!res.ok) throw new Error(formatApiError(data, res.status));
+        if (!res.ok) {
+          renderSynthError(data, res.status);
+          throw new Error(formatApiError(data, res.status));
+        }
         state.structuralGraph = data.graph;
         if (data.design_basis && !basis) {
           state.inquiry.lastResult = { ...(state.inquiry.lastResult || {}), design_basis: data.design_basis };
         }
         renderCalcSheet(data.calc);
+        renderProvenanceAndFidelity(data);
+        renderPrimitivesProvenance(data.graph);
+        renderAssemblyRepairLog(data);
         renderAppliedResponses(data.answered_questions || data.design_basis?.answered_questions || []);
         const pdfLink = $("dl-report-pdf");
         if (pdfLink && data.report_pdf_url) {
@@ -2362,17 +2384,19 @@
         }
         const wsPayload = {
           workspace_id: data.workspace_id,
-          recipe_name: data.graph.typology,
+          graph_title: data.graph.title || data.graph.typology,
+          ifc_facility_type: data.ifc_facility_type || data.graph.ifc_facility_type || "IFC4X3",
           final_status: data.calc.status,
           restored_checkpoint: "graph",
           mesh_url: data.mesh_url,
           png_2d_url: data.png_2d_url,
           files: data.files || {},
+          bbs: data.bbs_summary?.rows || [],
           rules: { status: data.calc.status, errors: [], warnings: [] },
         };
         applyWorkspaceState(wsPayload, "graph");
         broadcastStudioState();
-        toast(`Generated ${data.graph.nodes.length}-node StructuralGraph (${data.calc.status}, ${data.scene_3d.prim_count} 3D prims, PDF ready)`);
+        toast(`Generated ${data.graph.nodes.length}-node StructuralGraph (${data.calc.status}, ${data.scene_3d.prim_count} 3D prims, IFC4X3 & PDF ready)`);
       } catch (err) {
         toast(`Synthesis error: ${err.message}`);
       } finally {

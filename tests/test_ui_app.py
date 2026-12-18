@@ -25,8 +25,14 @@ def test_ui_index_returns_workbench_html() -> None:
     res = client.get("/")
     assert res.status_code == 200
     assert "MIDUSA CAD WORKBENCH" in res.text
-    assert "Parse Sketch / Brief (IR)" in res.text
-    assert "Build &amp; Self-Repair" in res.text
+    assert "Engineering Brief &amp; Optional Sketch" in res.text
+    assert "Ask Midusa" in res.text
+    assert "Refresh Questions" in res.text
+    assert "Generate Design, Calculations &amp; CAD" in res.text
+    assert "Provenance &amp; Fidelity Contract Verification" in res.text
+    assert "Assembly Synthesis Diagnostic" in res.text
+    assert "Promote SI Params" not in res.text
+    assert "Build &amp; Self-Repair" not in res.text
 
 
 def test_ui_human_labels_and_tooltips_preserve_raw_keys() -> None:
@@ -414,8 +420,15 @@ def test_ui_cold_and_warm_calc_and_synthesize_flows() -> None:
         assert cold_calc.status_code == 200, cold_calc.text
         assert cold_calc.json()["status"] in {"PASS", "FAIL"}
 
-        ws_id = f"pytest_cold_{uuid.uuid4().hex[:6]}" if "uuid" in globals() else f"pytest_cold_{abs(hash(brief)) % 100000}"
-        cold_synth = client.post("/api/design/synthesize-and-run", json={"brief": brief, "workspace_id": ws_id})
+        ws_id = f"pytest_cold_{abs(hash(brief)) % 100000}"
+        strict_synth = client.post("/api/design/synthesize-and-run", json={"brief": brief, "workspace_id": ws_id})
+        assert strict_synth.status_code == 422
+        assert strict_synth.json()["fallback_used"] is False
+
+        cold_synth = client.post(
+            "/api/design/synthesize-and-run",
+            json={"brief": brief, "workspace_id": ws_id, "allow_fallback": True},
+        )
         try:
             assert cold_synth.status_code == 200, cold_synth.text
             sdata = cold_synth.json()
@@ -507,6 +520,7 @@ def test_ui_question_preservation_and_applied_responses_in_pdf() -> None:
             "design_basis": d2["design_basis"],
             "answered_questions": d2["answered_questions"],
             "answers": {"column_spacing_mm": 13500, "fire_rating": "R90"},
+            "allow_fallback": True,
         },
     )
     assert synth.status_code == 200, synth.text
@@ -524,4 +538,34 @@ def test_ui_question_preservation_and_applied_responses_in_pdf() -> None:
     assert "Applied Question Responses" in pdf_txt
     assert "column_spacing_mm" in pdf_txt
     assert "13500" in pdf_txt
+
+
+def test_ui_wave3_upload_sketch_and_strict_422_diagnostics(tmp_path: Path) -> None:
+    from PIL import Image
+
+    img_path = tmp_path / "gate_sketch.png"
+    Image.new("RGB", (120, 80), color=(240, 240, 240)).save(img_path)
+    with img_path.open("rb") as fh:
+        up = client.post("/api/agent/upload-sketch", files={"image": ("gate_sketch.png", fh, "image/png")})
+    assert up.status_code == 200, up.text
+    up_data = up.json()
+    assert up_data["width_px"] == 120
+    assert up_data["height_px"] == 80
+    assert up_data["image_path"]
+
+    # Clean up uploaded temp image cleanly
+    Path(up_data["image_path"]).unlink(missing_ok=True)
+
+    # Strict default allow_fallback=False returns structured 422 JSON without substituting another domain
+    fail_res = client.post(
+        "/api/design/synthesize-and-run",
+        json={"brief": "4000 x 2100 mm sliding steel gate in S275"},
+    )
+    assert fail_res.status_code == 422
+    err = fail_res.json()
+    assert err["fallback_used"] is False
+    assert err["stage"] == "llm_call"
+    assert isinstance(err["repair_log"], list)
+    assert isinstance(err["critic_errors"], list)
+
 

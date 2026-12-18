@@ -45,7 +45,8 @@ def test_uniclass_and_ifc4x3_introspection():
 
     ifc_map = get_ifc4x3_structural_map()
     assert ifc_map["schema"] == "IFC4X3_ADD2"
-    assert "IfcBridge" in ifc_map["physical"]
+    assert "IfcBridge" in ifc_map["spatial"]
+    assert "IfcBeam" in ifc_map["physical"]
     assert "IfcPavement" in ifc_map["physical"]
     assert "IfcStructuralSurfaceMember" in ifc_map["analytical"]
 
@@ -106,7 +107,7 @@ def test_eurocode_rag_suppresses_foreword_boilerplate():
     ],
 )
 def test_four_contrasting_domains_e2e_and_ifc_export(tmp_path: Path, brief: str, expected_typology: str, expected_ifc_facility: str):
-    synth = synthesize_structural_graph(brief=brief)
+    synth = synthesize_structural_graph(brief=brief, allow_fallback=True)
     graph = synth["graph"]
     assert graph["typology"] == expected_typology
 
@@ -131,10 +132,20 @@ def test_four_contrasting_domains_e2e_and_ifc_export(tmp_path: Path, brief: str,
 
 def test_api_synthesize_and_run_returns_ifc_and_pdf():
     client = TestClient(app)
+    strict_resp = client.post(
+        "/api/design/synthesize-and-run",
+        json={
+            "brief": "Concrete pedestrian footpath 10000 mm long x 2000 mm wide on Winkler clay subgrade ks=20000 kN/m3.",
+        },
+    )
+    assert strict_resp.status_code == 422
+    assert strict_resp.json()["fallback_used"] is False
+
     resp = client.post(
         "/api/design/synthesize-and-run",
         json={
             "brief": "Concrete pedestrian footpath 10000 mm long x 2000 mm wide on Winkler clay subgrade ks=20000 kN/m3.",
+            "allow_fallback": True,
         },
     )
     assert resp.status_code == 200
@@ -157,26 +168,41 @@ def test_llm_parametric_spec_builds_canopy_without_tank_fallback():
     from unittest.mock import MagicMock
     from engine.structural_graph import synthesize_structural_graph
 
-    spec_payload = {
-        "archetype": "steel_canopy",
-        "bays_x": 3,
-        "bays_y": 1,
-        "bay_lengths_mm": [12000, 12000, 12000],
-        "bay_widths_mm": [9000],
-        "column_heights_mm": 5500,
-        "cantilever_mm": 3000,
-        "roof_slope_deg": 3.0,
-        "steel_grade": "S355",
-        "q_allow_kpa": 300,
-        "vb0_m_s": 30,
-        "fire_rating": "R60",
+    plan_payload = {
+        "title": "Petrol Station Steel Forecourt Canopy (3x12m bays)",
+        "summary": "3-bay S355 steel canopy (36000 x 9000 mm) on pad footings.",
+        "typology": "steel_canopy",
+        "ifc_facility_type": "IfcBuilding",
+        "material_defs": {"STEEL": {"grade": "S355"}},
+        "operations": [
+            {
+                "op": "define_grid",
+                "x_axes": [{"label": "A", "coord_mm": 0}, {"label": "B", "coord_mm": 12000}, {"label": "C", "coord_mm": 24000}, {"label": "D", "coord_mm": 36000}],
+                "y_axes": [{"label": "1", "coord_mm": 0}, {"label": "2", "coord_mm": 9000}],
+                "levels": [{"id": "L0", "elevation_mm": 0}, {"id": "L1", "elevation_mm": 5500}],
+            },
+            {
+                "op": "populate_frame_grid",
+                "column_section_ref": "HEB 240",
+                "beam_x_section_ref": "IPE 360",
+                "beam_y_section_ref": "IPE 360",
+                "material_id": "STEEL",
+            },
+            {"op": "span_member", "id": "BR_X", "group": "BRACE", "start_ref": "A:1:L0", "end_ref": "B:1:L1", "section_ref": "CHS 88.9x4.0", "material_id": "STEEL", "role": "bracing"},
+            {"op": "span_member", "id": "BR_Y", "group": "BRACE", "start_ref": "A:1:L0", "end_ref": "A:2:L1", "section_ref": "CHS 88.9x4.0", "material_id": "STEEL", "role": "bracing"},
+            {"op": "surface_panel", "id": "ROOF_SHEET", "boundary_refs": ["A:1:L1", "D:1:L1", "D:2:L1", "A:2:L1"], "thickness_mm": 1.6, "material_id": "STEEL", "role": "roof", "behavior": "orthotropic_shell", "mesh_nx": 6, "mesh_ny": 2},
+            {"op": "place_support", "id": "PAD", "target_refs": ["A:1:L0", "B:1:L0", "C:1:L0", "D:1:L0", "A:2:L0", "B:2:L0", "C:2:L0", "D:2:L0"], "support_type": "pad_footing", "allowable_bearing_kpa": 300, "dimensions_mm": [1600, 1600, 500]},
+            {"op": "apply_load", "id": "LD_G", "load_case": "Gk", "target_type": "self_weight_auto"},
+            {"op": "apply_load", "id": "LD_W", "load_case": "Wk", "target_type": "surface", "target_refs": ["ROOF_SHEET"], "pressure_surface_kpa": -0.55},
+            {"op": "add_annotation", "kind": "fire", "label": "Fire Rating", "value": "R60", "code_ref": "EN 1993-1-2"},
+        ],
     }
 
     def _fake_post(url, headers, payload, timeout):
         resp = MagicMock()
         resp.status_code = 200
         resp.json.return_value = {
-            "choices": [{"message": {"content": json.dumps(spec_payload)}}]
+            "choices": [{"message": {"content": json.dumps(plan_payload)}}]
         }
         resp.text = json.dumps(resp.json.return_value)
         return resp
@@ -190,7 +216,6 @@ def test_llm_parametric_spec_builds_canopy_without_tank_fallback():
     )
     assert res["mode"] == "llm"
     assert res["graph_source"] == "llm"
-    assert res["archetype"] == "steel_canopy"
     assert res["graph"]["typology"] == "steel_canopy"
-    assert res["graph"]["metadata"]["bays_x"] == 3
+    assert len(res["graph"]["members"]) >= 12
 

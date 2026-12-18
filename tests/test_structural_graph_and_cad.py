@@ -36,7 +36,7 @@ def test_water_tank_tower_thome_nairobi_full_pipeline(tmp_path: Path) -> None:
         ],
     }
 
-    synth = synthesize_structural_graph(brief=brief, design_basis=basis)
+    synth = synthesize_structural_graph(brief=brief, design_basis=basis, allow_fallback=True)
     graph = StructuralGraph.model_validate(synth["graph"])
     assert graph.typology == "water_tank_tower"
     assert len(graph.nodes) >= 12
@@ -72,7 +72,7 @@ def test_contrasting_structures_footbridge_and_container_house_generic_pipeline(
         ("Design a 12m pedestrian steel truss footbridge over a stream", "pedestrian_footbridge", 10),
         ("Design a two-container house on pad footings in Kikuyu", "container_house", 8),
     ]):
-        synth = synthesize_structural_graph(brief=brief, design_basis={})
+        synth = synthesize_structural_graph(brief=brief, design_basis={}, allow_fallback=True)
         graph = StructuralGraph.model_validate(synth["graph"])
         assert graph.typology == expected_topo
         assert len(graph.nodes) >= min_nodes
@@ -114,6 +114,7 @@ def test_ui_synthesize_and_run_endpoint_and_collapsed_templates() -> None:
                         {"key": "q_allow_kpa", "value": 150},
                     ]
                 },
+                "allow_fallback": True,
                 "workspace_id": ws_id,
             },
         )
@@ -124,6 +125,7 @@ def test_ui_synthesize_and_run_endpoint_and_collapsed_templates() -> None:
         assert data["scene_3d"]["prim_count"] >= 20
         assert data["files"].get("dxf")
         assert data["files"].get("png_2d")
+        assert client.get(data["scene_3d_url"]).status_code == 200
 
         mesh_res = client.get(data["mesh_url"])
         assert mesh_res.status_code == 200
@@ -149,7 +151,7 @@ def test_rongo_3m_stream_bridge_dynamic_si_and_graph_pipeline(tmp_path: Path) ->
     assert si_map["carriageway_width_mm"]["value"] == 4500
     assert "traffic_load_model" in si_map
 
-    synth = synthesize_structural_graph(brief=brief, design_basis=inq["design_basis"])
+    synth = synthesize_structural_graph(brief=brief, design_basis=inq["design_basis"], allow_fallback=True)
     graph = StructuralGraph.model_validate(synth["graph"])
     assert graph.metadata["clear_span_mm"] == 3000.0
     assert graph.metadata["width_mm"] == 4500.0
@@ -200,7 +202,7 @@ def test_petrol_station_canopy_brief_and_llm_spec_composition(tmp_path: Path) ->
         "Design a petrol station forecourt steel canopy with 12000 mm column spacing, "
         "5500 mm clear height, 355 MPa steel, 300 kPa soil bearing, 30 m/s wind, and R60 fire resistance."
     )
-    synth = synthesize_structural_graph(brief=brief, design_basis={})
+    synth = synthesize_structural_graph(brief=brief, design_basis={}, allow_fallback=True)
     graph = StructuralGraph.model_validate(synth["graph"])
     assert graph.typology == "steel_canopy"
     assert graph.typology != "water_tank_tower"

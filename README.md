@@ -19,9 +19,9 @@ Launch the self-contained local workbench (zero frontend build step):
 Then open `http://127.0.0.1:8765` in your browser (override bind address with `--host` and `--port`).
 
 ### Workbench Features
-- **Left Pane:** Rough-sketch / natural-language metric brief parser (`POST /api/parse-ir`) with interactive missing-parameter confirmation gate, recipe/preset loader (`v1` baseline / `v2` repaired), and live SI metric parameter editor.
-- **Center Pane:** Split/tabbed **Three.js 3D Viewport** (Z-up `mm`, OrbitControls, Ortho/Persp toggle, `Iso`/`Top`/`Front`/`Section` presets, concrete opacity slider, layer toggles, raycast click-to-select prim inspector) and **2D Engineering Sheet** viewer with zoom/pan and one-click `.dxf`, `.usd`, `.dwg`, and `repair_provenance.json` downloads.
-- **Right Pane:** Checkpoint & self-repair timeline with one-click rollback (`v1`, `v2`, ...), 31-rule ACI/BS/EC2 metric compliance inspector, quantity takeoff, and BS 8666 / ACI 315 Bar Bending Schedule.
+- **Left Pane:** Brief & optional sketch upload -> **Ask Midusa** (`POST /api/agent/inquire` grounded in Eurocode RAG + Uniclass 2015) with locked follow-up questions and `FidelityContract` generation, feeding **Generate Design, Calculations & CAD** (`POST /api/design/synthesize-and-run`, `allow_fallback=False`).
+- **Center Pane:** Split/tabbed **Three.js 3D Viewport** (Z-up `mm`, OrbitControls, Ortho/Persp toggle, `Iso`/`Top`/`Front`/`Section` presets, concrete opacity slider, layer toggles, raycast click-to-select prim inspector) and **2D Engineering Sheet** viewer (`ezdxf` Plan, Front Elevation, Side Elevation, Section A-A, schedules) with zoom/pan and `.dxf`, `.ifc` (`IFC4X3_ADD2`), `.dwg`, `.usd`, and PDF downloads.
+- **Right Pane:** Provenance & Fidelity Contract verification, 3-Tier / `IFC4X3_ADD2` / Uniclass 2015 table, Assembly Repair Log, auditable step-by-step Eurocode checks (OpenSeesPy 3D), quantity takeoff, and `BS 8666:2020` Bar Bending Schedule.
 
 ## Running Tests
 

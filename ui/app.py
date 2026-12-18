@@ -39,7 +39,11 @@ from engine.sketch_ir import (
     make_env_vision_extractor,
     parse_sketch_brief,
 )
-from engine.structural_graph import StructuralGraph, synthesize_structural_graph
+from engine.structural_graph import (
+    AssemblySynthesisError,
+    StructuralGraph,
+    synthesize_structural_graph,
+)
 from engine.workspace import WorkspaceManager
 
 RECIPES_DIR = REPO_ROOT / "recipes"
@@ -86,7 +90,7 @@ RECIPE_CATEGORIES: dict[str, str] = {
     "layout_roof_spec": "Building Envelope & Site",
 }
 
-ALLOWED_FILE_SUFFIXES = {".png", ".dxf", ".usd", ".usda", ".dwg", ".json", ".pdf"}
+ALLOWED_FILE_SUFFIXES = {".png", ".dxf", ".usd", ".usda", ".dwg", ".json", ".pdf", ".ifc"}
 
 app = FastAPI(
     title="Midusa CAD Workbench",
@@ -127,6 +131,7 @@ class AgentInquireRequest(BaseModel):
     existing_questions: list[dict[str, Any]] | None = None
     refresh_questions: bool = False
     image_path: str | None = None
+    sketch_notes: str | None = None
     provider: str | None = None
     model: str | None = None
     api_key: str | None = None
@@ -156,10 +161,12 @@ class CalcRunRequest(BaseModel):
 class SynthesizeAndRunRequest(BaseModel):
     brief: str = ""
     design_basis: dict[str, Any] | None = None
+    fidelity_contract: dict[str, Any] | None = None
     si_parameters: dict[str, Any] | list[dict[str, Any]] | None = None
     answers: dict[str, Any] = Field(default_factory=dict)
     answered_questions: list[dict[str, Any]] | None = None
     structural_graph: dict[str, Any] | None = None
+    allow_fallback: bool = False
     provider: str | None = None
     model: str | None = None
     api_key: str | None = None
@@ -298,15 +305,76 @@ async def api_codes_index(request: Request) -> dict[str, Any]:
     return index_eurocodes(force=force)
 
 
+@app.post("/api/agent/upload-sketch")
+async def api_agent_upload_sketch(request: Request) -> dict[str, Any]:
+    """Upload a sketch image for open-ended Ask Midusa inquiry (no recipes/ coupling)."""
+    form = await request.form()
+    upload = form.get("image")
+    if upload is None or not hasattr(upload, "read") or not getattr(upload, "filename", ""):
+        raise HTTPException(status_code=400, detail="Missing sketch image upload ('image').")
+
+    SKETCH_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    orig_name = Path(str(upload.filename)).name
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(orig_name).stem) or "sketch"
+    suffix = Path(orig_name).suffix.lower() or ".png"
+    if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
+        suffix = ".png"
+    dest = (SKETCH_UPLOADS_DIR / f"{uuid.uuid4().hex[:10]}_{safe_stem}{suffix}").resolve()
+    if not dest.is_relative_to(SKETCH_UPLOADS_DIR.resolve()):
+        raise HTTPException(status_code=400, detail="Invalid upload filename")
+    dest.write_bytes(await upload.read())
+
+    width_px: int | None = None
+    height_px: int | None = None
+    try:
+        from PIL import Image
+
+        with Image.open(dest) as img:
+            width_px, height_px = img.size
+    except Exception:
+        pass
+
+    sketch_notes = ""
+    try:
+        vision_fn = make_env_vision_extractor()
+        if vision_fn is not None:
+            v_out = vision_fn(dest)
+            if isinstance(v_out, dict):
+                sketch_notes = str(v_out.get("extracted_notes") or v_out.get("summary") or v_out.get("text") or "").strip()
+            elif isinstance(v_out, str):
+                sketch_notes = v_out.strip()
+    except Exception:
+        sketch_notes = ""
+
+    return {
+        "status": "ok",
+        "filename": orig_name,
+        "image_path": str(dest),
+        "width_px": width_px,
+        "height_px": height_px,
+        "sketch_notes": sketch_notes,
+    }
+
+
 @app.post("/api/agent/inquire")
 def api_agent_inquire(req: AgentInquireRequest) -> dict[str, Any]:
     brief_text = req.brief
+    if req.sketch_notes and str(req.sketch_notes).strip():
+        brief_text = f"{brief_text}\nSketch notes: {str(req.sketch_notes).strip()}".strip()
     if req.image_path:
         try:
-            vision_fn = make_env_vision_extractor()
-            parsed = parse_sketch_brief(text_or_notes=req.brief, image_path=req.image_path, vision_extractor=vision_fn)
-            if parsed and parsed.get("extracted_notes"):
-                brief_text = f"{req.brief}\nSketch notes: {parsed['extracted_notes']}".strip()
+            img_p = Path(req.image_path).resolve()
+            if img_p.is_file():
+                vision_fn = make_env_vision_extractor()
+                if vision_fn is not None:
+                    v_out = vision_fn(img_p)
+                    note = ""
+                    if isinstance(v_out, dict):
+                        note = str(v_out.get("extracted_notes") or v_out.get("summary") or v_out.get("text") or "").strip()
+                    elif isinstance(v_out, str):
+                        note = v_out.strip()
+                    if note:
+                        brief_text = f"{brief_text}\nSketch notes: {note}".strip()
         except Exception:
             pass
     return run_eurocode_inquiry(
@@ -359,8 +427,8 @@ def api_calc_run(req: CalcRunRequest) -> dict[str, Any]:
     )
 
 
-@app.post("/api/design/synthesize-and-run")
-def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any]:
+@app.post("/api/design/synthesize-and-run", response_model=None)
+def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any] | JSONResponse:
     WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
     if req.workspace_id:
         workspace_id = req.workspace_id
@@ -383,6 +451,8 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
         )
         design_basis = inq.get("design_basis")
 
+    fidelity_contract = req.fidelity_contract or ((design_basis or {}).get("fidelity_contract") if isinstance(design_basis, dict) else None)
+
     if req.structural_graph is not None:
         synth = {
             "graph": req.structural_graph,
@@ -392,19 +462,39 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
             "provider": req.provider or "local",
             "model": req.model or "graph",
             "fallback_reason": None,
+            "assembly_repair_log": req.structural_graph.get("assembly_repair_log", []),
+            "fidelity_report": req.structural_graph.get("fidelity_report"),
         }
     else:
-        synth = synthesize_structural_graph(
-            brief=req.brief,
-            design_basis=design_basis,
-            answers=req.answers,
-            answered_questions=req.answered_questions,
-            si_parameters=req.si_parameters,
-            provider=req.provider,
-            model=req.model,
-            api_key=req.api_key,
-            base_url=req.base_url,
-        )
+        try:
+            synth = synthesize_structural_graph(
+                brief=req.brief,
+                design_basis=design_basis,
+                answers=req.answers,
+                answered_questions=req.answered_questions,
+                si_parameters=req.si_parameters,
+                fidelity_contract=fidelity_contract,
+                allow_fallback=bool(req.allow_fallback),
+                provider=req.provider,
+                model=req.model,
+                api_key=req.api_key,
+                base_url=req.base_url,
+            )
+        except AssemblySynthesisError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "detail": str(exc),
+                    "error": str(exc),
+                    "fallback_used": exc.fallback_used,
+                    "stage": exc.stage,
+                    "llm_error": exc.llm_error,
+                    "critic_errors": exc.critic_errors,
+                    "repair_log": exc.repair_log,
+                    "last_plan": exc.last_plan,
+                },
+            )
+
     if design_basis is not None and req.answered_questions:
         design_basis = dict(design_basis)
         design_basis["answered_questions"] = req.answered_questions
@@ -414,6 +504,10 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
         auto_repair=True,
     )
     cad = generate_cad_from_graph(calc["repaired_graph"], calc, ws_dir)
+    if isinstance(cad.get("bbs_summary"), dict):
+        calc["bbs_summary"] = cad["bbs_summary"]
+    if isinstance(cad.get("material_schedule"), dict):
+        calc["material_schedule"] = cad["material_schedule"]
     g_model = (
         calc["repaired_graph"]
         if isinstance(calc["repaired_graph"], StructuralGraph)
@@ -444,29 +538,49 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
     files = _collect_workspace_files(ws_dir, workspace_id)
     report_pdf_url = f"/api/workspace/{workspace_id}/report.pdf"
     model_ifc_url = f"/api/workspace/{workspace_id}/model.ifc"
+    scene_3d_url = f"/api/workspace/{workspace_id}/scene_3d.json"
     files["report_pdf"] = report_pdf_url
     files["model_ifc"] = model_ifc_url
+    files["scene_3d"] = scene_3d_url
+    asm_log = synth.get("assembly_repair_log") or calc["repaired_graph"].get("assembly_repair_log") or []
+    fid_report = synth.get("fidelity_report") or calc["repaired_graph"].get("fidelity_report")
     return {
         "workspace_id": workspace_id,
         "mode": synth["mode"],
         "graph_source": synth.get("graph_source", synth["mode"]),
         "archetype": synth.get("archetype", calc["repaired_graph"].get("typology")),
+        "ifc_facility_type": calc["repaired_graph"].get("ifc_facility_type") or (design_basis or {}).get("ifc_facility_type") or "IfcBuilding",
         "provider": synth["provider"],
         "model": synth["model"],
         "fallback_reason": synth["fallback_reason"],
+        "assembly_repair_log": asm_log,
+        "assembly_repair_count": len([r for r in asm_log if r.get("status") != "passed"]),
+        "fidelity_report": fid_report,
         "design_basis": design_basis,
         "answered_questions": (design_basis or {}).get("answered_questions", []),
         "graph": calc["repaired_graph"],
         "calc": calc,
         "scene_3d": cad["scene_3d"],
+        "scene_3d_url": scene_3d_url,
         "mesh_url": f"/api/workspace/{workspace_id}/mesh",
         "png_2d_url": files.get("png_2d"),
         "report_pdf_url": report_pdf_url,
         "report_pdf_path": str(pdf_path),
         "model_ifc_url": model_ifc_url,
         "ifc_info": ifc_info,
+        "bbs_summary": cad.get("bbs_summary"),
+        "material_schedule": cad.get("material_schedule"),
         "files": files,
     }
+
+
+@app.get("/api/workspace/{workspace_id}/scene_3d.json")
+def api_workspace_scene_3d(workspace_id: str) -> FileResponse:
+    ws_dir = _resolve_workspace_dir(workspace_id)
+    scene_path = ws_dir / "scene_3d.json"
+    if not scene_path.is_file():
+        raise HTTPException(status_code=404, detail="scene_3d.json not found in workspace")
+    return FileResponse(path=scene_path, media_type="application/json", filename="scene_3d.json")
 
 
 @app.get("/api/workspace/{workspace_id}/model.ifc")
@@ -482,6 +596,7 @@ def api_workspace_model_ifc(workspace_id: str) -> FileResponse:
     )
 
 
+# LEGACY_SINGLE_MEMBER_RECIPES_ONLY: isolated compatibility endpoints (never invoked by open-ended synthesis).
 @app.get("/api/recipes")
 def list_recipes() -> dict[str, Any]:
     recipes: list[dict[str, Any]] = []

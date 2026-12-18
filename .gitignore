@@ -87,3 +87,8 @@ Desktop.ini
 *.mp4
 *.mov
 *.avi
+
+# IDE local history & large copyrighted/extracted specification dumps
+.history/
+docs/Eurocodes/
+docs/IFC4.3.2.0/
