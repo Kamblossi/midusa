@@ -421,22 +421,158 @@ _BOILERPLATE_PHRASES = (
     "etags/etas",
     "national annex may contain",
     "this european standard shall be given the status",
+    "this european standard was approved by cen",
+    "cen members are bound to comply",
+    "up-to-date lists and bibliographical references",
+    "corrigenda",
     "foreword",
     "table of contents",
+    "normative references",
+    "the following referenced documents are indispensable",
 )
 
+_TOC_DOTS_RE = re.compile(r"\.{5,}")
+_CAPTION_ONLY_RE = re.compile(r"^(?:figure|table|key)\s+[a-z0-9.]+", re.IGNORECASE)
 
-def _detect_rag_domain(query: str) -> str:
-    low = (query or "").lower()
-    if any(w in low for w in ("bridge", "culvert", "stream", "abutment", "scour", "footbridge", "crossing")):
-        return "bridge"
-    if any(w in low for w in ("tank", "water", "tower", "reservoir", "silo")):
-        return "water_tower"
-    if any(w in low for w in ("footpath", "pavement", "winkler", "subgrade", "kerb", "retaining")):
-        return "footpath_civil"
-    if any(w in low for w in ("house", "building", "storey", "story", "container", "warehouse", "masonry")):
-        return "building"
-    return "general"
+# Transient in-memory BM25 index cache keyed by (chunks_path, chunk_count)
+_BM25_CACHE: dict[tuple[str, int], tuple[list[dict[str, Any]], list[Counter[str]], list[int], Counter[str], float]] = {}
+
+
+def _is_boilerplate_or_low_value(text: str, page_num: int) -> tuple[bool, bool]:
+    """Return (hard_skip, downrank_heavily) for foreword, TOC, normative-ref, and blank/caption-only pages."""
+    raw = (text or "").strip()
+    if len(raw) < 40:
+        return True, True
+    low = raw.lower()
+    if "this european standard shall be given the status" in low or "art. 12 of the cpd" in low:
+        return True, True
+    if _TOC_DOTS_RE.search(raw) and low.count("\n") >= 3:
+        return True, True
+    # Normative references-only or foreword pages
+    if page_num <= 15 and any(bp in low for bp in _BOILERPLATE_PHRASES):
+        return False, True
+    if "normative references" in low and len(raw) < 900:
+        return False, True
+    # Blank / figure-caption-only page (few alphabetic words)
+    alpha_words = re.findall(r"[a-zA-Z]{3,}", raw)
+    if len(alpha_words) < 18 or (_CAPTION_ONLY_RE.match(raw) and len(alpha_words) < 35):
+        return False, True
+    return False, False
+
+
+def _compute_domain_boost_profile(brief_or_query: str) -> dict[str, Any]:
+    """Derive positive/negative Eurocode part multipliers from brief + Uniclass EF/Ss matches."""
+    low = (brief_or_query or "").lower()
+    uniclass_hint = ""
+    try:
+        from engine.primitives.uniclass_index import search_uniclass
+        uhits = search_uniclass(brief_or_query, tables=("EF", "Ss"), top_k=3)
+        uniclass_hint = " ".join(str(u.get("title", "")).lower() for u in uhits)
+    except Exception:
+        uniclass_hint = ""
+
+    combined = f"{low} {uniclass_hint}"
+
+    is_tank_silo = any(
+        re.search(rf"\b{w}\b", low)
+        for w in ("tank", "tanks", "silo", "silos", "cistern", "reservoir", "liquid", "slurry", "hopper", "bunker")
+    )
+    is_tower_mast = any(
+        re.search(rf"\b{w}\b", low)
+        for w in ("tower", "towers", "mast", "masts", "chimney", "chimneys", "pylon")
+    )
+    is_bridge = any(
+        re.search(rf"\b{w}\b", combined)
+        for w in ("bridge", "bridges", "culvert", "culverts", "viaduct", "abutment", "scour", "footbridge", "carriageway")
+    )
+    is_canopy_gate = any(
+        re.search(rf"\b{w}\b", low)
+        for w in ("canopy", "canopies", "tent", "gazebo", "marquee", "awning", "carport", "gate", "gates", "fence", "forecourt", "petrol", "fuel", "portal", "shed", "warehouse")
+    )
+    is_building_container = any(
+        re.search(rf"\b{w}\b", combined)
+        for w in ("storey", "storeys", "story", "apartment", "apartments", "building", "house", "office", "residential", "container", "modular", "iso 668", "multistorey")
+    )
+    is_footpath_civil = any(
+        re.search(rf"\b{w}\b", combined)
+        for w in ("footpath", "sidewalk", "pavement", "walkway", "winkler", "subgrade", "kerb", "retaining")
+    )
+
+    boost: list[str] = []
+    penalize: list[str] = []
+
+    if is_tank_silo:
+        boost.extend(["EN 1991-4", "EN 1992-3", "EN 1998-4"])
+    else:
+        penalize.extend(["EN 1991-4", "EN 1992-3", "EN 1998-4"])
+
+    if is_tower_mast:
+        boost.extend(["EN 1998-6", "EN 1993-3"])
+    else:
+        penalize.extend(["EN 1998-6", "EN 1993-3"])
+
+    if is_bridge:
+        boost.extend(["EN 1991-2", "EN 1992-2", "EN 1993-2", "EN 1997-1", "EN 1990"])
+    else:
+        if not is_footpath_civil:
+            penalize.extend(["EN 1991-2", "EN 1992-2", "EN 1993-2"])
+
+    if is_canopy_gate:
+        boost.extend(["EN 1991-1-4", "EN 1993-1-1", "EN 1993-1-8", "EN 1997-1", "EN 1990"])
+        if "fire" in low or "r60" in low or "r30" in low or "r90" in low:
+            boost.append("EN 1993-1-2")
+
+    if is_building_container:
+        boost.extend(["EN 1991-1-1", "EN 1991-1-4", "EN 1992-1-1", "EN 1993-1-1", "EN 1997-1", "EN 1998-1"])
+
+    if is_footpath_civil:
+        boost.extend(["EN 1997-1", "EN 1991-1-1", "EN 1992-1-1", "EN 1990"])
+
+    # Avoid penalizing anything that was explicitly boosted
+    boost_set = set(boost)
+    penalize_clean = [p for p in dict.fromkeys(penalize) if p not in boost_set]
+
+    return {
+        "boost": list(dict.fromkeys(boost)),
+        "penalize": penalize_clean,
+        "flags": {
+            "tank_silo": is_tank_silo,
+            "tower_mast": is_tower_mast,
+            "bridge": is_bridge,
+            "canopy_gate": is_canopy_gate,
+            "building_container": is_building_container,
+            "footpath_civil": is_footpath_civil,
+        },
+    }
+
+
+def _get_prepared_bm25(
+    chunks_path: Path,
+    chunks: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[Counter[str]], list[int], Counter[str], float]:
+    key = (str(chunks_path.resolve()), len(chunks))
+    if key in _BM25_CACHE:
+        return _BM25_CACHE[key]
+
+    tf_list: list[Counter[str]] = []
+    dl_list: list[int] = []
+    df: Counter[str] = Counter()
+    total_len = 0
+    for ch in chunks:
+        combined = f"{ch.get('doc_name', '')} {ch.get('clause_hint', '')} {ch.get('text', '')}"
+        toks = _tokenize(combined)
+        tf = Counter(toks)
+        tf_list.append(tf)
+        dl = len(toks)
+        dl_list.append(dl)
+        total_len += dl
+        for t in tf:
+            df[t] += 1
+
+    avgdl = max(1.0, total_len / max(1, len(chunks)))
+    prepared = (chunks, tf_list, dl_list, df, avgdl)
+    _BM25_CACHE[key] = prepared
+    return prepared
 
 
 def query_eurocodes(
@@ -445,6 +581,7 @@ def query_eurocodes(
     corpus_dir: Path | str | None = None,
     index_dir: Path | str | None = None,
     auto_index: bool = True,
+    boost_profile: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Query the indexed Eurocode corpus and return top-k structured clause snippets."""
     cdir = Path(corpus_dir) if corpus_dir is not None else DEFAULT_CORPUS_DIR
@@ -464,29 +601,26 @@ def query_eurocodes(
 
     q_code_refs = {re.sub(r"\s+", " ", m.group(0)).upper() for m in _EUROCODE_ID_RE.finditer(query)}
     q_counts = Counter(q_tokens)
+    profile = boost_profile or _compute_domain_boost_profile(query)
+    boost_codes = tuple(profile.get("boost") or ())
+    penalize_codes = tuple(profile.get("penalize") or ())
+    is_canopy_gate = bool((profile.get("flags") or {}).get("canopy_gate"))
 
-    doc_tokens_list: list[list[str]] = []
-    df: Counter[str] = Counter()
-    total_len = 0
-    for ch in chunks:
-        combined = f"{ch.get('doc_name', '')} {ch.get('clause_hint', '')} {ch.get('text', '')}"
-        toks = _tokenize(combined)
-        doc_tokens_list.append(toks)
-        total_len += len(toks)
-        for t in set(toks):
-            df[t] += 1
-
-    n_docs = len(chunks)
-    avgdl = max(1.0, total_len / max(1, n_docs))
+    chunks_ref, tf_list, dl_list, df, avgdl = _get_prepared_bm25(chunks_path, chunks)
+    n_docs = len(chunks_ref)
     k1 = 1.5
     b = 0.75
 
     scored: list[tuple[float, dict[str, Any]]] = []
-    for ch, d_toks in zip(chunks, doc_tokens_list):
-        if not d_toks:
+    for ch, tf, dl in zip(chunks_ref, tf_list, dl_list):
+        if dl == 0:
             continue
-        tf = Counter(d_toks)
-        dl = len(d_toks)
+        raw_text = str(ch.get("text", "")).strip()
+        page_num = int(ch.get("page", 1) or 1)
+        hard_skip, downrank = _is_boilerplate_or_low_value(raw_text, page_num)
+        if hard_skip:
+            continue
+
         score = 0.0
         for term, q_freq in q_counts.items():
             f = tf.get(term, 0)
@@ -499,37 +633,24 @@ def query_eurocodes(
         if score <= 0.0:
             continue
 
-        # Boost exact Eurocode standard reference matches (e.g. EN 1991-4, EN 1998-4)
         doc_upper = f"{ch.get('doc_name', '')} {ch.get('clause_hint', '')}".upper()
         for ref in q_code_refs:
             if ref in doc_upper:
-                score *= 1.35
+                score *= 1.45
 
-        # Down-rank front-matter / CPD foreword boilerplate
-        raw_text = str(ch.get("text", "")).strip()
-        low_text = raw_text.lower()
-        page_num = int(ch.get("page", 1) or 1)
-        if page_num <= 10 and any(bp in low_text for bp in _BOILERPLATE_PHRASES):
-            score *= 0.15
+        if downrank:
+            score *= 0.05
 
-        # Domain-aware Eurocode part boosts / penalties
-        rag_domain = _detect_rag_domain(query)
-        if rag_domain == "bridge":
-            if any(c in doc_upper for c in ("EN 1991-2", "EN 1992-2", "EN 1993-2", "EN 1997-1")):
-                score *= 2.0
-            elif any(c in doc_upper for c in ("EN 1992-1-1", "EN 1990", "EN 1991-1-5", "EN 1991-1-6")):
-                score *= 1.35
-            if any(c in doc_upper for c in ("EN 1991-4", "EN 1998-4")):
-                score *= 0.20
-        elif rag_domain == "water_tower":
-            if any(c in doc_upper for c in ("EN 1991-4", "EN 1992-3", "EN 1998-4", "EN 1998-6", "EN 1991-1-4")):
-                score *= 1.85
-        elif rag_domain == "building":
-            if any(c in doc_upper for c in ("EN 1991-1-1", "EN 1992-1-1", "EN 1993-1-1", "EN 1996-1-1", "EN 1998-1")):
-                score *= 1.65
-        elif rag_domain == "footpath_civil":
-            if any(c in doc_upper for c in ("EN 1997-1", "EN 1991-1-1", "EN 1992-1-1", "EN 1990")):
-                score *= 1.65
+        if any(c in doc_upper for c in boost_codes):
+            score *= 2.0
+        if any(c in doc_upper for c in penalize_codes) and not any(c in q_code_refs for c in penalize_codes):
+            score *= 0.08
+
+        # Extra boost for canopy/freestanding wall/gate wind sections in EN 1991-1-4
+        if is_canopy_gate and "EN 1991-1-4" in doc_upper:
+            low_t = raw_text.lower()
+            if any(k in low_t for k in ("canopy", "7.3", "7.4", "freestanding", "solidity", "porosity", "shelter")):
+                score *= 1.45
 
         excerpt = raw_text if len(raw_text) <= 440 else raw_text[:437].rstrip() + "..."
         scored.append(
@@ -538,7 +659,7 @@ def query_eurocodes(
                 {
                     "doc_name": ch.get("doc_name", ""),
                     "clause_hint": ch.get("clause_hint", ""),
-                    "page": int(ch.get("page", 1) or 1),
+                    "page": page_num,
                     "score": round(score, 4),
                     "excerpt": excerpt,
                 },
@@ -547,3 +668,49 @@ def query_eurocodes(
 
     scored.sort(key=lambda item: item[0], reverse=True)
     return [item[1] for item in scored[: max(1, top_k)]]
+
+
+_FACET_TERMS: dict[str, str] = {
+    "system": "structural system stability bracing frame truss diaphragm",
+    "material": "concrete EN 1992 steel EN 1993 timber EN 1995 aluminium EN 1999 grade yield",
+    "actions": "EN 1990 EN 1991 wind pressure uplift traffic imposed load seismic",
+    "foundation": "EN 1997-1 foundation footing pile bearing geotechnical settlement subgrade",
+    "exposure_fire": "durability cover exposure fire resistance EN 1993-1-2 EN 1992-1-2 corrosion",
+}
+
+
+def retrieve_multi_facet(
+    brief: str,
+    facets: list[str] | tuple[str, ...] = ("system", "material", "actions", "foundation", "exposure_fire"),
+    *,
+    top_k_per_facet: int = 2,
+    top_k_total: int = 8,
+    corpus_dir: Path | str | None = None,
+    index_dir: Path | str | None = None,
+    auto_index: bool = True,
+) -> list[dict[str, Any]]:
+    """Run multi-facet Eurocode RAG retrieval using brief-derived domain boosts/penalties."""
+    clean_brief = (brief or "").strip()
+    profile = _compute_domain_boost_profile(clean_brief)
+    merged: dict[tuple[str, int, str], dict[str, Any]] = {}
+
+    for facet in facets:
+        f_terms = _FACET_TERMS.get(facet, facet)
+        q = f"{clean_brief} {f_terms}".strip()
+        hits = query_eurocodes(
+            q,
+            top_k=max(1, top_k_per_facet),
+            corpus_dir=corpus_dir,
+            index_dir=index_dir,
+            auto_index=auto_index,
+            boost_profile=profile,
+        )
+        for h in hits:
+            key = (str(h.get("doc_name", "")), int(h.get("page", 1)), str(h.get("excerpt", ""))[:80])
+            entry = dict(h)
+            entry["facet"] = facet
+            if key not in merged or float(entry.get("score", 0.0)) > float(merged[key].get("score", 0.0)):
+                merged[key] = entry
+
+    ranked = sorted(merged.values(), key=lambda x: -float(x.get("score", 0.0)))
+    return ranked[: max(1, top_k_total)]

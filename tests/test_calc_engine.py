@@ -180,7 +180,7 @@ def test_utilization_stays_realistic_and_pdf_report_generates(tmp_path: Path) ->
         "Design an elevated water tank tower for a 10-person bungalow in Thome, Nairobi",
         "Design a small road bridge to cross a 3 m-wide stream in Rongo for local road traffic",
     ):
-        synth = synthesize_structural_graph(brief=brief)
+        synth = synthesize_structural_graph(brief=brief, allow_fallback=True)
         calc = run_graph_analysis_and_checks(synth["graph"], auto_repair=True)
         assert calc["status"] == "PASS"
         assert 0.0 < calc["max_utilization"] <= 1.0

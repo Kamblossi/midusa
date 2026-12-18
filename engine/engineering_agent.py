@@ -1,45 +1,188 @@
-"""Dynamic Eurocode Inquiry & Design Basis Synthesis Engine (RAG + BYOK LLM + Deterministic Fallback)."""
+"""Dynamic Eurocode Inquiry, Uniclass Resolution & Locked FidelityContract Engine (100% SI Metric)."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Literal
+
+from pydantic import BaseModel, Field
 
 from engine.code_registry import get_kenya_code_status
-from engine.eurocode_rag import query_eurocodes
+from engine.eurocode_rag import query_eurocodes, retrieve_multi_facet
 from engine.llm_provider import call_llm_json
+from engine.primitives.ifc_schema import validate_ifc_entity
+from engine.primitives.uniclass_index import search_uniclass
 
-SYSTEM_PROMPT = """You are Midusa's Principal Structural & Civil Engineer operating strictly under Eurocodes (EN 1990, EN 1991, EN 1992, EN 1993, EN 1997, EN 1998) and the Kenya National Building Code 2024 / KS EN 1992-1-1:2004/NA:2025.
+
+# ---------------------------------------------------------------------------
+# Structured Fidelity Contract (Wave 2 -> Wave 1 Gate 2 Critic)
+# ---------------------------------------------------------------------------
+
+
+class FidelityContract(BaseModel):
+    """Locked dimensional, material, foundation, role, and link contract passed to Gate 2 critic."""
+
+    expected_levels_min: int | None = None
+    min_levels: int | None = None
+    expected_storeys: int | None = None
+    min_storeys: int | None = None
+    expected_height_range_mm: list[float] | None = None
+    z_bounds_mm: list[float] | None = None
+    expected_plan_x_range_mm: list[float] | None = None
+    x_bounds_mm: list[float] | None = None
+    expected_plan_y_range_mm: list[float] | None = None
+    y_bounds_mm: list[float] | None = None
+    required_materials: list[str] = Field(default_factory=list)
+    required_foundation_type: str | None = None
+    required_foundation_types: list[str] = Field(default_factory=list)
+    required_roles: list[str] = Field(default_factory=list)
+    required_link_types: list[str] = Field(default_factory=list)
+    required_ifc_facility: str | None = None
+    must_honor_answers: dict[str, Any] = Field(default_factory=dict)
+
+
+# Canonical SI parameter alias map (prevents duplicate q_allow + q_allow_kpa, fck + fc_mpa, etc.)
+_CANONICAL_PARAM_ALIASES: dict[str, str] = {
+    "q_allow": "q_allow_kpa",
+    "soil_bearing": "q_allow_kpa",
+    "bearing_capacity": "q_allow_kpa",
+    "allowable_bearing": "q_allow_kpa",
+    "allowable_bearing_kpa": "q_allow_kpa",
+    "fck": "fc_mpa",
+    "f_ck": "fc_mpa",
+    "fc": "fc_mpa",
+    "concrete_strength": "fc_mpa",
+    "concrete_grade_mpa": "fc_mpa",
+    "fy": "fy_mpa",
+    "fyk": "fy_mpa",
+    "f_y": "fy_mpa",
+    "steel_yield_mpa": "fy_mpa",
+    "vb0": "vb0_m_s",
+    "v_b0": "vb0_m_s",
+    "wind_speed": "vb0_m_s",
+    "wind_velocity": "vb0_m_s",
+    "live_load": "live_load_kpa",
+    "imposed_load": "live_load_kpa",
+    "qk": "live_load_kpa",
+    "storey_height": "clear_height_mm",
+    "storey_height_mm": "clear_height_mm",
+    "floor_height_mm": "clear_height_mm",
+    "storeys": "num_storeys",
+    "storey_count": "num_storeys",
+    "floors": "num_storeys",
+    "foundation": "foundation_type",
+    "foundation_system": "foundation_type",
+    "subgrade_ks": "subgrade_ks_kn_m3",
+    "ks_kn_m3": "subgrade_ks_kn_m3",
+    "cover": "cover_mm",
+    "c_nom": "cover_mm",
+    "span": "clear_span_mm",
+    "span_mm": "clear_span_mm",
+}
+
+_VALID_SI_NUMBER_UNITS = {
+    "mm", "m", "mpa", "kn", "kpa", "kn/m", "kn/m²", "kn/m³", "kn/m3",
+    "kg", "kg/m", "kg/m³", "m²", "m2", "m³", "m3", "m/s", "deg", "%", "ratio",
+}
+
+
+def canonicalize_param_key(key: str) -> str:
+    raw_orig = re.sub(r"[^A-Za-z0-9_]+", "_", (key or "").strip()).strip("_")
+    raw = raw_orig.lower()
+    return _CANONICAL_PARAM_ALIASES.get(raw, raw_orig)
+
+
+def _is_numeric_like(val: Any) -> bool:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return True
+    if val is None:
+        return False
+    s = str(val).strip()
+    if not s:
+        return False
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
+def _infer_input_type_and_unit(
+    raw_input_type: str | None,
+    raw_unit: str | None,
+    default_val: Any,
+    options: list[str],
+) -> tuple[str, str]:
+    """Enforce clean separation between `input_type` and numeric SI `unit` (prevents '4+ storeys mm')."""
+    u_raw = str(raw_unit or "").strip()
+    u_low = u_raw.lower()
+    it_raw = str(raw_input_type or "").strip().lower()
+
+    if it_raw in {"choice", "multi_choice", "boolean", "text"}:
+        # Choice/enum/boolean/text NEVER attach a dimensional unit suffix unless all options are strictly numeric
+        if it_raw == "choice" and options and all(_is_numeric_like(o) for o in options) and u_low in _VALID_SI_NUMBER_UNITS:
+            return "choice", u_raw
+        return it_raw, ""
+
+    if u_low in {"enum", "choice", "multi_choice", "boolean", "bool", "text", "val", "none", ""}:
+        if isinstance(default_val, bool):
+            return "boolean", ""
+        if options and all(_is_numeric_like(o) for o in options):
+            return "number", ""
+        return ("choice" if options else "text"), ""
+
+    # Default or options are non-numeric strings (e.g. "4+ storeys", "R60", "C30/37, B500B", "Piled foundation")
+    has_non_numeric_opt = bool(options) and any(not _is_numeric_like(o) for o in options)
+    if (default_val is not None and not _is_numeric_like(default_val)) or has_non_numeric_opt:
+        return ("choice" if options else "text"), ""
+
+    if u_low in _VALID_SI_NUMBER_UNITS or any(sym in u_raw for sym in ("mm", "MPa", "kN", "kPa", "m³", "m/s", "deg")):
+        return "number", u_raw
+    return ("choice" if options else "text"), ""
+
+
+SYSTEM_PROMPT = """You are Midusa's Principal Structural & Civil Engineer operating strictly under Eurocodes (EN 1990–EN 1998, KS EN 1992-1-1:2004/NA:2025), Kenya National Building Code 2024 (LN 47), Kenya Roads Design Manual, BS 8666:2020, IFC4X3_ADD2, and Uniclass 2015.
 
 RULES:
 1. Use 100% SI metric units ONLY (mm, m, MPa, kN, kPa, kg, m³, deg). NEVER use imperial units or ACI/ASCE/AISC references.
-2. Base your inquiry on the user's brief, prior answers, and the retrieved Eurocode excerpts provided.
-3. Ask 6–9 thorough, high-value, domain-specific engineering questions covering: (a) structural geometry/grid & spans, (b) member types & material grades, (c) connections/supports & soil/scour/wind/fire actions, and (d) CAD detailing/layout features. Keep all strings concise (1–2 sentences max) so the JSON response is compact and fast.
-4. If PRIOR QUESTIONS are provided in the prompt, preserve their exact `id` and question list unless fresh questions are explicitly requested.
-5. Return a single valid JSON object matching this exact schema:
+2. Base your inquiry on the user's brief, Uniclass 2015 candidates, IFC4X3_ADD2 facility context, prior answers, and the multi-facet Eurocode RAG excerpts provided.
+3. Generate 6–10 structure-specific engineering questions covering:
+   (a) geometry, footprint, spans, levels/storeys,
+   (b) primary material grades & cross-section families,
+   (c) lateral / roof / wall system & openings,
+   (d) connections / bearings / supports / soil bearing / scour / anchorage,
+   (e) site actions (wind, seismic, traffic, imposed, fire, porosity),
+   (f) CAD/BBS/IFC detailing deliverables.
+4. Separate `input_type` ("number" | "choice" | "multi_choice" | "boolean" | "text") from `unit`! Set `unit` to "" whenever `input_type` is "choice", "multi_choice", "boolean", or "text" (NEVER emit `"4+ storeys mm"` or `"R60 enum"`). Use SI units ONLY when `input_type` is `"number"`.
+5. Every question MUST include `maps_to_param` pointing to ONE canonical snake_case SI parameter key (never duplicate aliases like `q_allow` + `q_allow_kpa` or `fck` + `fc_mpa`).
+6. If PRIOR QUESTIONS are provided with `refresh_questions=False`, preserve their exact `id` and question list.
+7. Return ONLY a single valid JSON object matching:
 {
   "project_summary": "concise technical summary of the structure and site context",
+  "ifc_facility_type": "IfcBuilding | IfcBridge | IfcRoad | IfcFacility",
   "governing_codes": ["EN 1990:2002", "..."],
-  "recommended_recipe": "rc_pad_footing | rc_column | rc_beam | rc_slab | steel_base_plate | retaining_wall | layout_roof_spec | null",
+  "recommended_recipe": null,
   "questions": [
     {
       "id": "snake_case_id",
+      "maps_to_param": "canonical_si_key",
       "question": "Clear engineering question for the user",
-      "eurocode_basis": "e.g. EN 1991-4 §3.1 / EN 1997-1 §6.5",
+      "eurocode_basis": "e.g. EN 1991-1-4 §7.3",
       "why_it_matters": "Why this parameter governs member sizing, stability, or durability",
+      "input_type": "number | choice | multi_choice | boolean | text",
       "suggested_si_default": 3000,
-      "unit": "mm | m | MPa | kN | kPa | kg | m³ | deg | enum",
-      "options": ["optional", "choices", "or empty list"]
+      "unit": "mm | m | MPa | kN | kPa | kN/m³ | kg | m³ | m/s | deg | ''",
+      "options": ["optional", "choices"]
     }
   ],
   "si_parameters": [
     {
-      "key": "snake_case_param_key",
+      "key": "canonical_si_key",
       "label": "Human-readable SI label",
-      "unit": "mm | m | MPa | kN | kPa | kg | m³ | deg",
-      "value": 30,
+      "unit": "mm | m | MPa | kN | kPa | kN/m³ | kg | m³ | m/s | deg | ''",
+      "value": 3000,
       "source": "brief | user_answer | eurocode_default",
       "rationale": "Eurocode/engineering justification"
     }
@@ -47,47 +190,30 @@ RULES:
 }"""
 
 
-def _build_rag_query(brief: str, answers: dict[str, Any]) -> str:
-    low = f"{brief} {' '.join(f'{k} {v}' for k, v in answers.items())}".lower()
-    terms = [brief.strip()]
-    if any(w in low for w in ("tank", "water", "tower", "elevated", "reservoir")):
-        terms.append("EN 1991-4 silos tanks EN 1998-4 EN 1998-6 towers wind EN 1991-1-4 concrete EN 1992-1-1 steel EN 1993-1-1")
-    elif any(w in low for w in ("warehouse", "shed", "portal", "truss", "industrial", "factory")):
-        terms.append("EN 1993-1-1 steel EN 1991-1-4 wind EN 1991-1-1 imposed roof EN 1997-1 pad foundation")
-    elif any(w in low for w in ("storey", "story", "building", "apartment", "house", "office", "floor")):
-        terms.append("EN 1990 combinations EN 1991-1-1 imposed loads EN 1992-1-1 column beam slab EN 1998-1 seismic")
-    elif any(w in low for w in ("retaining", "basement", "earth", "slope")):
-        terms.append("EN 1997-1 geotechnical retaining earth pressure sliding overturning EN 1992-1-1 cover")
-    elif any(w in low for w in ("footpath", "sidewalk", "pavement", "walkway", "slab on grade", "winkler")):
-        terms.append("EN 1991-2 pedestrian footpath EN 1992-1-1 concrete slab EN 1997-1 subgrade Winkler Kenya Roads")
-    elif any(w in low for w in ("culvert", "bridge", "drainage", "crossing")):
-        terms.append("EN 1991-2 traffic loads bridges EN 1992-2 concrete bridges EN 1997-1 geotechnical")
+def _recommend_ifc_facility(brief: str, uniclass_hits: list[dict[str, Any]]) -> str:
+    low = (brief or "").lower()
+    if any(re.search(rf"\b{w}\b", low) for w in ("bridge", "culvert", "viaduct", "footbridge")):
+        fac = "IfcBridge"
+    elif any(re.search(rf"\b{w}\b", low) for w in ("road", "footpath", "sidewalk", "pavement", "highway", "walkway")):
+        fac = "IfcRoad"
+    elif any(re.search(rf"\b{w}\b", low) for w in ("gate", "gazebo", "canopy", "mast", "tower", "tank", "silo", "fence")):
+        fac = "IfcFacility" if any(w in low for w in ("gate", "fence", "mast")) else "IfcBuilding"
     else:
-        terms.append("EN 1990 basis of design EN 1992-1-1 concrete EN 1997-1 foundations")
-    return " ".join(terms)
-
-
-def _detect_typology(brief: str) -> str:
-    low = brief.lower()
-    if any(w in low for w in ("canopy", "petrol", "fuel", "forecourt", "filling station", "service station", "awning", "carport")):
-        return "steel_canopy"
-    if any(w in low for w in ("tank", "water", "tower", "cistern", "reservoir")):
-        return "water_tank_tower"
-    if any(w in low for w in ("footpath", "sidewalk", "pavement", "walkway", "slab on grade", "winkler")):
-        return "footpath_civil"
-    if any(w in low for w in ("culvert", "bridge", "drainage", "crossing")):
-        return "culvert_bridge"
-    if any(w in low for w in ("warehouse", "portal", "shed", "hangar", "factory", "workshop")):
-        return "warehouse_steel"
-    if any(w in low for w in ("storey", "story", "multi-storey", "multistorey", "apartment", "block", "building")):
-        return "multistorey_rc"
-    if any(w in low for w in ("retaining", "basement", "wall")):
-        return "retaining_structure"
-    return "general_structural"
+        u_txt = " ".join(str(u.get("title", "")).lower() for u in uniclass_hits)
+        if "bridge" in u_txt:
+            fac = "IfcBridge"
+        elif "road" in u_txt or "paving" in u_txt:
+            fac = "IfcRoad"
+        else:
+            fac = "IfcBuilding"
+    ok, _ = validate_ifc_entity(fac)
+    return fac if ok else "IfcBuilding"
 
 
 def _extract_si_hints(brief: str) -> dict[str, Any]:
     hints: dict[str, Any] = {}
+    low = (brief or "").lower()
+
     m_people = re.search(r"\b(\d+|six|four|five|eight|ten)\s*[-\s]*person\b", brief, re.IGNORECASE)
     word_map = {"four": 4, "five": 5, "six": 6, "eight": 8, "ten": 10}
     if m_people:
@@ -101,53 +227,148 @@ def _extract_si_hints(brief: str) -> dict[str, Any]:
     if m_m3:
         hints["tank_volume_m3"] = float(m_m3.group(1))
 
-    m_height = re.search(r"(\d+(?:\.\d+)?)\s*m\s*(?:high|tall|height|elevation|tower)?", brief, re.IGNORECASE)
-    if m_height:
-        val = float(m_height.group(1))
-        if 1.0 <= val <= 60.0:
+    m_storeys = re.search(r"\b(\d+)\s*[-\s]*(?:storey|storeys|story|stories|floor|floors|level|levels)\b", brief, re.IGNORECASE)
+    if m_storeys:
+        hints["num_storeys"] = max(1, int(m_storeys.group(1)))
+
+    # Match W x H in mm (e.g. 4000 x 2100 mm or 3000 x 3000 mm)
+    m_dim_mm = re.search(r"(\d{3,5})\s*(?:mm)?\s*[x×]\s*(\d{3,5})\s*mm", brief, re.IGNORECASE)
+    if m_dim_mm:
+        hints["plan_x_mm"] = float(m_dim_mm.group(1))
+        hints["plan_y_mm"] = float(m_dim_mm.group(2))
+
+    m_span_m = re.search(r"(\d+(?:\.\d+)?)\s*m\b(?:\s*(?:clear\s*)?(?:span|wide|width|stream|bridge|culvert|crossing))?", brief, re.IGNORECASE)
+    if m_span_m and "m³" not in m_span_m.group(0) and "m3" not in m_span_m.group(0):
+        val = float(m_span_m.group(1))
+        if 1.0 <= val <= 120.0:
             hints["height_m"] = val
             hints["span_mm"] = int(round(val * 1000.0))
 
-    m_fc = re.search(r"(?:c|fck|f'?c)\s*[-:]?\s*(\d{2})\b", brief, re.IGNORECASE)
+    m_scour = re.search(r"(\d{3,4})\s*mm\s*(?:deep\s*)?scour|scour(?:\s*depth)?\s*(?:of\s*)?(\d{3,4})\s*mm", brief, re.IGNORECASE)
+    if m_scour:
+        hints["scour_depth_mm"] = float(m_scour.group(1) or m_scour.group(2))
+
+    m_fc = re.search(r"(?:c(\d{2})/\d{2}|(?:fck|f'?c)\s*[-:]?\s*(\d{2}))\b", brief, re.IGNORECASE)
     if m_fc:
-        hints["fc_mpa"] = float(m_fc.group(1))
+        hints["fc_mpa"] = float(m_fc.group(1) or m_fc.group(2))
+
+    m_fy = re.search(r"\bs(235|275|355|460)\b", low)
+    if m_fy:
+        hints["fy_mpa"] = float(m_fy.group(1))
+
+    m_wind = re.search(r"(\d+(?:\.\d+)?)\s*m/s", low)
+    if m_wind:
+        hints["vb0_m_s"] = float(m_wind.group(1))
+
+    m_q = re.search(r"(\d+(?:\.\d+)?)\s*kpa\s*(?:soil|bearing|allowable)?", low)
+    if m_q and "wind" not in low[max(0, m_q.start() - 12):m_q.start()]:
+        hints["q_allow_kpa"] = float(m_q.group(1))
+
     return hints
+
+
+def _detect_inquiry_focus(brief: str) -> str:
+    low = (brief or "").lower()
+    if any(w in low for w in ("canopy", "petrol", "fuel", "forecourt", "filling station", "service station", "awning", "carport")):
+        return "steel_canopy"
+    if any(w in low for w in ("gazebo", "tent", "marquee", "pop-up", "popup")):
+        return "gazebo_canopy"
+    if any(w in low for w in ("gate", "sliding gate", "swing gate", "palisade", "fence")):
+        return "steel_gate"
+    if any(w in low for w in ("container", "iso 668", "modular box", "shipping container")):
+        return "container_modular"
+    if any(w in low for w in ("tank", "water", "tower", "cistern", "reservoir", "silo")):
+        return "water_tank_tower"
+    if any(w in low for w in ("footpath", "sidewalk", "pavement", "walkway", "slab on grade", "winkler")):
+        return "footpath_civil"
+    if any(w in low for w in ("culvert", "bridge", "drainage", "crossing", "footbridge")):
+        return "culvert_bridge"
+    if any(w in low for w in ("warehouse", "portal", "shed", "hangar", "factory", "workshop")):
+        return "warehouse_steel"
+    if any(w in low for w in ("storey", "storeys", "story", "apartment", "block", "building", "house", "office")):
+        return "multistorey_building"
+    return "general_structural"
+
+
+def _build_rag_query(brief: str, answers: dict[str, Any]) -> str:
+    terms = [brief.strip()]
+    if answers:
+        terms.append(" ".join(f"{k} {v}" for k, v in answers.items() if v not in (None, "")))
+    return " ".join(t for t in terms if t)
 
 
 def _deterministic_inquiry(
     brief: str,
     answers: dict[str, Any],
     citations: list[dict[str, Any]],
+    uniclass_matches: list[dict[str, Any]],
+    ifc_facility_type: str,
 ) -> dict[str, Any]:
-    typology = _detect_typology(brief)
+    focus = _detect_inquiry_focus(brief)
     hints = _extract_si_hints(brief)
     ke_status = get_kenya_code_status()
     governing_codes = list(ke_status.get("active_codes", []))
 
     def _ans(key: str, default: Any) -> tuple[Any, str]:
-        if key in answers and answers[key] not in (None, ""):
-            return answers[key], "user_answer"
+        canon = canonicalize_param_key(key)
+        for cand in (key, canon):
+            if cand in answers and answers[cand] not in (None, ""):
+                return answers[cand], "user_answer"
         return default, "eurocode_default"
 
     questions: list[dict[str, Any]] = []
     si_parameters: list[dict[str, Any]] = []
     recommended_recipe: str | None = None
 
-    if typology == "steel_canopy":
+    def _q(
+        qid: str,
+        question: str,
+        basis: str,
+        why: str,
+        default_val: Any,
+        unit: str = "",
+        options: list[str] | None = None,
+        input_type: str | None = None,
+        maps_to: str | None = None,
+    ) -> dict[str, Any]:
+        opts = list(options or [])
+        it, clean_u = _infer_input_type_and_unit(input_type, unit, default_val, opts)
+        return {
+            "id": qid,
+            "maps_to_param": canonicalize_param_key(maps_to or qid),
+            "question": question,
+            "eurocode_basis": basis,
+            "why_it_matters": why,
+            "input_type": it,
+            "suggested_si_default": default_val,
+            "unit": clean_u,
+            "options": opts,
+        }
+
+    def _p(key: str, label: str, unit: str, value: Any, source: str, rationale: str) -> dict[str, Any]:
+        return {
+            "key": canonicalize_param_key(key),
+            "label": label,
+            "unit": unit,
+            "value": value,
+            "source": source,
+            "rationale": rationale,
+        }
+
+    if focus == "steel_canopy":
         governing_codes.extend([
             "EN 1991-1-4:2005 (Wind Actions on Canopy Roofs §7.3)",
             "EN 1993-1-1:2005 (Design of Steel Structures)",
             "EN 1993-1-2:2005 (Structural Fire Design)",
             "EN 1993-1-8:2005 (Moment Connections & Base Plates)",
         ])
-        recommended_recipe = None
         col_sp_val, col_sp_src = _ans("column_spacing_mm", hints.get("span_mm", 12000))
         clear_h_val, clear_h_src = _ans("clear_height_mm", 5500)
         wid_val, wid_src = _ans("canopy_width_mm", 8000)
         cant_val, cant_src = _ans("cantilever_mm", 2500)
-        fy_val, fy_src = _ans("fy_mpa", 355)
-        soil_val, soil_src = _ans("q_allow_kpa", 300)
-        wind_val, wind_src = _ans("vb0_m_s", 30)
+        fy_val, fy_src = _ans("fy_mpa", hints.get("fy_mpa", 355))
+        soil_val, soil_src = _ans("q_allow_kpa", hints.get("q_allow_kpa", 300))
+        wind_val, wind_src = _ans("vb0_m_s", hints.get("vb0_m_s", 30))
         fire_val, fire_src = _ans("fire_rating", "R60")
         slope_val, slope_src = _ans("roof_slope_deg", 3.0)
         try:
@@ -160,93 +381,29 @@ def _deterministic_inquiry(
             f"v_b,0 = {wind_val} m/s, q_allow = {soil_val} kPa) designed under EN 1993-1-1, EN 1991-1-4, and EN 1993-1-2."
         )
         questions = [
-            {
-                "id": "column_spacing_mm",
-                "question": "What longitudinal column spacing (mm) is required along the pump islands?",
-                "eurocode_basis": "EN 1993-1-1 §6.2 & §7.2 (Longitudinal spine girder bending & L/250 deflection)",
-                "why_it_matters": "Governs primary longitudinal girder depth, purlin spacing, and foundation reaction.",
-                "suggested_si_default": 12000,
-                "unit": "mm",
-                "options": ["8000", "10000", "12000", "15000"],
-            },
-            {
-                "id": "clear_height_mm",
-                "question": "What minimum clear headroom (mm) is required from forecourt slab to canopy soffit?",
-                "eurocode_basis": "Kenya National Building Code 2024 & EN 1993-1-1 §6.3 (Column buckling length)",
-                "why_it_matters": "Sets tanker clearance and effective buckling length of cantilever/portal columns.",
-                "suggested_si_default": 5500,
-                "unit": "mm",
-                "options": ["4800", "5200", "5500", "6000"],
-            },
-            {
-                "id": "canopy_width_mm",
-                "question": "What is the main transverse bay width (mm) between column lines (or spine width)?",
-                "eurocode_basis": "EN 1993-1-1 §6.2 (Transverse rafter span & portal action)",
-                "why_it_matters": "Determines rafter section size and transverse wind moment.",
-                "suggested_si_default": 8000,
-                "unit": "mm",
-                "options": ["6000", "8000", "10000", "12000"],
-            },
-            {
-                "id": "cantilever_mm",
-                "question": "What eaves cantilever overhang (mm) is required beyond the outer columns?",
-                "eurocode_basis": "EN 1991-1-4 §7.3 (Canopy roof net pressure & uplift coefficients)",
-                "why_it_matters": "Cantilever overhangs experience high peak wind uplift and tip deflection (L/180).",
-                "suggested_si_default": 2500,
-                "unit": "mm",
-                "options": ["1500", "2500", "3000", "4000"],
-            },
-            {
-                "id": "fy_mpa",
-                "question": "Confirm structural steel grade yield strength f_y (MPa)?",
-                "eurocode_basis": "EN 1993-1-1 Table 3.1 (S275 = 275 MPa, S355 = 355 MPa)",
-                "why_it_matters": "Higher-strength S355 reduces member weight on long 12 m spans and cantilevers.",
-                "suggested_si_default": 355,
-                "unit": "MPa",
-                "options": ["275", "355"],
-            },
-            {
-                "id": "vb0_m_s",
-                "question": "What is the site basic wind velocity v_b,0 (m/s)?",
-                "eurocode_basis": "EN 1991-1-4 §4.2 & §7.3 (Free-standing canopy uplift & drag)",
-                "why_it_matters": "Governs net uplift reversal on roof purlins, rafters, and holding-down bolts.",
-                "suggested_si_default": 30,
-                "unit": "m/s",
-                "options": ["24", "26", "30", "34"],
-            },
-            {
-                "id": "q_allow_kpa",
-                "question": "What is the allowable soil bearing capacity q_allow (kPa) at founding level?",
-                "eurocode_basis": "EN 1997-1 §6.5 (Pad footing bearing & overturning stability)",
-                "why_it_matters": "Sets pad footing dimensions under combined wind overturning and axial load.",
-                "suggested_si_default": 300,
-                "unit": "kPa",
-                "options": ["150", "200", "250", "300"],
-            },
-            {
-                "id": "fire_rating",
-                "question": "What structural fire resistance rating is required for the fuel forecourt canopy?",
-                "eurocode_basis": "EN 1993-1-2 §4.2 & Kenya Building Code 2024 Fire Safety",
-                "why_it_matters": "Determines intumescent coating thickness or critical steel temperature check.",
-                "suggested_si_default": "R60",
-                "unit": "enum",
-                "options": ["R30", "R60", "R90"],
-            },
+            _q("column_spacing_mm", "What longitudinal column spacing (mm) is required along the pump islands?", "EN 1993-1-1 §6.2 & §7.2", "Governs primary longitudinal girder depth, purlin spacing, and foundation reaction.", 12000, "mm", ["8000", "10000", "12000", "15000"], "number"),
+            _q("clear_height_mm", "What minimum clear headroom (mm) is required from forecourt slab to canopy soffit?", "Kenya Building Code 2024 & EN 1993-1-1 §6.3", "Sets tanker clearance and effective buckling length of columns.", 5500, "mm", ["4800", "5200", "5500", "6000"], "number"),
+            _q("canopy_width_mm", "What is the main transverse bay width (mm) between column lines?", "EN 1993-1-1 §6.2", "Determines rafter section size and transverse wind moment.", 8000, "mm", ["6000", "8000", "10000", "12000"], "number"),
+            _q("cantilever_mm", "What eaves cantilever overhang (mm) is required beyond the outer columns?", "EN 1991-1-4 §7.3", "Cantilever overhangs experience peak wind uplift and tip deflection.", 2500, "mm", ["1500", "2500", "3000", "4000"], "number"),
+            _q("fy_mpa", "Confirm structural steel grade yield strength f_y (MPa)?", "EN 1993-1-1 Table 3.1", "Higher-strength S355 reduces member weight on long spans.", 355, "MPa", ["275", "355"], "number"),
+            _q("vb0_m_s", "What is the site basic wind velocity v_b,0 (m/s)?", "EN 1991-1-4 §4.2 & §7.3", "Governs net uplift reversal on roof purlins, rafters, and anchors.", 30, "m/s", ["24", "26", "30", "34"], "number"),
+            _q("q_allow_kpa", "What is the allowable soil bearing capacity q_allow (kPa) at founding level?", "EN 1997-1 §6.5", "Sets pad footing dimensions under combined wind overturning and axial load.", 300, "kPa", ["150", "200", "250", "300"], "number"),
+            _q("fire_rating", "What structural fire resistance rating is required for the canopy?", "EN 1993-1-2 §4.2 & Kenya Building Code 2024", "Determines intumescent coating or critical steel temperature check.", "R60", "", ["R30", "R60", "R90"], "choice"),
         ]
         si_parameters = [
-            {"key": "column_spacing_mm", "label": "Column Spacing", "unit": "mm", "value": col_sp_val, "source": col_sp_src, "rationale": "Longitudinal bay spacing along pump islands."},
-            {"key": "clear_height_mm", "label": "Clear Headroom", "unit": "mm", "value": clear_h_val, "source": clear_h_src, "rationale": "Tanker clearance above forecourt slab."},
-            {"key": "canopy_width_mm", "label": "Main Canopy Width", "unit": "mm", "value": wid_val, "source": wid_src, "rationale": "Transverse frame span."},
-            {"key": "cantilever_mm", "label": "Eaves Cantilever", "unit": "mm", "value": cant_val, "source": cant_src, "rationale": "EN 1991-1-4 §7.3 overhang uplift zone."},
-            {"key": "roof_slope_deg", "label": "Roof Drainage Slope", "unit": "deg", "value": slope_val, "source": slope_src, "rationale": "Minimum fall for rainwater runoff."},
-            {"key": "fy_mpa", "label": "Steel Yield Strength (fy)", "unit": "MPa", "value": fy_val, "source": fy_src, "rationale": "EN 1993-1-1 Table 3.1 steel grade."},
-            {"key": "vb0_m_s", "label": "Basic Wind Velocity (vb,0)", "unit": "m/s", "value": wind_val, "source": wind_src, "rationale": "EN 1991-1-4 §4.2 wind action basis."},
-            {"key": "wind_pressure_kpa", "label": "Basic Wind Pressure (qb)", "unit": "kPa", "value": qb_kpa, "source": "derived_si", "rationale": "EN 1991-1-4 §4.5: qb = 0.5 × 1.25 × vb,0²."},
-            {"key": "q_allow_kpa", "label": "Allowable Bearing Pressure", "unit": "kPa", "value": soil_val, "source": soil_src, "rationale": "EN 1997-1 §6.5 pad footing bearing."},
-            {"key": "fire_rating", "label": "Fire Resistance Rating", "unit": "enum", "value": fire_val, "source": fire_src, "rationale": "EN 1993-1-2 forecourt fire protection."},
+            _p("column_spacing_mm", "Column Spacing", "mm", col_sp_val, col_sp_src, "Longitudinal bay spacing."),
+            _p("clear_height_mm", "Clear Headroom", "mm", clear_h_val, clear_h_src, "Tanker clearance above forecourt slab."),
+            _p("canopy_width_mm", "Main Canopy Width", "mm", wid_val, wid_src, "Transverse frame span."),
+            _p("cantilever_mm", "Eaves Cantilever", "mm", cant_val, cant_src, "EN 1991-1-4 §7.3 overhang uplift zone."),
+            _p("roof_slope_deg", "Roof Drainage Slope", "deg", slope_val, slope_src, "Minimum fall for rainwater runoff."),
+            _p("fy_mpa", "Steel Yield Strength (fy)", "MPa", fy_val, fy_src, "EN 1993-1-1 Table 3.1 steel grade."),
+            _p("vb0_m_s", "Basic Wind Velocity (vb,0)", "m/s", wind_val, wind_src, "EN 1991-1-4 §4.2 wind action basis."),
+            _p("wind_pressure_kpa", "Basic Wind Pressure (qb)", "kPa", qb_kpa, "derived_si", "EN 1991-1-4 §4.5: qb = 0.5 × 1.25 × vb,0²."),
+            _p("q_allow_kpa", "Allowable Bearing Pressure", "kPa", soil_val, soil_src, "EN 1997-1 §6.5 pad footing bearing."),
+            _p("fire_rating", "Fire Resistance Rating", "", fire_val, fire_src, "EN 1993-1-2 forecourt fire protection."),
         ]
 
-    elif typology == "water_tank_tower":
+    elif focus == "water_tank_tower":
         governing_codes.extend([
             "EN 1991-1-4:2005 (Wind Actions on Structures)",
             "EN 1991-4:2006 (Actions on Silos and Tanks)",
@@ -255,111 +412,207 @@ def _deterministic_inquiry(
         ])
         recommended_recipe = "rc_pad_footing"
         occ = hints.get("occupants", 6)
-        default_vol = hints.get("tank_volume_m3", round(max(2.0, occ * 0.5), 1))  # 500 L/person buffer
+        default_vol = hints.get("tank_volume_m3", round(max(2.0, occ * 0.5), 1))
         vol_val, vol_src = _ans("tank_volume_m3", default_vol)
         elev_val, elev_src = _ans("tower_height_mm", int(round(hints.get("height_m", 6.0) * 1000)))
-        soil_val, soil_src = _ans("q_allow_kpa", 150)
-        wind_val, wind_src = _ans("vb0_m_s", 24)
+        soil_val, soil_src = _ans("q_allow_kpa", hints.get("q_allow_kpa", 150))
+        wind_val, wind_src = _ans("vb0_m_s", hints.get("vb0_m_s", 24))
         frame_val, frame_src = _ans("tower_frame_material", "Braced Structural Steel (S275)")
         fc_val, fc_src = _ans("fc_mpa", hints.get("fc_mpa", 25))
-
         try:
             water_kn = round(float(vol_val) * 9.81, 2)
         except (TypeError, ValueError):
             water_kn = 29.43
-
         try:
             qb_kpa = round(0.5 * 1.25 * (float(wind_val) ** 2) / 1000.0, 3)
         except (TypeError, ValueError):
             qb_kpa = 0.36
-
         project_summary = (
             f"Elevated domestic water tank tower ({vol_val} m³ / {water_kn} kN water load, "
             f"{elev_val} mm clear height, q_allow = {soil_val} kPa, v_b,0 = {wind_val} m/s) "
             f"for {occ}-person residence ({frame_val}). Designed under EN 1991-4, EN 1991-1-4 wind, "
             f"EN 1998-1/6 seismic, and EN 1997-1 foundation bearing."
         )
-
         questions = [
-            {
-                "id": "tank_volume_m3",
-                "question": f"What total storage capacity (m³) should the elevated tank hold for the {occ}-person household?",
-                "eurocode_basis": "EN 1991-4 §2 / EN 1990 §4.1.2 (Variable liquid action Q_k)",
-                "why_it_matters": "Determines characteristic water weight (9.81 kN/m³) and seismic mass at the tower head.",
-                "suggested_si_default": default_vol,
-                "unit": "m³",
-                "options": ["2.0", "3.0", "5.0", "10.0"],
-            },
-            {
-                "id": "tower_height_mm",
-                "question": "What clear elevation (mm) is required from ground level to the tank soffit for gravity head?",
-                "eurocode_basis": "EN 1991-1-4 §7.3 & EN 1998-6 (Slender tower wind & seismic overturning)",
-                "why_it_matters": "Controls overturning moment arm at the base, leg buckling slenderness, and foundation uplift.",
-                "suggested_si_default": 6000,
-                "unit": "mm",
-                "options": ["4500", "6000", "7500", "9000"],
-            },
-            {
-                "id": "q_allow_kpa",
-                "question": "What is the site allowable soil bearing pressure (kPa) — e.g. Isinya red/volcanic soil vs. expansive black cotton clay?",
-                "eurocode_basis": "EN 1997-1 §6.5 & Kenya Building Code 2024 Part VI",
-                "why_it_matters": "Expansive black cotton soils require deeper founding or pad/pile replacement to prevent differential settlement.",
-                "suggested_si_default": 150,
-                "unit": "kPa",
-                "options": ["100", "150", "200", "250"],
-            },
-            {
-                "id": "tower_frame_material",
-                "question": "Which structural framing system will support the tank?",
-                "eurocode_basis": "EN 1993-1-1 (Steel) vs. KS EN 1992-1-1 (Reinforced Concrete)",
-                "why_it_matters": "Governs self-weight, lateral bracing details, and base-plate vs. RC stub anchorage.",
-                "suggested_si_default": "Braced Structural Steel (S275)",
-                "unit": "enum",
-                "options": ["Braced Structural Steel (S275)", "Reinforced Concrete Frame (C25/30)"],
-            },
-            {
-                "id": "vb0_m_s",
-                "question": "Confirm fundamental basic wind velocity v_b,0 (m/s) for the open plateau exposure?",
-                "eurocode_basis": "EN 1991-1-4 §4.2 (Peak velocity pressure q_p(z))",
-                "why_it_matters": "Exposed plains experience unobstructed wind gusts acting on the tank and tower.",
-                "suggested_si_default": 24,
-                "unit": "m/s",
-                "options": ["22", "24", "26", "28"],
-            },
-            {
-                "id": "fc_mpa",
-                "question": "What characteristic concrete strength f_ck (MPa) should be used for the pad footings?",
-                "eurocode_basis": "KS EN 1992-1-1 Table 3.1 / NA:2025 (Ground contact durability)",
-                "why_it_matters": "Governs foundation punching shear, anchor bolt pullout, and durability in soil.",
-                "suggested_si_default": 25,
-                "unit": "MPa",
-                "options": ["25", "30", "35"],
-            },
+            _q("tank_volume_m3", f"What total storage capacity (m³) should the elevated tank hold for the {occ}-person household?", "EN 1991-4 §2 / EN 1990 §4.1.2", "Determines characteristic water weight (9.81 kN/m³) and seismic mass.", default_vol, "m³", ["2.0", "3.0", "5.0", "10.0"], "number"),
+            _q("tower_height_mm", "What clear elevation (mm) is required from ground level to the tank soffit?", "EN 1991-1-4 §7.3 & EN 1998-6", "Controls overturning moment arm and leg buckling slenderness.", 6000, "mm", ["4500", "6000", "7500", "9000"], "number"),
+            _q("q_allow_kpa", "What is the site allowable soil bearing pressure (kPa)?", "EN 1997-1 §6.5 & Kenya Building Code 2024", "Governs pad footing sizing and settlement control.", 150, "kPa", ["100", "150", "200", "250"], "number"),
+            _q("tower_frame_material", "Which structural framing system will support the tank?", "EN 1993-1-1 vs. KS EN 1992-1-1", "Governs self-weight, lateral bracing details, and anchorage.", "Braced Structural Steel (S275)", "", ["Braced Structural Steel (S275)", "Reinforced Concrete Frame (C25/30)"], "choice"),
+            _q("vb0_m_s", "Confirm fundamental basic wind velocity v_b,0 (m/s)?", "EN 1991-1-4 §4.2", "Sets wind pressure acting on tank and staging tower.", 24, "m/s", ["22", "24", "26", "28"], "number"),
+            _q("fc_mpa", "What characteristic concrete strength f_ck (MPa) should be used for the pad footings?", "KS EN 1992-1-1 Table 3.1 / NA:2025", "Governs foundation punching shear and durability in soil.", 25, "MPa", ["25", "30", "35"], "number"),
         ]
-
         si_parameters = [
-            {"key": "tank_volume_m3", "label": "Tank Storage Volume", "unit": "m³", "value": vol_val, "source": "brief" if "tank_volume_m3" in hints else vol_src, "rationale": "EN 1991-4 characteristic liquid storage volume (1 m³ = 1,000 L)."},
-            {"key": "P_live_kn", "label": "Characteristic Water Load (Qk)", "unit": "kN", "value": water_kn, "source": "derived_si", "rationale": "EN 1991-1-1 Annex A: unit weight of water = 9.81 kN/m³ × tank volume."},
-            {"key": "tower_height_mm", "label": "Tower Clear Height", "unit": "mm", "value": elev_val, "source": "brief" if "height_m" in hints else elev_src, "rationale": "Gravity head elevation above finished ground level."},
-            {"key": "q_allow_kpa", "label": "Allowable Bearing Pressure", "unit": "kPa", "value": soil_val, "source": soil_src, "rationale": "EN 1997-1 §6.5 presumed bearing resistance for pad sizing."},
-            {"key": "fc_mpa", "label": "Foundation Concrete (fck)", "unit": "MPa", "value": fc_val, "source": fc_src, "rationale": "KS EN 1992-1-1 Table 3.1 / NA:2025 minimum structural grade C25/30."},
-            {"key": "vb0_m_s", "label": "Basic Wind Velocity (vb,0)", "unit": "m/s", "value": wind_val, "source": wind_src, "rationale": "EN 1991-1-4 §4.2 open-terrain wind action basis."},
-            {"key": "wind_pressure_kpa", "label": "Basic Wind Pressure (qb)", "unit": "kPa", "value": qb_kpa, "source": "derived_si", "rationale": "EN 1991-1-4 §4.5: qb = 0.5 × 1.25 kg/m³ × vb,0²."},
-            {"key": "tower_frame_material", "label": "Tower Framing System", "unit": "enum", "value": frame_val, "source": frame_src, "rationale": "Governs EN 1993-1-1 steel vs. EN 1992-1-1 RC member checks."},
+            _p("tank_volume_m3", "Tank Storage Volume", "m³", vol_val, "brief" if "tank_volume_m3" in hints else vol_src, "EN 1991-4 characteristic liquid storage volume."),
+            _p("P_live_kn", "Characteristic Water Load (Qk)", "kN", water_kn, "derived_si", "EN 1991-1-1 Annex A: 9.81 kN/m³ × tank volume."),
+            _p("tower_height_mm", "Tower Clear Height", "mm", elev_val, "brief" if "height_m" in hints else elev_src, "Gravity head elevation above ground."),
+            _p("q_allow_kpa", "Allowable Bearing Pressure", "kPa", soil_val, soil_src, "EN 1997-1 §6.5 presumed bearing resistance."),
+            _p("fc_mpa", "Foundation Concrete (fck)", "MPa", fc_val, fc_src, "KS EN 1992-1-1 Table 3.1 minimum structural grade."),
+            _p("vb0_m_s", "Basic Wind Velocity (vb,0)", "m/s", wind_val, wind_src, "EN 1991-1-4 §4.2 wind action basis."),
+            _p("wind_pressure_kpa", "Basic Wind Pressure (qb)", "kPa", qb_kpa, "derived_si", "EN 1991-1-4 §4.5: qb = 0.5 × 1.25 × vb,0²."),
+            _p("tower_frame_material", "Tower Framing System", "", frame_val, frame_src, "Governs EN 1993-1-1 vs. EN 1992-1-1 checks."),
         ]
 
-    elif typology == "footpath_civil":
+    elif focus == "culvert_bridge":
+        governing_codes.extend([
+            "EN 1991-2:2003 (Traffic Loads on Bridges)",
+            "EN 1992-2:2005 (Concrete Bridges — Design and Detailing)",
+            "Kenya Roads Design Manual",
+        ])
+        is_stream_bridge = "bridge" in brief.lower() or "stream" in brief.lower()
+        default_span = hints.get("span_mm", 4000 if is_stream_bridge else 3000)
+        span_val, span_src = _ans("clear_span_mm", default_span)
+        width_val, width_src = _ans("carriageway_width_mm", 4500 if is_stream_bridge else 6000)
+        h_val, h_src = _ans("clear_height_mm", 2200 if is_stream_bridge else 2000)
+        freeboard_val, freeboard_src = _ans("freeboard_mm", 1000)
+        scour_val, scour_src = _ans("scour_depth_mm", hints.get("scour_depth_mm", 1500))
+        traffic_val, traffic_src = _ans("traffic_load_model", "EN 1991-2 LM1 (300 kN Tandem + 9.0 kPa)")
+        soil_val, soil_src = _ans("q_allow_kpa", hints.get("q_allow_kpa", 180))
+        fc_val, fc_src = _ans("fc_mpa", hints.get("fc_mpa", 30))
+        bearing_val, bearing_src = _ans("bearing_type", "elastomeric_bearing")
+        project_summary = (
+            f"{'Stream road bridge' if is_stream_bridge else 'RC box culvert'} "
+            f"({span_val} mm clear span × {width_val} mm carriageway width × {h_val} mm clearance, "
+            f"{scour_val} mm scour protection, {freeboard_val} mm flood freeboard, q_allow = {soil_val} kPa) "
+            f"designed for {traffic_val} under EN 1991-2, EN 1992-2, and EN 1997-1."
+        )
+        questions = [
+            _q("clear_span_mm", "What clear hydraulic span (mm) is required between abutment faces?", "EN 1992-2 & EN 1991-2 §4.3", "Controls deck slab bending, shear, and abutment spacing.", default_span, "mm", ["3000", "4000", "6000", "9000"], "number"),
+            _q("carriageway_width_mm", "What overall carriageway / deck width (mm) is required?", "EN 1991-2 §4.2.3 & Kenya Roads Design Manual", "Sets notional traffic lanes and transverse deck distribution.", 4500 if is_stream_bridge else 6000, "mm", ["3500", "4500", "6000", "7000"], "number"),
+            _q("clear_height_mm", "What vertical waterway clearance (mm) is required from stream bed to soffit?", "EN 1997-1 §9", "Determines abutment stem height and flood capacity.", 2200, "mm", ["1500", "2200", "3000", "3500"], "number"),
+            _q("scour_depth_mm", "What founding depth below stream bed (mm) is required for scour protection?", "Kenya Roads Design Manual & EN 1997-1 §6.5", "Prevents undermining of abutment footings during peak seasonal floods.", 1500, "mm", ["1000", "1200", "1500", "2000"], "number"),
+            _q("q_allow_kpa", "What is the stream-bed founding allowable soil bearing pressure (kPa)?", "EN 1997-1 §6.5", "Verifies abutment footing bearing under dead, LM1, and earth pressure.", 180, "kPa", ["120", "150", "180", "250"], "number"),
+            _q("bearing_type", "Which deck-to-abutment support bearing system is proposed?", "EN 1337-3 & EN 1992-2", "Controls thermal movement and horizontal reaction transfer to abutments.", "elastomeric_bearing", "", ["elastomeric_bearing", "pot_bearing", "monolithic_integral"], "choice"),
+            _q("fc_mpa", "Confirm concrete strength grade f_ck (MPa) for the bridge deck and abutments?", "EN 1992-2 & KS EN 1992-1-1 (XC4/XS1)", "Controls deck capacity and reinforcement durability.", 30, "MPa", ["25", "30", "35", "40"], "number"),
+        ]
+        si_parameters = [
+            _p("clear_span_mm", "Clear Bridge Span", "mm", span_val, "brief" if "span_mm" in hints else span_src, "EN 1992-2 deck design span."),
+            _p("carriageway_width_mm", "Carriageway Width", "mm", width_val, width_src, "EN 1991-2 §4.2.3 notional lane width."),
+            _p("clear_height_mm", "Waterway Clearance", "mm", h_val, h_src, "Hydraulic opening height above stream bed."),
+            _p("scour_depth_mm", "Design Scour Depth", "mm", scour_val, scour_src, "Kenya Roads Design Manual scour embedment."),
+            _p("freeboard_mm", "Flood Freeboard", "mm", freeboard_val, freeboard_src, "Clearance above design flood level."),
+            _p("q_allow_kpa", "Allowable Bearing Pressure", "kPa", soil_val, soil_src, "EN 1997-1 §6.5 abutment bearing check."),
+            _p("fc_mpa", "Concrete Strength (fck)", "MPa", fc_val, fc_src, "KS EN 1992-1-1 / EN 1992-2 XC4/XS1 grade."),
+            _p("bearing_type", "Deck Bearing Type", "", bearing_val, bearing_src, "EN 1337 deck-to-abutment bearing link."),
+            _p("traffic_load_model", "Traffic Load Model", "", traffic_val, traffic_src, "EN 1991-2 Load Model 1 (LM1) traffic loading."),
+        ]
+
+    elif focus == "steel_gate":
+        governing_codes.extend([
+            "EN 1991-1-4:2005 (§7.4 Freestanding Walls, Fences & Gates)",
+            "EN 1993-1-1:2005 (Steel Hollow Sections)",
+            "EN 1997-1:2004 (Plinth & Post Foundations)",
+        ])
+        w_val, w_src = _ans("clear_span_mm", hints.get("plan_x_mm", 4000))
+        h_val, h_src = _ans("clear_height_mm", hints.get("plan_y_mm", 2100))
+        p_sp, p_sp_src = _ans("picket_spacing_mm", 120)
+        fy_val, fy_src = _ans("fy_mpa", hints.get("fy_mpa", 275))
+        wind_val, wind_src = _ans("vb0_m_s", hints.get("vb0_m_s", 26))
+        soil_val, soil_src = _ans("q_allow_kpa", hints.get("q_allow_kpa", 150))
+        gate_op, gate_op_src = _ans("gate_operation", "sliding_roller_guide")
+        project_summary = (
+            f"Steel perimeter gate ({w_val} mm wide × {h_val} mm high, {p_sp} mm picket spacing, {gate_op}, "
+            f"Grade S{fy_val}, v_b,0 = {wind_val} m/s) designed under EN 1991-1-4 §7.4 solidity/wind and EN 1993-1-1."
+        )
+        questions = [
+            _q("clear_span_mm", "What clear gate leaf width (mm) is required?", "EN 1993-1-1 §6.2 & §7.2", "Governs top/bottom rail bending and cantilever sag.", 4000, "mm", ["3000", "4000", "5000", "6000"], "number"),
+            _q("clear_height_mm", "What gate leaf height (mm) above finished paving is specified?", "EN 1991-1-4 §7.4", "Sets wind lever arm and post overturning moment.", 2100, "mm", ["1800", "2100", "2400"], "number"),
+            _q("picket_spacing_mm", "What vertical picket center-to-center spacing (mm) is required?", "EN 1991-1-4 §7.4 (Solidity ratio phi)", "Determines wind porosity reduction factor and picket count.", 120, "mm", ["100", "120", "150"], "number"),
+            _q("gate_operation", "Select gate support and movement mechanism?", "EN 1993-1-8 & Tier 2 Port Contracts", "Determines roller_guide / pinned_hinge link restraints.", "sliding_roller_guide", "", ["sliding_roller_guide", "double_swing_hinged"], "choice"),
+            _q("fy_mpa", "Confirm hollow-section steel grade yield strength f_y (MPa)?", "EN 10219 / EN 1993-1-1", "Sets SHS/RHS picket and frame capacity.", 275, "MPa", ["235", "275", "355"], "number"),
+            _q("vb0_m_s", "What is the site basic wind velocity v_b,0 (m/s)?", "EN 1991-1-4 §4.2 & §7.4", "Governs lateral wind drag on porous gate panel.", 26, "m/s", ["22", "26", "30"], "number"),
+            _q("q_allow_kpa", "What is the allowable bearing pressure q_allow (kPa) under the guide/post plinths?", "EN 1997-1 §6.5", "Sizes the concrete plinth footings against overturning.", 150, "kPa", ["100", "150", "200"], "number"),
+        ]
+        si_parameters = [
+            _p("clear_span_mm", "Gate Clear Width", "mm", w_val, w_src, "Gate leaf span."),
+            _p("clear_height_mm", "Gate Leaf Height", "mm", h_val, h_src, "EN 1991-1-4 §7.4 reference height."),
+            _p("picket_spacing_mm", "Picket Spacing", "mm", p_sp, p_sp_src, "Controls solidity ratio phi and wind drag."),
+            _p("gate_operation", "Gate Mechanism", "", gate_op, gate_op_src, "Defines roller_guide / pinned_hinge links."),
+            _p("fy_mpa", "Steel Yield Strength (fy)", "MPa", fy_val, fy_src, "EN 1993-1-1 steel grade."),
+            _p("vb0_m_s", "Basic Wind Velocity (vb,0)", "m/s", wind_val, wind_src, "EN 1991-1-4 §4.2."),
+            _p("q_allow_kpa", "Allowable Bearing Pressure", "kPa", soil_val, soil_src, "EN 1997-1 §6.5 plinth bearing."),
+        ]
+
+    elif focus == "container_modular":
+        governing_codes.extend([
+            "ISO 668 / ISO 1161 (Freight Container Dimensions & Corner Castings)",
+            "EN 1993-1-1:2005 (Steel Frames & Orthotropic Panels)",
+            "EN 1991-1-4:2005 (Wind Actions on Modular Buildings)",
+            "EN 1997-1:2004 (Pedestal / Pad Foundations)",
+        ])
+        mod_type, mod_src = _ans("container_module", "20ft_standard (6058 x 2438 x 2591 mm)")
+        st_val, st_src = _ans("num_storeys", hints.get("num_storeys", 2))
+        fnd_val, fnd_src = _ans("foundation_type", "pad_footing")
+        wind_val, wind_src = _ans("vb0_m_s", hints.get("vb0_m_s", 26))
+        soil_val, soil_src = _ans("q_allow_kpa", hints.get("q_allow_kpa", 150))
+        live_val, live_src = _ans("live_load_kpa", 2.0)
+        project_summary = (
+            f"Stacked ISO 668 modular container structure ({st_val} storeys, {mod_type}, twist-lock inter-module links, "
+            f"{fnd_val}, q_allow = {soil_val} kPa) designed under EN 1993-1-1, EN 1991-1-4, and EN 1997-1."
+        )
+        questions = [
+            _q("container_module", "Which ISO 668 container module size is used?", "ISO 668 & EN 1993-1-1", "Defines corner post grid, rail profiles, and corrugated panel dimensions.", "20ft_standard (6058 x 2438 x 2591 mm)", "", ["20ft_standard (6058 x 2438 x 2591 mm)", "20ft_high_cube (6058 x 2438 x 2896 mm)", "40ft_high_cube (12192 x 2438 x 2896 mm)"], "choice"),
+            _q("num_storeys", "How many stacked container levels are planned?", "EN 1991-1-4 & EN 1993-1-1 §6.3", "Controls corner post axial demand and twist-lock uplift tension.", st_val, "", ["1", "2", "3", "4"], "choice"),
+            _q("foundation_type", "What foundation support system carries the container corner castings?", "EN 1997-1 §6.5", "Sizes concrete pedestals/pads or piles under corner point loads.", "pad_footing", "", ["pad_footing", "strip_footing", "pile_group"], "choice"),
+            _q("live_load_kpa", "What floor imposed load q_k (kPa) applies to residential/office modules?", "EN 1991-1-1 Table 6.2", "Sets floor cross-bearer and corrugated deck load.", 2.0, "kPa", ["1.5", "2.0", "3.0"], "number"),
+            _q("vb0_m_s", "What is the site basic wind velocity v_b,0 (m/s)?", "EN 1991-1-4 §4.2", "Governs lateral sway and inter-module twist-lock shear/uplift.", 26, "m/s", ["22", "26", "30"], "number"),
+            _q("q_allow_kpa", "What is the allowable soil bearing pressure q_allow (kPa)?", "EN 1997-1 §6.5", "Sizes the RC corner pedestals.", 150, "kPa", ["100", "150", "200", "250"], "number"),
+        ]
+        si_parameters = [
+            _p("container_module", "ISO 668 Module", "", mod_type, mod_src, "ISO 668 standard module dimensions."),
+            _p("num_storeys", "Stacked Storeys", "", st_val, st_src, "Number of vertical container tiers."),
+            _p("foundation_type", "Foundation System", "", fnd_val, fnd_src, "EN 1997-1 support system."),
+            _p("live_load_kpa", "Floor Imposed Load (qk)", "kPa", live_val, live_src, "EN 1991-1-1 Table 6.2."),
+            _p("vb0_m_s", "Basic Wind Velocity (vb,0)", "m/s", wind_val, wind_src, "EN 1991-1-4 §4.2."),
+            _p("q_allow_kpa", "Allowable Bearing Pressure", "kPa", soil_val, soil_src, "EN 1997-1 §6.5."),
+        ]
+
+    elif focus == "gazebo_canopy":
+        governing_codes.extend([
+            "EN 1991-1-4:2005 (§7.3 Canopy Roofs & Wind Uplift)",
+            "EN 1993-1-1:2005 / EN 1999-1-1:2007 (Slender Hollow Frames & Trusses)",
+            "EN 1990:2002 (EQU Uplift & Overturning Anchorage)",
+        ])
+        w_val, w_src = _ans("clear_span_mm", hints.get("plan_x_mm", 3000))
+        eave_val, eave_src = _ans("clear_height_mm", 2100)
+        apex_val, apex_src = _ans("apex_height_mm", 3200)
+        mat_val, mat_src = _ans("frame_material", "S275")
+        anch_val, anch_src = _ans("foundation_type", "ballast_block")
+        wind_val, wind_src = _ans("vb0_m_s", hints.get("vb0_m_s", 24))
+        side_val, side_src = _ans("enclosure_configuration", "3 sidewalls + open front")
+        project_summary = (
+            f"Pop-up gazebo canopy ({w_val} x {w_val} mm, eave {eave_val} mm, apex {apex_val} mm, {side_val}, "
+            f"{mat_val} frame, {anch_val} anchorage, v_b,0 = {wind_val} m/s) designed under EN 1991-1-4 §7.3 and EN 1990 EQU."
+        )
+        questions = [
+            _q("clear_span_mm", "What plan footprint width (mm) is the gazebo canopy?", "EN 1991-1-4 §7.3", "Controls eaves scissor truss span and tributary wind uplift area.", 3000, "mm", ["3000", "4000", "6000"], "number"),
+            _q("clear_height_mm", "What minimum eaves clearance height (mm) is required?", "EN 1993-1-1 §6.3", "Sets leg buckling length and wind overturning lever arm.", 2100, "mm", ["2000", "2100", "2400"], "number"),
+            _q("apex_height_mm", "What roof apex height (mm) is specified above ground?", "EN 1991-1-4 §7.3", "Controls hip rafter slope and peak strut geometry.", 3200, "mm", ["2900", "3200", "3500"], "number"),
+            _q("enclosure_configuration", "Which sidewall enclosure layout applies (governs internal wind pressure)?", "EN 1991-1-4 §7.3 Table 7.6", "Blockage ratio / 3-wall enclosure increases net roof uplift significantly.", "3 sidewalls + open front", "", ["Open all 4 sides", "3 sidewalls + open front", "Fully enclosed"], "choice"),
+            _q("frame_material", "Which frame material and slender section family is used?", "EN 1993-1-1 / EN 1999-1-1", "Determines E-modulus, yield strength, and self-weight.", "S275", "", ["S275", "EN AW-6082-T6"], "choice"),
+            _q("foundation_type", "Which temporary/permanent anchorage system resists wind uplift & sliding?", "EN 1990 EQU §6.4.2", "Verifies ballast mass or anchor peg pullout capacity.", "ballast_block", "", ["ballast_block", "anchor_peg", "pad_footing"], "choice"),
+            _q("vb0_m_s", "What design basic wind velocity v_b,0 (m/s) applies?", "EN 1991-1-4 §4.2", "Directly scales wind uplift and ballast requirement.", 24, "m/s", ["20", "24", "28"], "number"),
+        ]
+        si_parameters = [
+            _p("clear_span_mm", "Gazebo Footprint Width", "mm", w_val, w_src, "Plan span between corner legs."),
+            _p("clear_height_mm", "Eaves Height", "mm", eave_val, eave_src, "Leg height to scissor-truss eaves."),
+            _p("apex_height_mm", "Apex Height", "mm", apex_val, apex_src, "Hip roof ridge height."),
+            _p("enclosure_configuration", "Sidewall Enclosure", "", side_val, side_src, "EN 1991-1-4 §7.3 blockage factor."),
+            _p("frame_material", "Frame Material", "", mat_val, mat_src, "Steel S275 or Aluminium 6082-T6."),
+            _p("foundation_type", "Anchorage Type", "", anch_val, anch_src, "Ballast block or ground anchor peg."),
+            _p("vb0_m_s", "Basic Wind Velocity (vb,0)", "m/s", wind_val, wind_src, "EN 1991-1-4 §4.2."),
+        ]
+
+    elif focus == "footpath_civil":
         governing_codes.extend([
             "EN 1991-2:2003 (Pedestrian & Light Maintenance Loads)",
             "EN 1997-1:2004 (Geotechnical Subgrade & Bearing)",
             "Kenya Roads Design Manual Part III (Pavement & Footpath)",
         ])
-        recommended_recipe = None
         len_val, len_src = _ans("footpath_length_mm", hints.get("span_mm", 12000))
         wid_val, wid_src = _ans("footpath_width_mm", 2000)
         t_val, t_src = _ans("slab_thickness_mm", 150)
         ks_val, ks_src = _ans("subgrade_ks_kn_m3", 20000)
-        q_val, q_src = _ans("q_allow_kpa", 100)
+        q_val, q_src = _ans("q_allow_kpa", hints.get("q_allow_kpa", 100))
         ped_val, ped_src = _ans("live_load_kpa", 5.0)
         fc_val, fc_src = _ans("fc_mpa", hints.get("fc_mpa", 25))
         project_summary = (
@@ -367,298 +620,125 @@ def _deterministic_inquiry(
             f"on Winkler subgrade (k_s = {ks_val} kN/m³, q_allow = {q_val} kPa) with {ped_val} kPa pedestrian loading."
         )
         questions = [
-            {
-                "id": "footpath_width_mm",
-                "question": "What clear footpath width (mm) is required between precast kerbs?",
-                "eurocode_basis": "Kenya Roads Design Manual / EN 1991-2 §5.3.2",
-                "why_it_matters": "Governs transverse slab bending, kerb spacing, and pedestrian capacity.",
-                "suggested_si_default": 2000,
-                "unit": "mm",
-                "options": ["1500", "2000", "2500", "3000"],
-            },
-            {
-                "id": "slab_thickness_mm",
-                "question": "What concrete footpath slab thickness (mm) is proposed?",
-                "eurocode_basis": "KS EN 1992-1-1:2004/NA:2025 §6.1 & §7.3 (Crack control)",
-                "why_it_matters": "Controls flexural capacity under wheel/pedestrian loads and shrinkage cracking.",
-                "suggested_si_default": 150,
-                "unit": "mm",
-                "options": ["125", "150", "175", "200"],
-            },
-            {
-                "id": "subgrade_ks_kn_m3",
-                "question": "What is the compacted subgrade modulus k_s (kN/m³) — e.g. 15,000 for stiff clay, 30,000 for murram/granular sub-base?",
-                "eurocode_basis": "EN 1997-1 §6.5 (Winkler elastic subgrade reaction)",
-                "why_it_matters": "Determines elastic slab settlement and Westergaard flexural moments.",
-                "suggested_si_default": 20000,
-                "unit": "kN/m³",
-                "options": ["12000", "20000", "30000", "45000"],
-            },
+            _q("footpath_width_mm", "What clear footpath width (mm) is required between precast kerbs?", "Kenya Roads Design Manual / EN 1991-2 §5.3.2", "Governs transverse slab bending and kerb spacing.", 2000, "mm", ["1500", "2000", "2500", "3000"], "number"),
+            _q("slab_thickness_mm", "What concrete footpath slab thickness (mm) is proposed?", "KS EN 1992-1-1:2004/NA:2025 §6.1 & §7.3", "Controls flexural capacity and shrinkage crack control.", 150, "mm", ["125", "150", "175", "200"], "number"),
+            _q("subgrade_ks_kn_m3", "What is the compacted subgrade modulus k_s (kN/m³)?", "EN 1997-1 §6.5", "Determines elastic settlement and Westergaard moments.", 20000, "kN/m³", ["12000", "20000", "30000", "45000"], "number"),
+            _q("q_allow_kpa", "What is the allowable subgrade bearing pressure q_allow (kPa)?", "EN 1997-1 §6.5", "Verifies subgrade contact pressure under pedestrian/wheel loads.", 100, "kPa", ["80", "100", "150", "200"], "number"),
+            _q("live_load_kpa", "Confirm pedestrian / maintenance vehicle load q_k (kPa)?", "EN 1991-2 §5.3.2", "Sets characteristic variable load on the footpath.", 5.0, "kPa", ["4.0", "5.0", "7.5"], "number"),
+            _q("fc_mpa", "What concrete strength f_ck (MPa) is required for external exposure?", "KS EN 1992-1-1 Table 3.1", "Ensures durability under XC4 exposure.", 25, "MPa", ["20", "25", "30"], "number"),
         ]
         si_parameters = [
-            {"key": "footpath_length_mm", "label": "Footpath Segment Length", "unit": "mm", "value": len_val, "source": len_src, "rationale": "Expansion joint spacing / panel length."},
-            {"key": "footpath_width_mm", "label": "Footpath Clear Width", "unit": "mm", "value": wid_val, "source": wid_src, "rationale": "Pedestrian corridor width between kerbs."},
-            {"key": "slab_thickness_mm", "label": "Concrete Slab Thickness", "unit": "mm", "value": t_val, "source": t_src, "rationale": "KS EN 1992-1-1 slab-on-grade thickness."},
-            {"key": "subgrade_ks_kn_m3", "label": "Winkler Subgrade Modulus (ks)", "unit": "kN/m³", "value": ks_val, "source": ks_src, "rationale": "EN 1997-1 subgrade spring stiffness."},
-            {"key": "q_allow_kpa", "label": "Allowable Subgrade Bearing", "unit": "kPa", "value": q_val, "source": q_src, "rationale": "EN 1997-1 §6.5 soil bearing limit."},
-            {"key": "live_load_kpa", "label": "Pedestrian / Maintenance Load", "unit": "kPa", "value": ped_val, "source": ped_src, "rationale": "EN 1991-2 §5.3.2 footway loading."},
-            {"key": "fc_mpa", "label": "Concrete Strength (fck)", "unit": "MPa", "value": fc_val, "source": fc_src, "rationale": "C25/30 concrete for external XC4 exposure."},
+            _p("footpath_length_mm", "Footpath Segment Length", "mm", len_val, len_src, "Expansion joint spacing."),
+            _p("footpath_width_mm", "Footpath Clear Width", "mm", wid_val, wid_src, "Pedestrian corridor width."),
+            _p("slab_thickness_mm", "Concrete Slab Thickness", "mm", t_val, t_src, "KS EN 1992-1-1 slab-on-grade thickness."),
+            _p("subgrade_ks_kn_m3", "Winkler Subgrade Modulus (ks)", "kN/m³", ks_val, ks_src, "EN 1997-1 subgrade spring stiffness."),
+            _p("q_allow_kpa", "Allowable Subgrade Bearing", "kPa", q_val, q_src, "EN 1997-1 §6.5 soil bearing limit."),
+            _p("live_load_kpa", "Pedestrian / Maintenance Load", "kPa", ped_val, ped_src, "EN 1991-2 §5.3.2 footway loading."),
+            _p("fc_mpa", "Concrete Strength (fck)", "MPa", fc_val, fc_src, "C25/30 concrete for XC4 exposure."),
         ]
 
-    elif typology == "culvert_bridge":
-        governing_codes.extend([
-            "EN 1991-2:2003 (Traffic Loads on Bridges)",
-            "EN 1992-2:2005 (Concrete Bridges — Design and Detailing)",
-        ])
-        is_stream_bridge = "bridge" in brief.lower() or "stream" in brief.lower()
-        recommended_recipe = None
-        default_span = hints.get("span_mm", 3000)
-        span_val, span_src = _ans("clear_span_mm", default_span)
-        width_val, width_src = _ans("carriageway_width_mm", 4500 if is_stream_bridge else 6000)
-        h_val, h_src = _ans("clear_height_mm", 2200 if is_stream_bridge else 2000)
-        freeboard_val, freeboard_src = _ans("freeboard_mm", 600)
-        traffic_val, traffic_src = _ans("traffic_load_model", "EN 1991-2 LM1 (300 kN Tandem + 9.0 kPa)")
-        soil_val, soil_src = _ans("q_allow_kpa", 180)
-        fc_val, fc_src = _ans("fc_mpa", hints.get("fc_mpa", 30))
-        project_summary = (
-            f"{'Stream road bridge' if is_stream_bridge else 'RC box culvert'} "
-            f"({span_val} mm clear span × {width_val} mm carriageway width × {h_val} mm clearance, "
-            f"{freeboard_val} mm flood freeboard, q_allow = {soil_val} kPa) designed for {traffic_val}, "
-            f"EN 1997-1 abutment bearing/scour, and KS EN 1992-1-1 / EN 1992-2 durability."
-        )
-        questions = [
-            {
-                "id": "clear_span_mm",
-                "question": "What clear hydraulic span (mm) is required between abutment faces?",
-                "eurocode_basis": "EN 1992-2 & EN 1991-2 §4.3 (LM1 axle load distribution)",
-                "why_it_matters": "Controls deck slab/girder bending moment, shear, and abutment spacing.",
-                "suggested_si_default": default_span,
-                "unit": "mm",
-                "options": ["3000", "4500", "6000", "9000"],
-            },
-            {
-                "id": "carriageway_width_mm",
-                "question": "What overall carriageway / deck width (mm) is required (single-lane 4500 mm vs. two-lane 7000 mm)?",
-                "eurocode_basis": "EN 1991-2 §4.2.3 (Notional traffic lanes) & Kenya Roads Design Manual",
-                "why_it_matters": "Sets the number of notional LM1 traffic lanes and transverse deck distribution.",
-                "suggested_si_default": 4500 if is_stream_bridge else 6000,
-                "unit": "mm",
-                "options": ["3500", "4500", "6000", "7000"],
-            },
-            {
-                "id": "clear_height_mm",
-                "question": "What vertical waterway clearance (mm) is required from stream bed to soffit?",
-                "eurocode_basis": "EN 1997-1 §9 (Abutment wall lateral earth pressure & hydraulic opening)",
-                "why_it_matters": "Determines abutment stem height, overturning moment, and flood capacity.",
-                "suggested_si_default": 2200 if is_stream_bridge else 2000,
-                "unit": "mm",
-                "options": ["1500", "2200", "3000", "3500"],
-            },
-            {
-                "id": "q_allow_kpa",
-                "question": "What is the stream-bed founding allowable soil bearing pressure (kPa)?",
-                "eurocode_basis": "EN 1997-1 §6.5 (Abutment footing bearing & scour protection)",
-                "why_it_matters": "Verifies abutment footing bearing under combined dead, LM1 traffic, and earth pressure.",
-                "suggested_si_default": 180,
-                "unit": "kPa",
-                "options": ["120", "150", "180", "250"],
-            },
-            {
-                "id": "scour_depth_mm",
-                "question": "What founding depth below stream bed (mm) is required for scour protection?",
-                "eurocode_basis": "Kenya Roads Design Manual & EN 1997-1 §6.5 (Hydraulic scour)",
-                "why_it_matters": "Prevents undermining of abutment footings during peak seasonal floods.",
-                "suggested_si_default": 1200,
-                "unit": "mm",
-                "options": ["800", "1000", "1200", "1500"],
-            },
-            {
-                "id": "fc_mpa",
-                "question": "Confirm concrete strength grade f_ck (MPa) for the bridge deck and abutments?",
-                "eurocode_basis": "EN 1992-2 & KS EN 1992-1-1 Table 3.1 (XC4/XS1 exposure)",
-                "why_it_matters": "Controls deck flexural/shear capacity and reinforcement corrosion durability.",
-                "suggested_si_default": 30,
-                "unit": "MPa",
-                "options": ["25", "30", "35", "40"],
-            },
-        ]
-        si_parameters = [
-            {"key": "clear_span_mm", "label": "Clear Bridge Span", "unit": "mm", "value": span_val, "source": "brief" if "span_mm" in hints else span_src, "rationale": "EN 1992-2 deck design span."},
-            {"key": "carriageway_width_mm", "label": "Carriageway Width", "unit": "mm", "value": width_val, "source": width_src, "rationale": "EN 1991-2 §4.2.3 notional lane width."},
-            {"key": "clear_height_mm", "label": "Waterway Clearance", "unit": "mm", "value": h_val, "source": h_src, "rationale": "Hydraulic opening height above stream bed."},
-            {"key": "freeboard_mm", "label": "Flood Freeboard", "unit": "mm", "value": freeboard_val, "source": freeboard_src, "rationale": "Clearance above design flood level."},
-            {"key": "q_allow_kpa", "label": "Allowable Bearing Pressure", "unit": "kPa", "value": soil_val, "source": soil_src, "rationale": "EN 1997-1 §6.5 abutment bearing check."},
-            {"key": "fc_mpa", "label": "Concrete Strength (fck)", "unit": "MPa", "value": fc_val, "source": fc_src, "rationale": "KS EN 1992-1-1 / EN 1992-2 minimum C30/37 for XC4/XS1 exposure."},
-            {"key": "traffic_load_model", "label": "Traffic Load Model", "unit": "enum", "value": traffic_val, "source": traffic_src, "rationale": "EN 1991-2 Load Model 1 (LM1) highway/rural bridge loading."},
-        ]
-
-    elif typology == "warehouse_steel":
+    elif focus == "warehouse_steel":
         governing_codes.extend([
             "EN 1991-1-4:2005 (Wind Actions on Structures)",
             "EN 1993-1-1:2005 (Design of Steel Structures)",
             "EN 1993-1-8:2005 (Design of Joints & Base Plates)",
         ])
         recommended_recipe = "steel_base_plate"
-        span_val, span_src = _ans("clear_span_mm", 15000)
+        span_val, span_src = _ans("clear_span_mm", hints.get("span_mm", 15000))
         eaves_val, eaves_src = _ans("eaves_height_mm", 6000)
         bay_val, bay_src = _ans("truss_spacing_mm", 6000)
-        soil_val, soil_src = _ans("q_allow_kpa", 180)
+        soil_val, soil_src = _ans("q_allow_kpa", hints.get("q_allow_kpa", 180))
+        fy_val, fy_src = _ans("fy_plate_mpa", hints.get("fy_mpa", 275))
+        wind_val, wind_src = _ans("vb0_m_s", hints.get("vb0_m_s", 26))
         project_summary = (
             f"Single-storey steel portal/truss warehouse ({span_val} mm span, {eaves_val} mm eaves) "
             f"governed by EN 1991-1-4 wind uplift, EN 1993-1-1 member stability, and EN 1993-1-8 base plates."
         )
         questions = [
-            {
-                "id": "clear_span_mm",
-                "question": "What is the clear portal frame / roof truss span (mm) between column centerlines?",
-                "eurocode_basis": "EN 1993-1-1 §6.3 (Lateral-torsional buckling & deflection limits)",
-                "why_it_matters": "Controls rafter section depth, SLS deflection (L/200–L/360), and foundation horizontal thrust.",
-                "suggested_si_default": 15000,
-                "unit": "mm",
-                "options": ["12000", "15000", "18000", "24000"],
-            },
-            {
-                "id": "eaves_height_mm",
-                "question": "What clear eaves height (mm) is required for racking/forklift clearance?",
-                "eurocode_basis": "EN 1991-1-4 §7.2 (External wind pressure coefficients on walls/roofs)",
-                "why_it_matters": "Drives column slenderness, wind overturning moment, and anchor bolt tension.",
-                "suggested_si_default": 6000,
-                "unit": "mm",
-                "options": ["4500", "6000", "7500", "9000"],
-            },
-            {
-                "id": "truss_spacing_mm",
-                "question": "What bay spacing (mm) between primary portal frames is preferred?",
-                "eurocode_basis": "EN 1991-1-1 & EN 1993-1-1 (Tributary roof area & purlin span)",
-                "why_it_matters": "Sets tributary wind/dead load per frame and cold-formed purlin sizing.",
-                "suggested_si_default": 6000,
-                "unit": "mm",
-                "options": ["4500", "5000", "6000", "7500"],
-            },
-            {
-                "id": "q_allow_kpa",
-                "question": "What is the geotechnical allowable soil bearing pressure (kPa)?",
-                "eurocode_basis": "EN 1997-1 §6.5 (Spread foundations)",
-                "why_it_matters": "Sizes the RC pad footings supporting the steel base plates.",
-                "suggested_si_default": 180,
-                "unit": "kPa",
-                "options": ["120", "150", "180", "250"],
-            },
+            _q("clear_span_mm", "What is the clear portal frame / roof truss span (mm)?", "EN 1993-1-1 §6.3", "Controls rafter depth and SLS deflection.", 15000, "mm", ["12000", "15000", "18000", "24000"], "number"),
+            _q("eaves_height_mm", "What clear eaves height (mm) is required?", "EN 1991-1-4 §7.2", "Drives column slenderness and wind overturning.", 6000, "mm", ["4500", "6000", "7500", "9000"], "number"),
+            _q("truss_spacing_mm", "What bay spacing (mm) between primary frames is preferred?", "EN 1991-1-1 & EN 1993-1-1", "Sets tributary area for purlins and columns.", 6000, "mm", ["4500", "5000", "6000", "7500"], "number"),
+            _q("fy_plate_mpa", "Confirm structural steel yield strength f_y (MPa)?", "EN 1993-1-1 Table 3.1", "Determines portal rafter and column section efficiency.", 275, "MPa", ["275", "355"], "number"),
+            _q("vb0_m_s", "What is the site basic wind velocity v_b,0 (m/s)?", "EN 1991-1-4 §4.2", "Governs wind uplift and portal lateral drift.", 26, "m/s", ["22", "26", "30"], "number"),
+            _q("q_allow_kpa", "What is the geotechnical allowable soil bearing pressure (kPa)?", "EN 1997-1 §6.5", "Sizes the RC pad footings supporting steel base plates.", 180, "kPa", ["120", "150", "180", "250"], "number"),
         ]
         si_parameters = [
-            {"key": "clear_span_mm", "label": "Portal Clear Span", "unit": "mm", "value": span_val, "source": span_src, "rationale": "EN 1993-1-1 primary frame span."},
-            {"key": "eaves_height_mm", "label": "Eaves Height", "unit": "mm", "value": eaves_val, "source": eaves_src, "rationale": "EN 1991-1-4 reference height z_e."},
-            {"key": "truss_spacing_mm", "label": "Frame Bay Spacing", "unit": "mm", "value": bay_val, "source": bay_src, "rationale": "Tributary spacing for purlins and columns."},
-            {"key": "q_allow_kpa", "label": "Allowable Bearing Pressure", "unit": "kPa", "value": soil_val, "source": soil_src, "rationale": "EN 1997-1 §6.5 pad foundation check."},
-            {"key": "fy_plate_mpa", "label": "Steel Yield Strength (fy)", "unit": "MPa", "value": 275, "source": "eurocode_default", "rationale": "EN 1993-1-1 Table 3.1 Grade S275 structural steel."},
+            _p("clear_span_mm", "Portal Clear Span", "mm", span_val, span_src, "EN 1993-1-1 primary frame span."),
+            _p("eaves_height_mm", "Eaves Height", "mm", eaves_val, eaves_src, "EN 1991-1-4 reference height z_e."),
+            _p("truss_spacing_mm", "Frame Bay Spacing", "mm", bay_val, bay_src, "Tributary spacing for purlins and columns."),
+            _p("q_allow_kpa", "Allowable Bearing Pressure", "kPa", soil_val, soil_src, "EN 1997-1 §6.5 pad foundation check."),
+            _p("fy_plate_mpa", "Steel Yield Strength (fy)", "MPa", fy_val, fy_src, "EN 1993-1-1 Table 3.1 structural steel."),
+            _p("vb0_m_s", "Basic Wind Velocity (vb,0)", "m/s", wind_val, wind_src, "EN 1991-1-4 §4.2."),
         ]
 
-    elif typology == "multistorey_rc":
+    elif focus == "multistorey_building":
         governing_codes.extend([
             "EN 1991-1-1:2002 (Imposed Loads on Buildings)",
             "EN 1998-1:2004 (Seismic Design of Concrete Buildings)",
+            "EN 1997-1:2004 (Spread & Piled Foundations)",
         ])
         recommended_recipe = "rc_column"
+        st_val, st_src = _ans("num_storeys", hints.get("num_storeys", 4))
         live_val, live_src = _ans("live_load_kpa", 2.0)
         fc_val, fc_src = _ans("fc_mpa", hints.get("fc_mpa", 30))
         h_val, h_src = _ans("clear_height_mm", 3000)
-        soil_val, soil_src = _ans("q_allow_kpa", 200)
+        soil_val, soil_src = _ans("q_allow_kpa", hints.get("q_allow_kpa", 200))
+        fnd_val, fnd_src = _ans("foundation_type", "pile_group" if ("pile" in brief.lower() or int(str(st_val).rstrip("+") or 4) >= 5) else "pad_footing")
+        core_val, core_src = _ans("lateral_system", "RC shear core + moment frame")
         project_summary = (
-            "Multi-storey reinforced concrete frame governed by EN 1990 ULS/SLS combinations, "
-            "EN 1991-1-1 floor imposed loads, KS EN 1992-1-1 detailing, and EN 1998-1 seismic confinement."
+            f"{st_val}-storey reinforced concrete building ({h_val} mm storey height, {core_val}, C{int(float(fc_val))}/..., "
+            f"{fnd_val}, q_allow = {soil_val} kPa) governed by EN 1990, EN 1991-1-1, KS EN 1992-1-1, and EN 1998-1."
         )
         questions = [
-            {
-                "id": "live_load_kpa",
-                "question": "What building occupancy category / floor imposed load q_k (kPa) applies?",
-                "eurocode_basis": "EN 1991-1-1 Table 6.1 & 6.2 (Category A: 1.5–2.0 kPa; Category B Office: 2.5–3.0 kPa)",
-                "why_it_matters": "Directly scales ULS factored gravity load (1.50 Q_k) on slabs, beams, and columns.",
-                "suggested_si_default": 2.0,
-                "unit": "kPa",
-                "options": ["1.5", "2.0", "3.0", "4.0"],
-            },
-            {
-                "id": "fc_mpa",
-                "question": "What characteristic concrete cylinder strength f_ck (MPa) is specified for columns?",
-                "eurocode_basis": "KS EN 1992-1-1 Table 3.1 / NA:2025 (C25/30 or C30/37)",
-                "why_it_matters": "Controls axial column capacity, bond/lap lengths, and durability cover.",
-                "suggested_si_default": 30,
-                "unit": "MPa",
-                "options": ["25", "30", "35", "40"],
-            },
-            {
-                "id": "clear_height_mm",
-                "question": "What is the typical clear storey height (mm) from floor slab to beam soffit?",
-                "eurocode_basis": "EN 1992-1-1 §5.8 (Column slenderness) & EN 1998-1 §5.4.3.2 (Confinement zones)",
-                "why_it_matters": "Determines column buckling slenderness and end confinement zone length l_o.",
-                "suggested_si_default": 3000,
-                "unit": "mm",
-                "options": ["2800", "3000", "3200", "3600"],
-            },
-            {
-                "id": "q_allow_kpa",
-                "question": "What allowable bearing pressure (kPa) was established by the geotechnical investigation?",
-                "eurocode_basis": "EN 1997-1 §6.5 (Spread & combined foundations)",
-                "why_it_matters": "Determines whether isolated pad footings suffice or combined/raft footings are required.",
-                "suggested_si_default": 200,
-                "unit": "kPa",
-                "options": ["150", "200", "250", "300"],
-            },
+            _q("num_storeys", "How many storeys above ground datum are required?", "EN 1990 & EN 1998-1 §4.2", "Sets total building height, gravity column accumulation, and seismic base shear.", st_val, "", ["2", "4", "6", "8"], "choice"),
+            _q("clear_height_mm", "What is the typical floor-to-floor storey height (mm)?", "EN 1992-1-1 §5.8 & EN 1998-1 §5.4.3.2", "Determines column buckling slenderness and confinement zones.", 3000, "mm", ["2800", "3000", "3200", "3600"], "number"),
+            _q("live_load_kpa", "What occupancy floor imposed load q_k (kPa) applies?", "EN 1991-1-1 Table 6.1 & 6.2", "Directly scales ULS gravity load (1.50 Q_k) on slabs, beams, and columns.", 2.0, "kPa", ["1.5", "2.0", "3.0", "4.0"], "number"),
+            _q("fc_mpa", "What characteristic concrete cylinder strength f_ck (MPa) is specified?", "KS EN 1992-1-1 Table 3.1 / NA:2025", "Controls axial column capacity, slab stiffness, and durability.", 30, "MPa", ["25", "30", "35", "40"], "number"),
+            _q("lateral_system", "Which lateral stability & core system resists wind/seismic drift?", "EN 1998-1 §5.2.2", "Determines shear walls/cores around lift/stairwell openings.", "RC shear core + moment frame", "", ["RC moment frame only", "RC shear core + moment frame", "Dual wall-frame with bracing"], "choice"),
+            _q("foundation_type", "Which foundation system is specified for the site strata?", "EN 1997-1 §6 & §7", "Selects isolated pads, raft, or piled foundation group.", fnd_val, "", ["pad_footing", "raft_foundation", "pile_group"], "choice"),
+            _q("q_allow_kpa", "What allowable bearing pressure (kPa) was established by the site geotech?", "EN 1997-1 §6.5", "Sizes foundation pads or pile cap bearing.", 200, "kPa", ["150", "200", "250", "300"], "number"),
         ]
         si_parameters = [
-            {"key": "live_load_kpa", "label": "Floor Imposed Load (qk)", "unit": "kPa", "value": live_val, "source": live_src, "rationale": "EN 1991-1-1 Table 6.2 imposed floor action."},
-            {"key": "fc_mpa", "label": "Concrete Strength (fck)", "unit": "MPa", "value": fc_val, "source": fc_src, "rationale": "KS EN 1992-1-1 cylinder strength (gamma_c = 1.50)."},
-            {"key": "fy_mpa", "label": "Steel Yield Strength (fyk)", "unit": "MPa", "value": 500, "source": "eurocode_default", "rationale": "KS EN 1992-1-1 Class B500B ribbed reinforcement (gamma_s = 1.15)."},
-            {"key": "clear_height_mm", "label": "Clear Storey Height", "unit": "mm", "value": h_val, "source": h_src, "rationale": "EN 1992-1-1 §5.8 slenderness check."},
-            {"key": "q_allow_kpa", "label": "Allowable Bearing Pressure", "unit": "kPa", "value": soil_val, "source": soil_src, "rationale": "EN 1997-1 §6.5 foundation sizing."},
+            _p("num_storeys", "Number of Storeys", "", st_val, st_src, "EN 1998-1 building elevation count."),
+            _p("clear_height_mm", "Storey Height", "mm", h_val, h_src, "EN 1992-1-1 §5.8 slenderness check."),
+            _p("live_load_kpa", "Floor Imposed Load (qk)", "kPa", live_val, live_src, "EN 1991-1-1 Table 6.2 imposed floor action."),
+            _p("fc_mpa", "Concrete Strength (fck)", "MPa", fc_val, fc_src, "KS EN 1992-1-1 cylinder strength (gamma_c = 1.50)."),
+            _p("fy_mpa", "Rebar Yield Strength (fyk)", "MPa", 500, "eurocode_default", "KS EN 1992-1-1 Class B500B ribbed reinforcement."),
+            _p("lateral_system", "Lateral Stability System", "", core_val, core_src, "EN 1998-1 lateral resistance."),
+            _p("foundation_type", "Foundation System", "", fnd_val, fnd_src, "EN 1997-1 foundation typology."),
+            _p("q_allow_kpa", "Allowable Bearing Pressure", "kPa", soil_val, soil_src, "EN 1997-1 §6.5 foundation sizing."),
         ]
 
     else:
-        recommended_recipe = "retaining_wall" if typology == "retaining_structure" else "rc_pad_footing"
+        recommended_recipe = "retaining_wall" if "retaining" in brief.lower() else "rc_pad_footing"
         fc_val, fc_src = _ans("fc_mpa", hints.get("fc_mpa", 25))
-        soil_val, soil_src = _ans("q_allow_kpa", 150)
+        soil_val, soil_src = _ans("q_allow_kpa", hints.get("q_allow_kpa", 150))
         cover_val, cover_src = _ans("cover_mm", 40)
+        span_val, span_src = _ans("clear_span_mm", hints.get("span_mm", 5000))
+        h_val, h_src = _ans("clear_height_mm", 3000)
+        fnd_val, fnd_src = _ans("foundation_type", "pad_footing")
         project_summary = (
             "Eurocode-aligned SI metric structural design basis under EN 1990, KS EN 1992-1-1:2004/NA:2025, "
             "EN 1997-1, and Kenya National Building Code 2024."
         )
         questions = [
-            {
-                "id": "q_allow_kpa",
-                "question": "What is the site allowable soil bearing pressure q_allow (kPa)?",
-                "eurocode_basis": "EN 1997-1 §6.5 (Geotechnical bearing resistance)",
-                "why_it_matters": "Governs footing plan area and settlement control.",
-                "suggested_si_default": 150,
-                "unit": "kPa",
-                "options": ["100", "150", "200", "250"],
-            },
-            {
-                "id": "fc_mpa",
-                "question": "What characteristic concrete strength f_ck (MPa) is required?",
-                "eurocode_basis": "KS EN 1992-1-1 Table 3.1 / NA:2025",
-                "why_it_matters": "Sets flexural/shear capacity and minimum durability exposure grade.",
-                "suggested_si_default": 25,
-                "unit": "MPa",
-                "options": ["25", "30", "35", "40"],
-            },
-            {
-                "id": "cover_mm",
-                "question": "Confirm nominal concrete cover c_nom (mm) for the site exposure class?",
-                "eurocode_basis": "KS EN 1992-1-1 §4.4.1 (XC3/XC4 exposed = 40 mm; against earth = 75 mm)",
-                "why_it_matters": "Protects reinforcement against carbonation and moisture ingress.",
-                "suggested_si_default": 40,
-                "unit": "mm",
-                "options": ["25", "40", "50", "75"],
-            },
+            _q("clear_span_mm", "What primary clear span or length (mm) applies?", "EN 1990 & EN 1992-1-1", "Sets primary structural geometry.", 5000, "mm", ["3000", "5000", "6000", "9000"], "number"),
+            _q("clear_height_mm", "What clear structural height (mm) applies?", "EN 1992-1-1 / EN 1993-1-1", "Governs slenderness and lateral actions.", 3000, "mm", ["2500", "3000", "4000", "5000"], "number"),
+            _q("q_allow_kpa", "What is the site allowable soil bearing pressure q_allow (kPa)?", "EN 1997-1 §6.5", "Governs footing plan area and settlement control.", 150, "kPa", ["100", "150", "200", "250"], "number"),
+            _q("foundation_type", "Which foundation support system applies?", "EN 1997-1 §6", "Sets support boundary condition.", "pad_footing", "", ["pad_footing", "strip_footing", "raft_foundation", "pile_group"], "choice"),
+            _q("fc_mpa", "What characteristic concrete strength f_ck (MPa) is required?", "KS EN 1992-1-1 Table 3.1 / NA:2025", "Sets flexural/shear capacity and durability grade.", 25, "MPa", ["25", "30", "35", "40"], "number"),
+            _q("cover_mm", "Confirm nominal concrete cover c_nom (mm) for the site exposure class?", "KS EN 1992-1-1 §4.4.1", "Protects reinforcement against carbonation and moisture.", 40, "mm", ["25", "40", "50", "75"], "number"),
         ]
         si_parameters = [
-            {"key": "fc_mpa", "label": "Concrete Strength (fck)", "unit": "MPa", "value": fc_val, "source": fc_src, "rationale": "KS EN 1992-1-1 characteristic cylinder strength."},
-            {"key": "fy_mpa", "label": "Steel Yield Strength (fyk)", "unit": "MPa", "value": 500, "source": "eurocode_default", "rationale": "BS 8666 / KS EN 1992-1-1 Grade B500B."},
-            {"key": "q_allow_kpa", "label": "Allowable Bearing Pressure", "unit": "kPa", "value": soil_val, "source": soil_src, "rationale": "EN 1997-1 §6.5 bearing check."},
-            {"key": "cover_mm", "label": "Nominal Cover (cnom)", "unit": "mm", "value": cover_val, "source": cover_src, "rationale": "EN 1992-1-1 §4.4.1 durability cover."},
+            _p("clear_span_mm", "Primary Span", "mm", span_val, span_src, "Primary structural span."),
+            _p("clear_height_mm", "Clear Height", "mm", h_val, h_src, "Primary structural height."),
+            _p("fc_mpa", "Concrete Strength (fck)", "MPa", fc_val, fc_src, "KS EN 1992-1-1 cylinder strength."),
+            _p("fy_mpa", "Steel Yield Strength (fyk)", "MPa", 500, "eurocode_default", "BS 8666 / KS EN 1992-1-1 Grade B500B."),
+            _p("foundation_type", "Foundation Type", "", fnd_val, fnd_src, "EN 1997-1 support system."),
+            _p("q_allow_kpa", "Allowable Bearing Pressure", "kPa", soil_val, soil_src, "EN 1997-1 §6.5 bearing check."),
+            _p("cover_mm", "Nominal Cover (cnom)", "mm", cover_val, cover_src, "EN 1992-1-1 §4.4.1 durability cover."),
         ]
 
-    # Deduplicate governing codes preserving order
     seen_codes: set[str] = set()
     unique_codes: list[str] = []
     for c in governing_codes:
@@ -674,17 +754,19 @@ def _deterministic_inquiry(
     next_steps = (
         [
             f"Answer or accept defaults for {len(open_questions)} remaining engineering parameter(s).",
-            "Click 'Promote SI Params -> Workbench' to populate the CAD parameter grid, then run 'Build & Self-Repair'.",
+            "Generate Design, Calculations & CAD to synthesize the compositional AssemblyPlan and run 3-Gate Critic verification.",
         ]
         if open_questions
         else [
             "All primary Eurocode inquiry parameters are confirmed.",
-            "Click 'Promote SI Params -> Workbench' and run 'Build & Self-Repair' to generate 3D B-Rep, 2D DXF, and BBS.",
+            "Generate Design, Calculations & CAD to run OpenSeesPy analysis, IFC4X3 export, and BS 8666 reporting.",
         ]
     )
 
     return {
         "project_summary": project_summary,
+        "ifc_facility_type": ifc_facility_type,
+        "uniclass_matches": uniclass_matches,
         "governing_codes": unique_codes,
         "recommended_recipe": recommended_recipe,
         "questions": questions,
@@ -699,6 +781,8 @@ def _normalize_llm_payload(
     raw: dict[str, Any],
     answers: dict[str, Any],
     citations: list[dict[str, Any]],
+    uniclass_matches: list[dict[str, Any]],
+    default_facility: str,
 ) -> dict[str, Any]:
     ke_status = get_kenya_code_status()
     governing = raw.get("governing_codes")
@@ -708,37 +792,62 @@ def _normalize_llm_payload(
         governing = [str(c) for c in governing if str(c).strip()]
 
     questions: list[dict[str, Any]] = []
+    seen_q_ids: set[str] = set()
     for idx, q in enumerate(raw.get("questions") or []):
         if not isinstance(q, dict):
             continue
         qid = str(q.get("id") or f"q_{idx + 1}").strip()
-        opts = q.get("options")
+        if qid in seen_q_ids:
+            continue
+        seen_q_ids.add(qid)
+        opts_raw = q.get("options")
+        opts = [str(o) for o in opts_raw] if isinstance(opts_raw, list) else []
+        default_val = q.get("suggested_si_default")
+        input_type, clean_unit = _infer_input_type_and_unit(
+            q.get("input_type"),
+            q.get("unit"),
+            default_val,
+            opts,
+        )
+        maps_to = canonicalize_param_key(str(q.get("maps_to_param") or qid))
         questions.append(
             {
                 "id": qid,
+                "maps_to_param": maps_to,
                 "question": str(q.get("question") or "").strip(),
                 "eurocode_basis": str(q.get("eurocode_basis") or "EN 1990 / KS EN 1992-1-1").strip(),
                 "why_it_matters": str(q.get("why_it_matters") or "").strip(),
-                "suggested_si_default": q.get("suggested_si_default"),
-                "unit": str(q.get("unit") or "val").strip(),
-                "options": [str(o) for o in opts] if isinstance(opts, list) else [],
+                "input_type": input_type,
+                "suggested_si_default": default_val,
+                "unit": clean_unit,
+                "options": opts,
             }
         )
 
-    si_parameters: list[dict[str, Any]] = []
+    # Deduplicate si_parameters by canonical key
+    si_by_key: dict[str, dict[str, Any]] = {}
     for p in raw.get("si_parameters") or []:
         if not isinstance(p, dict) or not p.get("key"):
             continue
-        si_parameters.append(
-            {
-                "key": str(p["key"]).strip(),
-                "label": str(p.get("label") or p["key"]).strip(),
-                "unit": str(p.get("unit") or "val").strip(),
-                "value": p.get("value"),
-                "source": str(p.get("source") or "eurocode_default").strip(),
-                "rationale": str(p.get("rationale") or "").strip(),
-            }
-        )
+        ckey = canonicalize_param_key(str(p["key"]))
+        raw_u = str(p.get("unit") or "").strip()
+        if raw_u.lower() in {"enum", "val", "none"}:
+            raw_u = ""
+        val = p.get("value")
+        if val is not None and not _is_numeric_like(val) and raw_u.lower() in {"mm", "mpa", "kpa", "kn", "m"}:
+            raw_u = ""
+        entry = {
+            "key": ckey,
+            "label": str(p.get("label") or ckey).strip(),
+            "unit": raw_u,
+            "value": val,
+            "source": str(p.get("source") or "eurocode_default").strip(),
+            "rationale": str(p.get("rationale") or "").strip(),
+        }
+        if ckey not in si_by_key or entry["source"] == "user_answer":
+            si_by_key[ckey] = entry
+
+    si_parameters = list(si_by_key.values())
 
     open_questions = [
         q["id"] for q in questions
@@ -748,12 +857,19 @@ def _normalize_llm_payload(
     next_steps = raw.get("next_steps")
     if not isinstance(next_steps, list) or not next_steps:
         next_steps = [
-            "Review synthesized SI parameters and retrieved Eurocode clauses.",
-            "Click 'Promote SI Params -> Workbench' to apply parameters and run 'Build & Self-Repair'.",
+            "Review synthesized SI parameters, Uniclass codes, and multi-facet Eurocode clauses.",
+            "Click 'Generate Design, Calculations & CAD' to build and verify the 3D structural assembly.",
         ]
+
+    fac = str(raw.get("ifc_facility_type") or default_facility).strip()
+    ok_f, _ = validate_ifc_entity(fac)
+    if not ok_f:
+        fac = default_facility
 
     return {
         "project_summary": str(raw.get("project_summary") or "").strip(),
+        "ifc_facility_type": fac,
+        "uniclass_matches": uniclass_matches,
         "governing_codes": governing,
         "recommended_recipe": raw.get("recommended_recipe"),
         "questions": questions,
@@ -777,12 +893,21 @@ def _build_answered_questions_list(
         has_ans = qid in answers and answers.get(qid) not in (None, "")
         ans_val = answers[qid] if has_ans else default_val
         user_modified = bool(has_ans and str(answers[qid]) != str(default_val))
+        opts = [str(o) for o in (q.get("options") or [])]
+        it, clean_unit = _infer_input_type_and_unit(
+            q.get("input_type"),
+            q.get("unit"),
+            ans_val if ans_val is not None else default_val,
+            opts,
+        )
         out.append(
             {
                 "id": qid,
+                "maps_to_param": canonicalize_param_key(str(q.get("maps_to_param") or qid)),
                 "question": q.get("question", ""),
                 "eurocode_basis": q.get("eurocode_basis", ""),
-                "unit": q.get("unit", "val"),
+                "input_type": it,
+                "unit": clean_unit,
                 "answer": ans_val,
                 "default_value": default_val,
                 "user_modified": user_modified,
@@ -797,33 +922,211 @@ def _apply_answers_to_si_parameters(
     questions: list[dict[str, Any]],
     answers: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    q_map = {str(q.get("id")): q for q in questions if q.get("id")}
-    seen: set[str] = set()
-    updated: list[dict[str, Any]] = []
+    q_map: dict[str, dict[str, Any]] = {}
+    for q in questions:
+        if q.get("id"):
+            q_map[str(q["id"])] = q
+            mp = canonicalize_param_key(str(q.get("maps_to_param") or q["id"]))
+            q_map[mp] = q
+
+    by_key: dict[str, dict[str, Any]] = {}
     for p in si_parameters:
-        k = str(p.get("key") or "")
+        k = canonicalize_param_key(str(p.get("key") or ""))
         if not k:
             continue
-        seen.add(k)
         item = dict(p)
-        if k in answers and answers[k] not in (None, ""):
-            item["value"] = answers[k]
-            item["source"] = "user_answer"
-        updated.append(item)
-    for k, v in answers.items():
-        if v not in (None, "") and k not in seen:
-            q = q_map.get(k, {})
-            updated.append(
-                {
-                    "key": k,
-                    "label": k.replace("_", " ").title(),
-                    "unit": q.get("unit", "val"),
-                    "value": v,
-                    "source": "user_answer",
-                    "rationale": q.get("eurocode_basis", "Confirmed by engineer"),
-                }
-            )
-    return updated
+        item["key"] = k
+        if str(item.get("unit") or "").lower() in {"enum", "val", "none"}:
+            item["unit"] = ""
+        by_key[k] = item
+
+    for raw_k, v in answers.items():
+        if v in (None, ""):
+            continue
+        q = q_map.get(raw_k, {})
+        ck = canonicalize_param_key(str(q.get("maps_to_param") or raw_k))
+        _, clean_u = _infer_input_type_and_unit(q.get("input_type"), q.get("unit"), v, q.get("options") or [])
+        if ck in by_key:
+            by_key[ck]["value"] = v
+            by_key[ck]["source"] = "user_answer"
+            if by_key[ck]["unit"] and not clean_u:
+                by_key[ck]["unit"] = ""
+        else:
+            by_key[ck] = {
+                "key": ck,
+                "label": ck.replace("_", " ").title(),
+                "unit": clean_u,
+                "value": v,
+                "source": "user_answer",
+                "rationale": q.get("eurocode_basis", "Confirmed by engineer"),
+            }
+    return list(by_key.values())
+
+
+# ---------------------------------------------------------------------------
+# Deterministic FidelityContract Builder
+# ---------------------------------------------------------------------------
+
+
+def _parse_first_float(text: str) -> float | None:
+    m = re.search(r"(\d+(?:\.\d+)?)", text or "")
+    return float(m.group(1)) if m else None
+
+
+def build_fidelity_contract(
+    brief: str,
+    answered_questions: list[dict[str, Any]] | None = None,
+    si_parameters: list[dict[str, Any]] | None = None,
+    ifc_facility_type: str | None = None,
+) -> FidelityContract:
+    """Deterministically parse brief + answered questions + SI parameters into a locked FidelityContract."""
+    ans_list = answered_questions or []
+    params_list = si_parameters or []
+
+    param_map: dict[str, Any] = {}
+    for p in params_list:
+        if isinstance(p, dict) and p.get("key") and p.get("value") not in (None, ""):
+            param_map[canonicalize_param_key(str(p["key"]))] = p["value"]
+
+    must_honor: dict[str, Any] = {}
+    answer_texts: list[str] = [brief or ""]
+    for aq in ans_list:
+        if not isinstance(aq, dict):
+            continue
+        ans = aq.get("answer")
+        if ans in (None, ""):
+            continue
+        key = canonicalize_param_key(str(aq.get("maps_to_param") or aq.get("id") or ""))
+        if key:
+            param_map[key] = ans
+            if aq.get("user_modified") or aq.get("answered"):
+                must_honor[key] = ans
+        answer_texts.append(f"{key} {ans}")
+
+    combined = " ; ".join(answer_texts)
+    low = combined.lower()
+
+    # 1. Storeys & height bounds
+    storeys: int | None = None
+    if "num_storeys" in param_map:
+        s_num = _parse_first_float(str(param_map["num_storeys"]))
+        if s_num and s_num >= 1:
+            storeys = int(s_num)
+    if storeys is None:
+        m_st = re.search(r"(\d+)\s*\+?\s*(?:storey|storeys|story|stories|floor|floors)", low)
+        if m_st:
+            storeys = int(m_st.group(1))
+
+    storey_h_mm = _parse_first_float(str(param_map.get("clear_height_mm") or param_map.get("eaves_height_mm") or "")) or 3000.0
+    expected_levels_min: int | None = None
+    expected_height_range_mm: list[float] | None = None
+
+    if storeys is not None and storeys >= 1:
+        expected_levels_min = storeys + 1
+        # If container module height is known (~2591 or ~2896 mm), adjust storey_h
+        if "container" in low:
+            storey_h_mm = 2896.0 if "high_cube" in low or "2896" in low else 2591.0
+        nom_h = storeys * storey_h_mm
+        expected_height_range_mm = [round(nom_h * 0.85, 1), round(nom_h * 1.25, 1)]
+    elif "apex_height_mm" in param_map:
+        ah = _parse_first_float(str(param_map["apex_height_mm"]))
+        if ah and ah > 500:
+            expected_height_range_mm = [round(ah * 0.85, 1), round(ah * 1.15, 1)]
+    elif "tower_height_mm" in param_map:
+        th = _parse_first_float(str(param_map["tower_height_mm"]))
+        if th and th > 1000:
+            expected_height_range_mm = [round(th * 0.85, 1), round(th * 1.35, 1)]
+    elif "clear_height_mm" in param_map:
+        ch = _parse_first_float(str(param_map["clear_height_mm"]))
+        if ch and ch > 500:
+            expected_height_range_mm = [round(ch * 0.85, 1), round(ch * 1.60, 1)]
+
+    # 2. Plan X / Y ranges
+    plan_x_range: list[float] | None = None
+    plan_y_range: list[float] | None = None
+    span_val = _parse_first_float(str(param_map.get("clear_span_mm") or param_map.get("footpath_length_mm") or ""))
+    width_val = _parse_first_float(str(param_map.get("carriageway_width_mm") or param_map.get("canopy_width_mm") or param_map.get("footpath_width_mm") or ""))
+    if span_val and span_val >= 1000:
+        plan_x_range = [round(span_val * 0.85, 1), round(span_val * 2.5, 1)]
+    if width_val and width_val >= 1000:
+        plan_y_range = [round(width_val * 0.85, 1), round(width_val * 2.0, 1)]
+
+    # 3. Materials
+    req_mats: list[str] = []
+    for token in re.findall(r"\b(C\d{2}/\d{2}|B500[A-C]|S235|S275|S355|S460|C16|C24|GL24h|6082-T6|6061-T6)\b", combined, re.IGNORECASE):
+        up = token.upper()
+        if up.startswith("B500"):
+            continue
+        if up not in req_mats:
+            req_mats.append(up)
+    if not req_mats:
+        super_text = re.sub(
+            r"concrete\s+(?:pad|plinth|ballast|pedestal|footing|foundation|pier)[a-z_\s]*",
+            " ",
+            low,
+        )
+        if "concrete" in super_text or "rc " in super_text or "fc_mpa" in param_map:
+            req_mats.append("concrete")
+        elif "steel" in low or "fy_mpa" in param_map or "fy_plate_mpa" in param_map or any(w in low for w in ("gazebo", "canopy", "gate", "container")):
+            req_mats.append("steel")
+        elif "timber" in low or "glulam" in low:
+            req_mats.append("timber")
+        elif "aluminium" in low or "aluminum" in low:
+            req_mats.append("aluminium")
+
+    # 4. Foundation type
+    req_fnd: str | None = None
+    fnd_raw = str(param_map.get("foundation_type") or "").lower()
+    fnd_hay = f"{fnd_raw} {low}"
+    if "pile" in fnd_hay:
+        req_fnd = "pile_group"
+    elif "ballast" in fnd_hay:
+        req_fnd = "ballast_block"
+    elif "winkler" in fnd_hay:
+        req_fnd = "winkler_bed"
+    elif "raft" in fnd_hay:
+        req_fnd = "raft_foundation"
+    elif "strip" in fnd_hay:
+        req_fnd = "strip_footing"
+    elif "anchor_peg" in fnd_hay or "ground peg" in fnd_hay:
+        req_fnd = "anchor_peg"
+    elif "pad" in fnd_hay:
+        req_fnd = "pad_footing"
+
+    # 5. Required link types
+    req_links: list[str] = []
+    if "twist-lock" in low or "twist_lock" in low or "twist lock" in low or ("container" in low and (storeys or 1) >= 2):
+        req_links.append("twist_lock")
+    if "sliding" in low and "gate" in low:
+        req_links.append("roller_guide")
+    if "elastomeric" in low or ("bridge" in low and "bearing" in low):
+        req_links.append("elastomeric_bearing")
+
+    # 6. Required structural roles
+    req_roles: list[str] = []
+    if storeys and storeys >= 2 and "container" not in low:
+        req_roles.extend(["column", "beam"])
+    if "bridge" in low:
+        req_roles.append("deck")
+
+    return FidelityContract(
+        expected_levels_min=expected_levels_min,
+        min_levels=expected_levels_min,
+        min_storeys=storeys,
+        expected_height_range_mm=expected_height_range_mm,
+        z_bounds_mm=expected_height_range_mm,
+        expected_plan_x_range_mm=plan_x_range,
+        x_bounds_mm=plan_x_range,
+        expected_plan_y_range_mm=plan_y_range,
+        y_bounds_mm=plan_y_range,
+        required_materials=req_mats,
+        required_foundation_type=req_fnd,
+        required_foundation_types=[req_fnd] if req_fnd else [],
+        required_roles=req_roles,
+        required_link_types=req_links,
+        required_ifc_facility=ifc_facility_type,
+        must_honor_answers=must_honor,
+    )
 
 
 def run_eurocode_inquiry(
@@ -836,33 +1139,48 @@ def run_eurocode_inquiry(
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
-    top_k: int = 4,
+    top_k: int = 6,
     corpus_dir: Path | str | None = None,
     index_dir: Path | str | None = None,
     http_post: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
 ) -> dict[str, Any]:
-    """Run dynamic Eurocode RAG + BYOK LLM inquiry (with deterministic Eurocode fallback)."""
+    """Run multi-facet Eurocode RAG + Uniclass 2015 + BYOK LLM inquiry and emit a locked FidelityContract."""
     clean_brief = (brief or "").strip()
     clean_answers = dict(answers or {})
 
+    # 1. Multi-facet Eurocode RAG retrieval (with domain-aware boosts/penalties)
     rag_query = _build_rag_query(clean_brief or "structural concrete steel foundation", clean_answers)
-    citations = query_eurocodes(
+    citations = retrieve_multi_facet(
         rag_query,
-        top_k=top_k,
+        facets=("system", "material", "actions", "foundation", "exposure_fire"),
+        top_k_per_facet=2,
+        top_k_total=max(4, top_k),
         corpus_dir=corpus_dir,
         index_dir=index_dir,
         auto_index=True,
     )
+    if not citations:
+        citations = query_eurocodes(
+            rag_query,
+            top_k=max(4, top_k),
+            corpus_dir=corpus_dir,
+            index_dir=index_dir,
+            auto_index=True,
+        )
+
+    # 2. Uniclass 2015 & IFC4X3_ADD2 facility resolution
+    uniclass_matches = search_uniclass(clean_brief or "structural frame", tables=("EF", "Ss", "Pr"), top_k=6)
+    recommended_facility = _recommend_ifc_facility(clean_brief, uniclass_matches)
 
     if citations:
         lines: list[str] = []
         total_chars = 0
         for c in citations:
             snippet = str(c.get("excerpt", "")).strip()
-            if len(snippet) > 500:
-                snippet = snippet[:497].rstrip() + "..."
+            if len(snippet) > 480:
+                snippet = snippet[:477].rstrip() + "..."
             line = f"- [{c['doc_name']} | {c['clause_hint']} | p.{c['page']}]: {snippet}"
-            if total_chars + len(line) > 2200:
+            if total_chars + len(line) > 2400:
                 break
             lines.append(line)
             total_chars += len(line) + 1
@@ -870,12 +1188,23 @@ def run_eurocode_inquiry(
     else:
         citations_block = "No local Eurocode PDFs/docs indexed yet; rely on EN 1990–EN 1998 and Kenya National Building Code 2024."
 
+    uniclass_block = "; ".join(f"{u['code']} ({u['title']})" for u in uniclass_matches[:5]) or "EF_20 Structural elements"
+
     prior_q_block = ""
     if existing_questions and not refresh_questions:
-        prior_q_block = f"\nPRIOR QUESTIONS (PRESERVE EXACT IDS & ORDER):\n{json.dumps([{'id': q.get('id'), 'question': q.get('question')} for q in existing_questions if isinstance(q, dict)], ensure_ascii=False)}\n"
+        prior_q_block = (
+            "\nPRIOR QUESTIONS (PRESERVE EXACT IDS & ORDER):\n"
+            + json.dumps(
+                [{"id": q.get("id"), "question": q.get("question")} for q in existing_questions if isinstance(q, dict)],
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
 
     user_prompt = (
         f"USER BRIEF:\n{clean_brief or '(No brief provided)'}\n\n"
+        f"RECOMMENDED IFC4X3 FACILITY: {recommended_facility}\n"
+        f"TOP UNICLASS 2015 CANDIDATES: {uniclass_block}\n\n"
         f"PRIOR ENGINEER ANSWERS:\n{json.dumps(clean_answers, ensure_ascii=False, indent=2)}\n"
         f"{prior_q_block}\n"
         f"RETRIEVED EUROCODE EXCERPTS:\n{citations_block}\n"
@@ -892,20 +1221,42 @@ def run_eurocode_inquiry(
     )
 
     if llm_res["ok"] and isinstance(llm_res.get("data"), dict):
-        synthesized = _normalize_llm_payload(llm_res["data"], clean_answers, citations)
+        synthesized = _normalize_llm_payload(
+            llm_res["data"],
+            clean_answers,
+            citations,
+            uniclass_matches,
+            recommended_facility,
+        )
         mode = "llm"
         fallback_reason = None
     else:
-        synthesized = _deterministic_inquiry(clean_brief, clean_answers, citations)
+        synthesized = _deterministic_inquiry(
+            clean_brief,
+            clean_answers,
+            citations,
+            uniclass_matches,
+            recommended_facility,
+        )
         mode = "deterministic_fallback"
         fallback_reason = llm_res.get("error")
 
-    # Preserve existing question list on refinement unless user explicitly requested refresh
-    questions = (
-        list(existing_questions)
-        if (existing_questions and not refresh_questions)
-        else synthesized["questions"]
-    )
+    # Lock existing question list on refinement unless user explicitly requested refresh
+    if existing_questions and not refresh_questions:
+        questions = []
+        for eq in existing_questions:
+            if not isinstance(eq, dict):
+                continue
+            q_copy = dict(eq)
+            opts = [str(o) for o in (q_copy.get("options") or [])]
+            it, cu = _infer_input_type_and_unit(q_copy.get("input_type"), q_copy.get("unit"), q_copy.get("suggested_si_default"), opts)
+            q_copy["input_type"] = it
+            q_copy["unit"] = cu
+            q_copy["maps_to_param"] = canonicalize_param_key(str(q_copy.get("maps_to_param") or q_copy.get("id") or ""))
+            questions.append(q_copy)
+    else:
+        questions = synthesized["questions"]
+
     si_parameters = _apply_answers_to_si_parameters(synthesized["si_parameters"], questions, clean_answers)
     answered_questions = _build_answered_questions_list(questions, clean_answers)
     open_questions = [
@@ -913,8 +1264,17 @@ def run_eurocode_inquiry(
         if q.get("id") not in clean_answers or clean_answers.get(q.get("id")) in (None, "")
     ]
 
+    fidelity_contract = build_fidelity_contract(
+        clean_brief,
+        answered_questions=answered_questions,
+        si_parameters=si_parameters,
+        ifc_facility_type=synthesized.get("ifc_facility_type", recommended_facility),
+    )
+
     design_basis = {
         "project_summary": synthesized["project_summary"],
+        "ifc_facility_type": synthesized.get("ifc_facility_type", recommended_facility),
+        "uniclass_matches": uniclass_matches,
         "governing_codes": synthesized["governing_codes"],
         "retrieved_clauses": synthesized["retrieved_clauses"],
         "si_parameters": si_parameters,
@@ -922,6 +1282,7 @@ def run_eurocode_inquiry(
         "open_questions": open_questions,
         "next_steps": synthesized.get("next_steps", []),
         "recommended_recipe": synthesized.get("recommended_recipe"),
+        "fidelity_contract": fidelity_contract.model_dump(exclude_none=True),
     }
 
     return {
@@ -931,6 +1292,7 @@ def run_eurocode_inquiry(
         "fallback_reason": fallback_reason,
         "questions": questions,
         "answered_questions": answered_questions,
+        "fidelity_contract": fidelity_contract.model_dump(exclude_none=True),
         "design_basis": design_basis,
         "citations": citations,
     }
