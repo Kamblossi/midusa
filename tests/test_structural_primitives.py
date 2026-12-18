@@ -268,3 +268,569 @@ def test_gate_7_new_recipes_v1_and_v2(tmp_path: Path, recipe_name: str, builder_
     assert s2["takeoff"]["structural_concrete_m3"] > 0
     assert len(s2["bar_bending_schedule"]) >= 1
     assert s2["compliance"]["status"] == "PASS"
+
+
+# ---------------------------------------------------------------------------
+# Wave 1: Schema-Driven Primitives, 11-Op Compositional Assembler & 3-Gate Critic
+# ---------------------------------------------------------------------------
+
+
+def test_wave1_ifc4x3_manifest_and_validation() -> None:
+    from engine.primitives.ifc_schema import (
+        DEFAULT_MANIFEST_PATH,
+        get_analytical_counterpart,
+        get_prompt_ifc_manifest,
+        load_ifc_manifest,
+        validate_ifc_entity,
+    )
+
+    manifest = load_ifc_manifest(force=True)
+    assert manifest["schema"] == "IFC4X3_ADD2"
+    assert DEFAULT_MANIFEST_PATH.is_file()
+    assert "IfcBridge" in manifest["entities"]
+    assert "IfcStructuralCurveMember" in manifest["entities"]
+    assert manifest["entities"]["IfcBeam"]["pset_names"]
+
+    # Reject legacy/abstract entities and invalid PredefinedType
+    ok_be, msg_be = validate_ifc_entity("IfcBuildingElement")
+    assert not ok_be and "IfcBuildingElement" in msg_be
+
+    ok_fp, _ = validate_ifc_entity("IfcFacilityPart")
+    assert not ok_fp
+
+    ok_bad_pt, _ = validate_ifc_entity("IfcBeam", "NOT_A_REAL_TYPE")
+    assert not ok_bad_pt
+
+    ok_good, _ = validate_ifc_entity("IfcBeam", "BEAM")
+    assert ok_good
+    ok_bear, _ = validate_ifc_entity("IfcBearing", "ELASTOMERIC")
+    assert ok_bear
+
+    assert get_analytical_counterpart("IfcSlab") == "IfcStructuralSurfaceMember"
+    assert get_analytical_counterpart("IfcBeam") == "IfcStructuralCurveMember"
+    assert get_analytical_counterpart("IfcBearing") == "IfcBoundaryNodeCondition"
+
+    prompt_txt = get_prompt_ifc_manifest(keywords=["bridge", "bearing"], max_chars=2500)
+    assert "IfcBridge" in prompt_txt and len(prompt_txt) <= 2500
+
+
+def test_wave1_uniclass_index_and_dynamic_catalog() -> None:
+    from engine.primitives.domain_catalog import get_prompt_catalog_context, resolve_domain_component
+    from engine.primitives.uniclass_index import (
+        build_uniclass_index,
+        resolve_codes_for_component,
+        search_uniclass,
+        validate_uniclass_code,
+    )
+
+    idx = build_uniclass_index()
+    assert idx["total_codes"] > 10000
+    assert set(["EF", "Ss", "Pr", "SL", "En"]).issubset(idx["table_versions"].keys())
+    assert validate_uniclass_code("EF_20_50_10")
+    assert not validate_uniclass_code("XX_99_99_99")
+
+    hits = search_uniclass("bridge bearing elastomeric", tables=("Ss", "Pr"), top_k=5)
+    assert len(hits) >= 1
+
+    resolved = resolve_codes_for_component("corrugated steel container wall", "wall", "S355")
+    assert validate_uniclass_code(resolved["uniclass_ef"])
+    assert validate_uniclass_code(resolved["uniclass_ss"])
+    assert validate_uniclass_code(resolved["uniclass_pr"])
+
+    comp = resolve_domain_component("cantilever canopy rafter", role="rafter", material="S355")
+    assert comp["ifc_physical_entity"] == "IfcBeam"
+    assert comp["ifc_analytical_entity"] == "IfcStructuralCurveMember"
+
+    ctx = get_prompt_catalog_context("5-storey concrete apartment frame with lift core", max_chars=2400)
+    assert "ACTIVE UNICLASS 2015 CANDIDATES" in ctx and len(ctx) <= 2400
+
+
+def test_wave1_section_library_and_orthotropic_panels() -> None:
+    from engine.primitives.section_library import (
+        ISO668_CONTAINER_SPECS,
+        compute_orthotropic_panel_properties,
+        list_section_families_summary,
+        next_larger_section,
+        resolve_section,
+    )
+
+    ipe = resolve_section("IPE 300", material="S355")
+    assert ipe.section_type == "i_section"
+    assert ipe.area_mm2 == pytest.approx(5381.0, abs=1.0)
+    assert ipe.iy_mm4 == pytest.approx(83560000.0, abs=10.0)
+    assert ipe.e_mpa == pytest.approx(210000.0)
+    assert ipe.fy_mpa == pytest.approx(355.0)
+    assert next_larger_section("IPE 300") == "IPE 330"
+
+    shs = resolve_section("SHS 30x30x1.5")
+    assert shs.section_type == "rhs"
+    assert shs.width_mm == 30.0 and shs.wall_thick_mm == 1.5
+    assert shs.area_mm2 == pytest.approx(171.0, abs=0.5)
+    assert next_larger_section("SHS 30x30x1.5") == "SHS 40x40x2"
+
+    rect = resolve_section("RECT 300x500", material="C30/37")
+    assert rect.section_type == "rect"
+    assert rect.area_mm2 == pytest.approx(150000.0)
+    assert rect.e_mpa == pytest.approx(33000.0)
+    assert next_larger_section("RECT 300x500") == "RECT 300x550"
+
+    ortho = compute_orthotropic_panel_properties(
+        **ISO668_CONTAINER_SPECS["20ft_standard"]["wall_corrugated_profile"],
+        material="S355",
+    )
+    assert ortho["t_eq_mm"] > 10.0
+    assert ortho["Ex_mpa"] > ortho["Ey_mpa"]
+    assert ortho["self_weight_kpa"] > 0.1
+    assert "SHS 30x30x1.5" in list_section_families_summary()
+
+
+def test_wave1_port_contracts_compatibility() -> None:
+    from engine.primitives.port_contracts import (
+        PortType,
+        resolve_end_release,
+        validate_link_port_compatibility,
+        validate_member_release_for_role,
+    )
+
+    assert validate_link_port_compatibility("twist_lock", PortType.CORNER_TWIST_LOCK, PortType.CORNER_TWIST_LOCK)[0]
+    assert not validate_link_port_compatibility("twist_lock", PortType.TOP_SEAT, PortType.BASE_BEARING)[0]
+    assert not validate_link_port_compatibility("roller_guide", PortType.ROLLER_TRACK, PortType.TOP_SEAT)[0]
+    assert validate_link_port_compatibility("roller_guide", PortType.ROLLER_TRACK, PortType.TOP_SEAT, axis="x")[0]
+    assert validate_link_port_compatibility("elastomeric_bearing", "TOP_SEAT", "BASE_BEARING")[0]
+
+    assert not validate_member_release_for_role("truss_web", "rigid")[0]
+    assert validate_member_release_for_role("truss_web", "axial_only")[0]
+    assert resolve_end_release("pinned").dof_mask == (1, 1, 1, 0, 0, 0)
+
+
+def test_wave1_assembler_all_11_operators_and_tjunction_split() -> None:
+    from engine.primitives.assembler import AssemblyPlan, assemble_plan_to_graph
+    from engine.primitives.critics import (
+        critic_gate1_topology_ports,
+        critic_gate3_opensees_smoke,
+    )
+    from engine.primitives.mesher import mesh_surface_to_quads
+
+    plan = AssemblyPlan.model_validate(
+        {
+            "title": "Composite Gate, Truss, Orthotropic Panel & Links Test",
+            "typology": "composite_test_assembly",
+            "ifc_facility_type": "IfcFacility",
+            "material_defs": {"ST": {"grade": "S355"}, "RC": {"grade": "C30/37"}},
+            "operations": [
+                {
+                    "op": "define_grid",
+                    "x_axes": [{"label": "A", "coord_mm": 0.0}, {"label": "B", "coord_mm": 3000.0}],
+                    "y_axes": [{"label": "1", "coord_mm": 0.0}, {"label": "2", "coord_mm": 2400.0}],
+                    "levels": [{"id": "L0", "elevation_mm": 0.0}, {"id": "L1", "elevation_mm": 2000.0}],
+                },
+                {
+                    "op": "place_nodes",
+                    "nodes": [
+                        {"id": "G_BOT", "coords_mm": [0.0, 0.0, 200.0], "port_type": "ROLLER_TRACK"},
+                        {"id": "C_T1", "coords_mm": [0.0, 2400.0, 2000.0], "port_type": "CORNER_TWIST_LOCK"},
+                    ],
+                },
+                {
+                    "op": "populate_frame_grid",
+                    "column_section_ref": "SHS 100x100x5.0",
+                    "beam_x_section_ref": "IPE 200",
+                    "beam_y_section_ref": "IPE 200",
+                    "material_id": "ST",
+                    "cantilevers": [
+                        {"id": "CANT_1", "base_ref": "B:1:L1", "offset_mm": [1000.0, 0.0, 0.0], "section_ref": "IPE 180"}
+                    ],
+                },
+                # Continuous horizontal rail that pickets will hit -> must auto-split at T-junctions!
+                {
+                    "op": "span_member",
+                    "id": "GATE_BOT_RAIL",
+                    "start_ref": "A:1:L0",
+                    "end_ref": "B:1:L0",
+                    "section_ref": "RHS 60x40x3.0",
+                    "material_id": "ST",
+                    "role": "rail",
+                    "ifc_entity": "IfcMember",
+                },
+                {
+                    "op": "span_member",
+                    "id": "GATE_TOP_RAIL",
+                    "start_ref": "A:1:L1",
+                    "end_ref": "B:1:L1",
+                    "section_ref": "RHS 60x40x3.0",
+                    "material_id": "ST",
+                    "role": "rail",
+                },
+                # Vertical pickets repeated along X -> lands inside GATE_BOT_RAIL & GATE_TOP_RAIL
+                {
+                    "op": "repeat_linear",
+                    "id_prefix": "PICKET",
+                    "total_vec_mm": [3000.0, 0.0, 0.0],
+                    "max_spacing_mm": 600.0,
+                    "include_ends": False,
+                    "start_ref": "A:1:L0",
+                    "end_ref": "A:1:L1",
+                    "section_ref": "SHS 30x30x1.5",
+                    "material_id": "ST",
+                    "role": "picket",
+                },
+                # Scissor-X and Warren trusses
+                {
+                    "op": "generate_truss",
+                    "id_prefix": "TR_SCIS",
+                    "start_a": [0.0, 0.0, 2000.0],
+                    "end_a": [3000.0, 0.0, 2000.0],
+                    "start_b": [0.0, 0.0, 2800.0],
+                    "end_b": [3000.0, 0.0, 2800.0],
+                    "panel_count": 3,
+                    "topology": "scissor_x",
+                    "chord_section_ref": "SHS 80x80x4.0",
+                    "web_section_ref": "CHS 48.3x3.2",
+                    "material_id": "ST",
+                },
+                {
+                    "op": "generate_truss",
+                    "id_prefix": "TR_WAR",
+                    "start_a": [0.0, 2400.0, 2000.0],
+                    "end_a": [3000.0, 2400.0, 2000.0],
+                    "start_b": [0.0, 2400.0, 2800.0],
+                    "end_b": [3000.0, 2400.0, 2800.0],
+                    "panel_count": 4,
+                    "topology": "warren",
+                    "chord_section_ref": "SHS 80x80x4.0",
+                    "web_section_ref": "CHS 48.3x3.2",
+                    "material_id": "ST",
+                },
+                # Transverse roof purlins tying TR_SCIS and TR_WAR top chords in 3D + end gable ties
+                {
+                    "op": "repeat_linear",
+                    "id_prefix": "ROOF_PURLIN",
+                    "total_vec_mm": [3000.0, 0.0, 0.0],
+                    "max_spacing_mm": 1500.0,
+                    "include_ends": True,
+                    "start_ref": [0.0, 0.0, 2800.0],
+                    "end_ref": [0.0, 2400.0, 2800.0],
+                    "section_ref": "PFC 125x65",
+                    "material_id": "ST",
+                    "role": "purlin",
+                },
+                {
+                    "op": "span_member",
+                    "id": "ROOF_BRACE_1",
+                    "start_ref": [0.0, 0.0, 2800.0],
+                    "end_ref": [3000.0, 2400.0, 2800.0],
+                    "section_ref": "CHS 48.3x3.2",
+                    "material_id": "ST",
+                    "role": "bracing",
+                    "end_release": "axial_only",
+                },
+                {
+                    "op": "span_member",
+                    "id": "GABLE_BRACE_Y",
+                    "start_ref": "A:1:L1",
+                    "end_ref": [0.0, 2400.0, 2800.0],
+                    "section_ref": "CHS 48.3x3.2",
+                    "material_id": "ST",
+                    "role": "bracing",
+                    "end_release": "axial_only",
+                },
+                # Orthotropic corrugated panel with opening cutout
+                {
+                    "op": "surface_panel",
+                    "id": "WALL_CORR",
+                    "boundary_refs": ["A:2:L0", "B:2:L0", "B:2:L1", "A:2:L1"],
+                    "thickness_mm": 1.6,
+                    "material_id": "ST",
+                    "role": "wall",
+                    "behavior": "orthotropic_shell",
+                    "orthotropic_profile": {"sheet_thick_mm": 1.6, "rib_depth_mm": 36.0, "rib_pitch_mm": 278.0, "rib_crest_mm": 70.0},
+                    "openings": [{"id": "WIN_1", "u_mm": 1000.0, "v_mm": 500.0, "width_mm": 1000.0, "height_mm": 1000.0}],
+                    "mesh_nx": 6,
+                    "mesh_ny": 4,
+                    "ifc_entity": "IfcWall",
+                    "ifc_predefined_type": "STANDARD",
+                },
+                # Connection links: twist_lock + roller_guide (coincident auto-slave)
+                {
+                    "op": "connection_link",
+                    "id": "TL_1",
+                    "node_a": "C_T1",
+                    "node_b": "A:2:L1",
+                    "link_type": "twist_lock",
+                    "port_a": "CORNER_TWIST_LOCK",
+                    "port_b": "CORNER_TWIST_LOCK",
+                },
+                {
+                    "op": "connection_link",
+                    "id": "RG_1",
+                    "node_a": "G_BOT",
+                    "link_type": "roller_guide",
+                    "port_a": "ROLLER_TRACK",
+                    "port_b": "TOP_SEAT",
+                    "axis": "x",
+                    "slave_restraint": "fixed",
+                },
+                # Supports: pile_group & ballast_block
+                {
+                    "op": "place_support",
+                    "id": "PILES_A",
+                    "target_refs": ["A:1:L0", "B:1:L0"],
+                    "support_type": "pile_group",
+                    "pile_count": 2,
+                    "pile_diameter_mm": 450.0,
+                    "pile_length_mm": 9000.0,
+                    "allowable_bearing_kpa": 220.0,
+                },
+                {
+                    "op": "place_support",
+                    "id": "BAL_B",
+                    "target_refs": ["A:2:L0", "B:2:L0"],
+                    "support_type": "ballast_block",
+                    "dimensions_mm": [1000.0, 1000.0, 600.0],
+                    "sliding_friction_mu": 0.5,
+                },
+                {"op": "apply_load", "id": "SW", "load_case": "Gk", "target_type": "self_weight_auto"},
+                {
+                    "op": "add_annotation",
+                    "kind": "geotech",
+                    "label": "Pile Founding Stratum",
+                    "value": 9000,
+                    "unit": "mm",
+                    "code_ref": "EN 1997-1 §7",
+                },
+            ],
+        }
+    )
+
+    graph = assemble_plan_to_graph(plan)
+    # T-junction splitting must split GATE_BOT_RAIL at the 4 interior picket nodes -> 5 segments
+    rail_segs = [m for m in graph.members if m.id.startswith("GATE_BOT_RAIL_TJ")]
+    assert len(rail_segs) == 5
+
+    # Openings recorded and mesher omits voided quads cleanly
+    assert len(graph.openings) == 1
+    wall_surf = next(s for s in graph.surfaces if s.id == "WALL_CORR")
+    assert wall_surf.orthotropic_props is not None
+    assert wall_surf.thickness_mm > 10.0
+    n_lookup = {n.id: n for n in graph.nodes}
+    corners = [{"id": nid, "x_mm": n_lookup[nid].x_mm, "y_mm": n_lookup[nid].y_mm, "z_mm": n_lookup[nid].z_mm} for nid in wall_surf.node_ids]
+    meshed = mesh_surface_to_quads("WALL_CORR", corners, wall_surf.thickness_mm, wall_surf.material, nx=6, ny=4, openings=wall_surf.openings)
+    assert meshed.omitted_opening_quads >= 2
+    assert len(meshed.shell_elements) < 24
+
+    # Links & supports & annotations populated
+    assert any(lnk.link_type == "twist_lock" for lnk in graph.links)
+    assert any(lnk.link_type == "roller_guide" for lnk in graph.links)
+    assert any(s.foundation_type == "pile_group" for s in graph.supports)
+    assert any(s.foundation_type == "ballast_block" for s in graph.supports)
+    assert len(graph.annotations) == 1
+
+    ok1, errs1 = critic_gate1_topology_ports(graph)
+    assert ok1, f"Gate 1 failed unexpectedly: {errs1}"
+
+    ok3, errs3, diag3 = critic_gate3_opensees_smoke(graph)
+    assert ok3, f"Gate 3 failed unexpectedly: {errs3} | diag={diag3}"
+    assert diag3["analyze_rc"] == 0
+    assert diag3["max_disp_mm"] < 5000.0
+
+
+def test_wave1_critic_gates_and_bounded_repair_loop() -> None:
+    from engine.primitives.assembler import AssemblyPlan, assemble_plan_to_graph
+    from engine.primitives.critics import (
+        critic_gate1_topology_ports,
+        critic_gate2_fidelity,
+        critic_gate3_opensees_smoke,
+    )
+    from engine.structural_graph import AssemblySynthesisError, synthesize_structural_graph
+    from unittest.mock import MagicMock
+
+    # 1. Gate 1 rejects floating/disconnected member
+    floating_plan = AssemblyPlan.model_validate(
+        {
+            "title": "Floating Member Test",
+            "operations": [
+                {
+                    "op": "place_nodes",
+                    "nodes": [
+                        {"id": "B1", "coords_mm": [0, 0, 0], "restraint": "fixed"},
+                        {"id": "T1", "coords_mm": [0, 0, 3000]},
+                        {"id": "F1", "coords_mm": [5000, 5000, 3000]},
+                        {"id": "F2", "coords_mm": [8000, 5000, 3000]},
+                    ],
+                },
+                {"op": "span_member", "id": "COL1", "start_ref": "B1", "end_ref": "T1", "section_ref": "SHS 150x150x6.3", "role": "column"},
+                {"op": "span_member", "id": "FLOAT_BEAM", "start_ref": "F1", "end_ref": "F2", "section_ref": "IPE 200", "role": "beam"},
+            ],
+        }
+    )
+    g_float = assemble_plan_to_graph(floating_plan)
+    ok1, errs1 = critic_gate1_topology_ports(g_float)
+    assert not ok1 and any("floating/disconnected" in e.lower() for e in errs1)
+
+    # 2. Gate 2 rejects 1-storey 3200 mm graph against 6-storey fidelity_contract
+    small_plan = AssemblyPlan.model_validate(
+        {
+            "title": "Tiny 1-Storey Box",
+            "operations": [
+                {
+                    "op": "define_grid",
+                    "x_axes": [0, 5000],
+                    "y_axes": [0, 4500],
+                    "levels": [{"id": "L0", "elevation_mm": 0}, {"id": "L1", "elevation_mm": 3200}],
+                },
+                {"op": "populate_frame_grid", "material_id": "C25/30"},
+                {"op": "place_support", "target_refs": ["A:1:L0", "B:1:L0", "A:2:L0", "B:2:L0"], "support_type": "pad_footing"},
+            ],
+        }
+    )
+    g_small = assemble_plan_to_graph(small_plan)
+    ok2, errs2, _ = critic_gate2_fidelity(
+        g_small,
+        {"z_bounds_mm": [17400, 19500], "expected_storeys": 6, "required_foundation_types": ["pile_group"]},
+    )
+    assert not ok2
+    assert any("Z height" in e for e in errs2)
+    assert any("storeys" in e for e in errs2)
+    assert any("pile_group" in e for e in errs2)
+
+    # 3. Gate 3 rejects an unbraced mechanism (pinned bases + pinned beams, no bracing)
+    mech_plan = AssemblyPlan.model_validate(
+        {
+            "title": "Unbraced Mechanism",
+            "operations": [
+                {
+                    "op": "place_nodes",
+                    "nodes": [
+                        {"id": "B1", "coords_mm": [0, 0, 0], "restraint": "pinned"},
+                        {"id": "B2", "coords_mm": [4000, 0, 0], "restraint": "pinned"},
+                        {"id": "B3", "coords_mm": [4000, 4000, 0], "restraint": "pinned"},
+                        {"id": "B4", "coords_mm": [0, 4000, 0], "restraint": "pinned"},
+                        {"id": "T1", "coords_mm": [0, 0, 3000]},
+                        {"id": "T2", "coords_mm": [4000, 0, 3000]},
+                        {"id": "T3", "coords_mm": [4000, 4000, 3000]},
+                        {"id": "T4", "coords_mm": [0, 4000, 3000]},
+                    ],
+                },
+                {"op": "span_member", "id": "C1", "start_ref": "B1", "end_ref": "T1", "section_ref": "SHS 100x100x5.0", "role": "column", "end_release": "axial_only"},
+                {"op": "span_member", "id": "C2", "start_ref": "B2", "end_ref": "T2", "section_ref": "SHS 100x100x5.0", "role": "column", "end_release": "axial_only"},
+                {"op": "span_member", "id": "C3", "start_ref": "B3", "end_ref": "T3", "section_ref": "SHS 100x100x5.0", "role": "column", "end_release": "axial_only"},
+                {"op": "span_member", "id": "C4", "start_ref": "B4", "end_ref": "T4", "section_ref": "SHS 100x100x5.0", "role": "column", "end_release": "axial_only"},
+                {"op": "span_member", "id": "R1", "start_ref": "T1", "end_ref": "T2", "section_ref": "SHS 100x100x5.0", "role": "beam", "end_release": "pinned"},
+                {"op": "span_member", "id": "R2", "start_ref": "T2", "end_ref": "T3", "section_ref": "SHS 100x100x5.0", "role": "beam", "end_release": "pinned"},
+                {"op": "span_member", "id": "R3", "start_ref": "T3", "end_ref": "T4", "section_ref": "SHS 100x100x5.0", "role": "beam", "end_release": "pinned"},
+                {"op": "span_member", "id": "R4", "start_ref": "T4", "end_ref": "T1", "section_ref": "SHS 100x100x5.0", "role": "beam", "end_release": "pinned"},
+                {"op": "place_support", "target_refs": ["B1", "B2", "B3", "B4"], "support_type": "pinned"},
+            ],
+        }
+    )
+    # Note: axial_only column is also caught by port release check, so test pure pinned-base + pinned-beams mechanism via valid column release="rigid" + pinned bases + pinned-end beams
+    mech_plan_2 = AssemblyPlan.model_validate(
+        {
+            "title": "Unbraced Pinned Frame Mechanism",
+            "operations": [
+                {
+                    "op": "place_nodes",
+                    "nodes": [
+                        {"id": "B1", "coords_mm": [0, 0, 0], "restraint": "pinned"},
+                        {"id": "B2", "coords_mm": [4000, 0, 0], "restraint": "pinned"},
+                        {"id": "T1", "coords_mm": [0, 0, 3000]},
+                        {"id": "T2", "coords_mm": [4000, 0, 3000]},
+                    ],
+                },
+                {"op": "span_member", "id": "C1", "start_ref": "B1", "end_ref": "T1", "section_ref": "SHS 100x100x5.0", "role": "column", "end_release": "pinned"},
+                {"op": "span_member", "id": "C2", "start_ref": "B2", "end_ref": "T2", "section_ref": "SHS 100x100x5.0", "role": "column", "end_release": "pinned"},
+                {"op": "span_member", "id": "B_TOP", "start_ref": "T1", "end_ref": "T2", "section_ref": "SHS 100x100x5.0", "role": "beam", "end_release": "pinned"},
+                {"op": "place_support", "target_refs": ["B1", "B2"], "support_type": "pinned"},
+            ],
+        }
+    )
+    g_mech = assemble_plan_to_graph(mech_plan_2)
+    ok3, errs3, _ = critic_gate3_opensees_smoke(g_mech)
+    assert not ok3 and any("Gate 3" in e for e in errs3)
+
+    # 4. Multi-turn mock LLM repair loop: fails attempt 1 (Gate 2 height/storeys), succeeds on attempt 2
+    bad_plan_dict = small_plan.model_dump()
+    good_plan_dict = {
+        "title": "6-Storey RC Frame on Piles",
+        "typology": "multistorey_rc_frame",
+        "ifc_facility_type": "IfcBuilding",
+        "material_defs": {"RC": {"grade": "C30/37"}},
+        "operations": [
+            {
+                "op": "define_grid",
+                "x_axes": [0, 6000],
+                "y_axes": [0, 5000],
+                "levels": [
+                    {"id": "L0", "elevation_mm": 0},
+                    {"id": "L1", "elevation_mm": 3000},
+                    {"id": "L2", "elevation_mm": 6000},
+                    {"id": "L3", "elevation_mm": 9000},
+                    {"id": "L4", "elevation_mm": 12000},
+                    {"id": "L5", "elevation_mm": 15000},
+                    {"id": "L6", "elevation_mm": 18000},
+                ],
+            },
+            {"op": "populate_frame_grid", "material_id": "RC", "column_section_ref": "RECT 400x400", "beam_x_section_ref": "RECT 300x500", "beam_y_section_ref": "RECT 300x500"},
+            {"op": "place_support", "target_refs": ["A:1:L0", "B:1:L0", "A:2:L0", "B:2:L0"], "support_type": "pile_group", "pile_count": 4, "pile_diameter_mm": 600, "pile_length_mm": 12000},
+            {"op": "apply_load", "load_case": "Gk", "target_type": "self_weight_auto"},
+        ],
+    }
+
+    calls = {"n": 0}
+
+    def _multi_turn_post(url, headers, payload, timeout):
+        calls["n"] += 1
+        body_data = bad_plan_dict if calls["n"] == 1 else good_plan_dict
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"choices": [{"message": {"content": json.dumps(body_data)}}]}
+        resp.text = json.dumps(resp.json.return_value)
+        return resp
+
+    contract = {"z_bounds_mm": [17400, 19500], "expected_storeys": 6, "required_foundation_types": ["pile_group"]}
+    synth = synthesize_structural_graph(
+        brief="6-storey RC frame apartment on piles",
+        fidelity_contract=contract,
+        max_assembly_repairs=3,
+        provider="openai",
+        model="gpt-4o-mini",
+        api_key="test-key",
+        http_post=_multi_turn_post,
+    )
+    assert calls["n"] == 2
+    assert synth["mode"] == "llm"
+    assert len(synth["assembly_repair_log"]) == 2
+    assert synth["assembly_repair_log"][0]["status"] == "failed"
+    assert synth["assembly_repair_log"][1]["status"] == "passed"
+    assert synth["fidelity_report"]["storey_count"] == 6
+
+    # 5. Exhausted retries raise AssemblySynthesisError with fallback_used=False (never a water tank tower!)
+    def _always_bad_post(url, headers, payload, timeout):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"choices": [{"message": {"content": json.dumps(bad_plan_dict)}}]}
+        resp.text = json.dumps(resp.json.return_value)
+        return resp
+
+    with pytest.raises(AssemblySynthesisError) as exc_info:
+        synthesize_structural_graph(
+            brief="6-storey RC frame apartment on piles",
+            fidelity_contract=contract,
+            max_assembly_repairs=2,
+            provider="openai",
+            model="gpt-4o-mini",
+            api_key="test-key",
+            http_post=_always_bad_post,
+        )
+    err = exc_info.value
+    assert err.fallback_used is False
+    assert err.stage == "gate2"
+    assert len(err.repair_log) == 3
+    assert err.critic_errors
+
+    # 6. Missing API key in live mode raises AssemblySynthesisError (fallback_used=False)
+    with pytest.raises(AssemblySynthesisError) as no_key_exc:
+        synthesize_structural_graph(brief="Elevated water tank tower", api_key="")
+    assert no_key_exc.value.fallback_used is False
+    assert no_key_exc.value.stage == "llm_call"
+

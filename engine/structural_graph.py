@@ -30,7 +30,7 @@ def _norm_restraint(v: Any) -> str:
 
 def _norm_section(v: Any) -> str:
     s = str(v or "rhs").strip().lower().replace("-", "_").replace(" ", "_")
-    if s in {"i", "i_beam", "h_section", "ub", "uc", "ipe", "hea"}:
+    if s in {"i", "i_beam", "h_section", "ub", "uc", "ipe", "hea", "heb"}:
         return "i_section"
     if s in {"hss", "box", "shs"}:
         return "rhs"
@@ -40,23 +40,87 @@ def _norm_section(v: Any) -> str:
         return "rect"
     if s in {"circular", "round"}:
         return "circ"
-    return s if s in {"rect", "circ", "chs", "rhs", "i_section"} else "rhs"
+    if s in {"pfc", "upe", "channel"}:
+        return "channel"
+    if s in {"l", "angle"}:
+        return "angle"
+    if s in {"t", "tee"}:
+        return "tee"
+    return s if s in {"rect", "circ", "chs", "rhs", "i_section", "channel", "angle", "tee", "box"} else "rhs"
 
 
 def _norm_role(v: Any) -> str:
     s = str(v or "beam").strip().lower().replace("-", "_").replace(" ", "_")
-    return s if s in {"column", "beam", "bracing", "girder", "chord", "slab_strip", "container_frame", "pole"} else "beam"
+    allowed = {
+        "column", "beam", "bracing", "girder", "chord", "slab_strip",
+        "container_frame", "pole", "truss_web", "purlin", "rafter",
+        "joist", "picket", "rail", "cantilever", "abutment", "pile",
+        "tie_beam", "post", "kerb",
+    }
+    return s if s in allowed else "beam"
 
 
 def _norm_surface_role(v: Any) -> str:
     s = str(v or "slab").strip().lower().replace("-", "_").replace(" ", "_")
     if s in {"bridge_deck", "roof_deck"}:
         return "deck"
-    return s if s in {"slab", "deck", "tank_vessel", "footpath", "wall", "membrane"} else "slab"
+    if s in {"cladding", "corrugated_wall", "corrugated_roof"}:
+        return "roof" if "roof" in s else "wall"
+    return s if s in {"slab", "deck", "tank_vessel", "footpath", "wall", "membrane", "roof"} else "slab"
+
+
+def _norm_load_case(v: Any) -> str:
+    s = str(v or "G_k").strip()
+    su = s.upper().replace(" ", "_")
+    if su.startswith("G"):
+        return "G_k"
+    if su.startswith("Q"):
+        return "Q_k"
+    if su.startswith("W"):
+        return "W_k"
+    if su.startswith("E"):
+        return "E_k"
+    if su in {"AD", "TK", "A_D", "T_K"}:
+        return "Q_k"
+    return "G_k"
 
 
 StrId = Annotated[str, BeforeValidator(_coerce_str)]
 StrIdList = Annotated[list[str], BeforeValidator(_coerce_str_list)]
+
+
+class AssemblySynthesisError(RuntimeError):
+    """Structured diagnostic error raised when live assembly synthesis or critic gates fail."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str,
+        llm_error: str | None = None,
+        critic_errors: list[str] | None = None,
+        repair_log: list[dict[str, Any]] | None = None,
+        last_plan: dict[str, Any] | None = None,
+        fallback_used: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.llm_error = llm_error
+        self.critic_errors = list(critic_errors or [])
+        self.repair_log = list(repair_log or [])
+        self.last_plan = last_plan
+        self.fallback_used = bool(fallback_used)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "error": str(self),
+            "stage": self.stage,
+            "llm_error": self.llm_error,
+            "critic_errors": self.critic_errors,
+            "repair_log": self.repair_log,
+            "last_plan": self.last_plan,
+            "fallback_used": self.fallback_used,
+        }
 
 
 class StructuralNode(BaseModel):
@@ -66,6 +130,8 @@ class StructuralNode(BaseModel):
     z_mm: float
     restraint: Annotated[Literal["fixed", "pinned", "roller", "free"], BeforeValidator(_norm_restraint)] = "free"
     label: str = ""
+    port_type: str | None = None
+    level_id: str | None = None
 
 
 class StructuralMember(BaseModel):
@@ -74,24 +140,43 @@ class StructuralMember(BaseModel):
     start_node: StrId
     end_node: StrId
     material: str = "S275"
-    section_type: Annotated[Literal["rect", "circ", "chs", "rhs", "i_section"], BeforeValidator(_norm_section)] = "rhs"
+    section_type: Annotated[
+        Literal["rect", "circ", "chs", "rhs", "i_section", "channel", "angle", "tee", "box"],
+        BeforeValidator(_norm_section),
+    ] = "rhs"
+    section_ref: str | None = None
     width_mm: float = 150.0
     depth_mm: float = 150.0
     wall_thick_mm: float = 6.0
-    release: Literal["rigid", "pinned_ends", "tension_only"] = "rigid"
+    beta_angle_deg: float = 0.0
+    release: Literal["rigid", "pinned_ends", "tension_only", "compression_only"] = "rigid"
+    end_release: dict[str, Any] | str | None = None
     role: Annotated[
-        Literal["column", "beam", "bracing", "girder", "chord", "slab_strip", "container_frame", "pole"],
+        Literal[
+            "column", "beam", "bracing", "girder", "chord", "slab_strip",
+            "container_frame", "pole", "truss_web", "purlin", "rafter",
+            "joist", "picket", "rail", "cantilever", "abutment", "pile",
+            "tie_beam", "post", "kerb",
+        ],
         BeforeValidator(_norm_role),
     ] = "beam"
     primitive_id: str | None = None
     tier1_fem_type: str | None = None
     uniclass_code: str | None = None
+    uniclass_ef: str | None = None
+    uniclass_ss: str | None = None
+    uniclass_pr: str | None = None
     ifc_entity: str | None = None
+    ifc_predefined_type: str | None = None
+    provenance: dict[str, Any] | None = None
 
 
 class StructuralSurface(BaseModel):
     id: StrId
-    role: Annotated[Literal["slab", "deck", "tank_vessel", "footpath", "wall", "membrane"], BeforeValidator(_norm_surface_role)] = "slab"
+    role: Annotated[
+        Literal["slab", "deck", "tank_vessel", "footpath", "wall", "membrane", "roof"],
+        BeforeValidator(_norm_surface_role),
+    ] = "slab"
     node_ids: StrIdList = Field(default_factory=list)
     thickness_mm: float = 150.0
     height_mm: float = 0.0
@@ -99,88 +184,182 @@ class StructuralSurface(BaseModel):
     material: str = "C25/30"
     unit_weight_kn_m3: float = 25.0
     subgrade_ks_kn_m3: float = 0.0
+    behavior: Literal["shell", "membrane", "orthotropic_shell"] = "shell"
+    orthotropic_profile: dict[str, Any] | str | None = None
+    orthotropic_props: dict[str, float] | None = None
+    openings: list[dict[str, Any]] = Field(default_factory=list)
+    mesh_nx: int | None = None
+    mesh_ny: int | None = None
+    target_mesh_mm: float | None = None
     primitive_id: str | None = None
     tier1_fem_type: str | None = None
     uniclass_code: str | None = None
+    uniclass_ef: str | None = None
+    uniclass_ss: str | None = None
+    uniclass_pr: str | None = None
     ifc_entity: str | None = None
+    ifc_predefined_type: str | None = None
+    provenance: dict[str, Any] | None = None
 
 
 class StructuralSupport(BaseModel):
     id: StrId
     node_id: StrId
-    foundation_type: Literal["pad_footing", "strip_footing", "raft", "anchor"] = "pad_footing"
+    foundation_type: str = "pad_footing"
     width_mm: float = 1200.0
     length_mm: float = 1200.0
     depth_mm: float = 400.0
     q_allow_kpa: float = 150.0
     subgrade_ks_kn_m3: float = 0.0
+    target_refs: list[str] = Field(default_factory=list)
+    embedment_mm: float = 0.0
+    pile_count: int = 0
+    pile_diameter_mm: float = 0.0
+    pile_length_mm: float = 0.0
+    uplift_capacity_kn: float = 0.0
+    sliding_friction_mu: float = 0.0
     primitive_id: str | None = None
     tier1_fem_type: str | None = None
     uniclass_code: str | None = None
+    uniclass_ef: str | None = None
+    uniclass_ss: str | None = None
+    uniclass_pr: str | None = None
     ifc_entity: str | None = None
+    ifc_predefined_type: str | None = None
+    provenance: dict[str, Any] | None = None
 
 
 class StructuralLoad(BaseModel):
     id: StrId
-    load_case: Literal["G_k", "Q_k", "W_k", "E_k"] = "G_k"
-    target_type: Literal["node", "member", "surface"] = "node"
+    load_case: Annotated[Literal["G_k", "Q_k", "W_k", "E_k"], BeforeValidator(_norm_load_case)] = "G_k"
+    load_case_tag: str = ""
+    target_type: Literal["node", "member", "surface", "self_weight_auto"] = "node"
     target_id: StrId
     fx_kn: float = 0.0
     fy_kn: float = 0.0
     fz_kn: float = 0.0
+    mx_knm: float = 0.0
+    my_knm: float = 0.0
+    mz_knm: float = 0.0
     qx_kn_m: float = 0.0
     qy_kn_m: float = 0.0
     qz_kn_m: float = 0.0
     pressure_kpa: float = 0.0
     description: str = ""
+    action_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class StructuralLink(BaseModel):
+    id: StrId
+    node_a: StrId
+    node_b: StrId
+    link_type: str = "pinned_hinge"
+    port_a: str | None = None
+    port_b: str | None = None
+    axis: str | None = None
+    kx_kn_mm: float = 100.0
+    ky_kn_mm: float = 100.0
+    kz_kn_mm: float = 1000.0
+    krx_knm_rad: float = 0.0
+    kry_knm_rad: float = 0.0
+    krz_knm_rad: float = 0.0
+    nonlinearity: str = "linear"
+    cap_tension_kn: float | None = None
+    cap_compression_kn: float | None = None
+    cap_shear_kn: float | None = None
+    cap_moment_knm: float | None = None
+    tier1_fem_type: str = "fem_zerolength_link"
+    ifc_entity: str | None = None
+    ifc_predefined_type: str | None = None
+    uniclass_code: str | None = None
+
+
+class StructuralLevel(BaseModel):
+    id: StrId
+    label: str = ""
+    elevation_mm: float = 0.0
+    ifc_container_type: str = "IfcBuildingStorey"
+
+
+class SurfaceOpening(BaseModel):
+    id: StrId
+    surface_id: StrId
+    u_mm: float = 0.0
+    v_mm: float = 0.0
+    width_mm: float = 0.0
+    height_mm: float = 0.0
+    label: str = ""
+
+
+class StructuralAnnotation(BaseModel):
+    id: StrId
+    kind: str = "note"
+    label: str = ""
+    value: str | float | None = None
+    unit: str = ""
+    anchor_refs: list[str] = Field(default_factory=list)
+    coords_mm: list[float] | None = None
+    code_ref: str = ""
+    notes: str = ""
 
 
 class StructuralGraph(BaseModel):
     title: str = "Eurocode Structural Model"
     typology: str = "general_frame"
+    ifc_facility_type: str = "IfcBuilding"
     nodes: list[StructuralNode] = Field(default_factory=list)
     members: list[StructuralMember] = Field(default_factory=list)
     surfaces: list[StructuralSurface] = Field(default_factory=list)
     supports: list[StructuralSupport] = Field(default_factory=list)
     loads: list[StructuralLoad] = Field(default_factory=list)
+    links: list[StructuralLink] = Field(default_factory=list)
+    levels: list[StructuralLevel] = Field(default_factory=list)
+    openings: list[SurfaceOpening] = Field(default_factory=list)
+    annotations: list[StructuralAnnotation] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    assembly_plan: dict[str, Any] | None = None
+    fidelity_report: dict[str, Any] | None = None
+    assembly_repair_log: list[dict[str, Any]] = Field(default_factory=list)
+    fallback_reason: str | None = None
 
 
-GRAPH_SYSTEM_PROMPT = """You are Midusa's Structural Graph Architect operating strictly in 100% SI metric units (mm, kN, kPa, MPa, m/s, deg) under Eurocodes (EN 1990–1998) and Kenya National Building Code 2024. NEVER use imperial units or ACI references.
+GRAPH_SYSTEM_PROMPT = """You are Midusa's Compositional Structural & Spatial Graph Architect operating strictly in 100% SI metric units (mm, m, MPa, kN, kPa, kg, m^3, deg) under Eurocodes (EN 1990–1998, KS EN 1992-1-1:2004/NA:2025), Kenya National Building Code 2024 (LN 47), Kenya Roads Design Manual, BS 8666:2020, IFC4X3_ADD2 (ISO 16739-1:2024), and Uniclass 2015.
+ZERO IMPERIAL UNITS. ZERO ACI REFERENCES. Reason at true engineering scale with precision (temperature 0.0–0.2).
 
-You are given the user's brief, Design Basis, answered engineering questions, SI parameters, and Midusa's 3-Tier Primitives Registry (Tier 1 OpenSeesPy FEM: fem_node_0d, fem_truss_1d, fem_beam_column_1d, fem_shell_2d, fem_zerolength_link, fem_solid_3d_equiv; Tier 2 Analytical: CurveMember, SurfaceMember, PointSupport, CurveSupport, SurfaceSupport, LinkConnection; Tier 3 Domain Catalog).
-
-Return ONLY a valid JSON object representing EITHER:
-(A) A complete connected 3D StructuralGraph:
+Return ONLY a valid JSON object matching the 11-operator `AssemblyPlan` contract:
 {
-  "archetype": "steel_canopy | stream_road_bridge | water_tank_tower | pedestrian_footbridge | footpath_civil | multistorey_rc | container_house",
-  "title": "...",
-  "typology": "...",
-  "nodes": [{"id": "N1", "x_mm": 0, "y_mm": 0, "z_mm": 0, "restraint": "fixed", "label": "Base 1"}],
-  "members": [{"id": "M1", "group": "COL", "start_node": "N1", "end_node": "N5", "material": "S355", "section_type": "rhs", "width_mm": 250, "depth_mm": 250, "wall_thick_mm": 10, "release": "rigid", "role": "column", "tier1_fem_type": "fem_beam_column_1d"}],
-  "surfaces": [{"id": "S1", "role": "deck", "node_ids": ["N5", "N6", "N7", "N8"], "thickness_mm": 150, "material": "C30/37", "unit_weight_kn_m3": 25.0, "tier1_fem_type": "fem_shell_2d"}],
-  "supports": [{"id": "F1", "node_id": "N1", "foundation_type": "pad_footing", "width_mm": 1500, "length_mm": 1500, "depth_mm": 450, "q_allow_kpa": 300}],
-  "loads": [{"id": "L1", "load_case": "W_k", "target_type": "node", "target_id": "N5", "fx_kn": 0, "fy_kn": 0, "fz_kn": 12.0, "pressure_kpa": 0, "description": "Wind uplift"}],
-  "annotations": ["R60 intumescent fire protection", "30 m/s wind zone"]
+  "title": "<concise project title with real SI dimensions>",
+  "summary": "<short engineering structural system description>",
+  "typology": "<snake_case descriptor matching the requested facility>",
+  "ifc_facility_type": "IfcBuilding | IfcBridge | IfcRoad | IfcFacility",
+  "material_defs": {
+    "CONC_MAIN": {"grade": "C30/37"},
+    "STEEL_MAIN": {"grade": "S355"}
+  },
+  "annotations": [
+    {"kind": "design_basis", "label": "...", "value": "...", "unit": "...", "code_ref": "EN 1990"}
+  ],
+  "operations": [
+    {"op": "define_grid", "x_axes": [{"label": "A", "coord_mm": 0}, {"label": "B", "coord_mm": 6000}], "y_axes": [{"label": "1", "coord_mm": 0}, {"label": "2", "coord_mm": 5000}], "levels": [{"id": "L0", "elevation_mm": 0, "ifc_container_type": "IfcBuildingStorey"}, {"id": "L1", "elevation_mm": 3200}]},
+    {"op": "place_nodes", "nodes": [{"id": "N_AUX", "base_ref": "A:1:L1", "offset_mm": [1500, 0, 0], "restraint": "free", "port_type": "END_MOMENT"}]},
+    {"op": "span_member", "id": "M1", "group": "GIRDER", "start_ref": "A:1:L1", "end_ref": "B:1:L1", "section_ref": "IPE 300", "material_id": "STEEL_MAIN", "role": "beam", "end_release": "rigid", "ifc_entity": "IfcBeam", "ifc_predefined_type": "BEAM"},
+    {"op": "populate_frame_grid", "column_section_ref": "RECT 350x350", "beam_x_section_ref": "RECT 300x500", "beam_y_section_ref": "RECT 300x500", "material_id": "CONC_MAIN", "omit_cells": [], "omit_columns": [], "include_slabs": true, "slab_thickness_mm": 175},
+    {"op": "repeat_linear", "id_prefix": "PURLIN", "total_vec_mm": [0, 8000, 0], "max_spacing_mm": 1200, "start_ref": "A:1:L1", "end_ref": "B:1:L1", "section_ref": "PFC 150x75", "role": "purlin"},
+    {"op": "generate_truss", "id_prefix": "TR1", "start_a": "A:1:L1", "end_a": "B:1:L1", "start_b": [0, 0, 4400], "end_b": [6000, 0, 4400], "panel_count": 6, "topology": "warren | pratt | howe | scissor_x | king_post | queen_post | vierendeel", "chord_section_ref": "SHS 100x100x5.0", "web_section_ref": "CHS 60.3x3.6", "web_release": "pinned"},
+    {"op": "surface_panel", "id": "SLAB_1", "boundary_refs": ["A:1:L1", "B:1:L1", "B:2:L1", "A:2:L1"], "thickness_mm": 175, "material_id": "CONC_MAIN", "role": "slab", "behavior": "shell", "openings": [{"id": "LIFT_SHAFT", "u_mm": 2000, "v_mm": 1500, "width_mm": 1800, "height_mm": 1800}], "ifc_entity": "IfcSlab", "ifc_predefined_type": "FLOOR"},
+    {"op": "connection_link", "id": "LNK1", "node_a": "NODE_UPPER", "node_b": "NODE_LOWER", "link_type": "elastomeric_bearing | roller_guide | twist_lock | pinned_hinge | pot_bearing | expansion_joint | bolted_shear_tab | compression_only_contact | tension_only_anchor | base_plate_anchor", "port_a": "TOP_SEAT", "port_b": "BASE_BEARING", "axis": "x", "kx_kn_mm": 50, "ky_kn_mm": 50, "kz_kn_mm": 1200},
+    {"op": "place_support", "id": "FND", "target_refs": ["A:1:L0", "B:1:L0"], "support_type": "pad_footing | strip_footing | raft_foundation | pile_group | ballast_block | winkler_bed | anchor_peg | fixed | pinned | roller", "allowable_bearing_kpa": 200, "dimensions_mm": [1800, 1800, 500], "ifc_entity": "IfcFooting", "ifc_predefined_type": "PAD_FOOTING"},
+    {"op": "apply_load", "id": "LD_G", "load_case": "Gk", "target_type": "self_weight_auto"},
+    {"op": "apply_load", "id": "LD_Q", "load_case": "Qk", "target_type": "surface", "target_refs": ["SLAB_1"], "pressure_surface_kpa": 3.0},
+    {"op": "add_annotation", "kind": "geotech", "label": "Allowable Soil Bearing", "value": 200, "unit": "kPa", "code_ref": "EN 1997-1"}
+  ]
 }
-OR (B) A structured parametric specification JSON:
-{
-  "archetype": "steel_canopy | stream_road_bridge | water_tank_tower | pedestrian_footbridge | footpath_civil | multistorey_rc | container_house",
-  "bays_x": 2,
-  "bays_y": 1,
-  "bay_lengths_mm": [12000, 12000],
-  "bay_widths_mm": [8000],
-  "column_heights_mm": 5500,
-  "cantilever_mm": 3000,
-  "roof_slope_deg": 3.0,
-  "steel_grade": "S355",
-  "concrete_grade": "C30/37",
-  "q_allow_kpa": 300,
-  "vb0_m_s": 30,
-  "fire_rating": "R60",
-  "annotations": ["..."]
-}
-CRITICAL: Match the exact structure requested by the user (e.g. steel canopy for petrol station canopy, stream road bridge for river crossing, elevated water tower for tank tower). NEVER substitute a water tank tower for a canopy or building."""
+
+CRITICAL ENGINEERING RULES:
+1. Compose ANY structure requested (multi-storey frames with cores/setbacks, gates, gazebos, modular ISO 668 containers, trusses, retaining walls, bridges, towers, walkways) directly from the 11 operators at true full-scale dimensions.
+2. NEVER emit abstract IFC classes like IfcBuildingElement or IfcFacilityPart; use concrete IFC4X3_ADD2 entities and valid PredefinedType values.
+3. Ensure EVERY member and surface has a complete load path through connected nodes/links to restrained supports (no floating components, no unbraced sway mechanisms).
+4. Honor every parameter in Design Basis, Answered Questions, and Fidelity Contract."""
 
 
 def _extract_param_map(design_basis: dict[str, Any] | None) -> dict[str, Any]:
@@ -204,6 +383,7 @@ def _num(val: Any, default: float) -> float:
         return default
 
 
+# LEGACY_COMPAT_ONLY: Do not invoke in default live synthesis (allow_fallback=False).
 def _build_water_tank_tower_graph(brief: str, params: dict[str, Any]) -> StructuralGraph:
     vol_m3 = max(1.0, _num(params.get("tank_volume_m3"), 5.0 if "10" in brief else 3.0))
     height_mm = max(3000.0, _num(params.get("tower_height_mm"), 6000.0))
@@ -389,6 +569,7 @@ def _build_water_tank_tower_graph(brief: str, params: dict[str, Any]) -> Structu
     )
 
 
+# LEGACY_COMPAT_ONLY
 def _build_pedestrian_footbridge_graph(brief: str, params: dict[str, Any]) -> StructuralGraph:
     span_mm = max(3000.0, _num(params.get("clear_span_mm"), 12000.0))
     width_mm = max(1800.0, _num(params.get("carriageway_width_mm"), 2200.0))
@@ -472,6 +653,7 @@ def _build_pedestrian_footbridge_graph(brief: str, params: dict[str, Any]) -> St
     )
 
 
+# LEGACY_COMPAT_ONLY
 def _build_container_or_frame_graph(brief: str, params: dict[str, Any], is_container: bool) -> StructuralGraph:
     q_allow = max(80.0, _num(params.get("q_allow_kpa"), 150.0))
     if is_container:
@@ -527,6 +709,7 @@ def _build_container_or_frame_graph(brief: str, params: dict[str, Any], is_conta
     return StructuralGraph(title=title, typology=topo, nodes=nodes, members=members, surfaces=surfaces, supports=supports, loads=loads, metadata={"q_allow_kpa": q_allow})
 
 
+# LEGACY_COMPAT_ONLY
 def _build_stream_road_bridge_graph(brief: str, params: dict[str, Any]) -> StructuralGraph:
     """Build a single-span stream road bridge with RC abutments, scour-depth footings, and ShellMITC4 deck."""
     span_mm = max(2000.0, _num(params.get("clear_span_mm"), 6000.0))
@@ -684,6 +867,7 @@ def _build_stream_road_bridge_graph(brief: str, params: dict[str, Any]) -> Struc
     )
 
 
+# LEGACY_COMPAT_ONLY
 def _build_footpath_civil_graph(brief: str, params: dict[str, Any]) -> StructuralGraph:
     """Build a concrete pedestrian footpath slab-on-grade on a Winkler clay/subgrade bed."""
     length_mm = max(3000.0, _num(params.get("footpath_length_mm") or params.get("clear_span_mm"), 12000.0))
@@ -778,23 +962,24 @@ def _build_footpath_civil_graph(brief: str, params: dict[str, Any]) -> Structura
     )
 
 
-def _build_primitives_prompt_summary() -> str:
-    """Return a concise summary of Midusa's 3-Tier Primitives Registry for LLM graph synthesis."""
-    tier1 = "fem_node_0d, fem_truss_1d, fem_beam_column_1d, fem_shell_2d (ShellMITC4), fem_zerolength_link (Winkler), fem_solid_3d_equiv"
-    tier2 = "CurveMember, SurfaceMember, PointSupport, CurveSupport, SurfaceSupport, LinkConnection"
-    try:
-        from engine.primitives.domain_catalog import load_domain_catalog
-        cat = load_domain_catalog()
-        cat_keys = ", ".join(sorted(cat.keys())[:16])
-    except Exception:
-        cat_keys = "rc_deck_slab, abutment_wall, abutment_footing, tower_leg_column, tank_deck_beam, footpath_slab_on_grade, winkler_subgrade"
-    return (
-        f"Tier 1 OpenSeesPy FEM: {tier1}\n"
-        f"Tier 2 Analytical Roles: {tier2}\n"
-        f"Tier 3 Domain Catalog Components: {cat_keys}"
-    )
+def _build_primitives_prompt_summary(brief: str = "") -> str:
+    """Return dynamic IFC4X3_ADD2, Uniclass 2015, SI section library, and port contract context for LLM synthesis."""
+    from engine.primitives.domain_catalog import get_prompt_catalog_context
+    from engine.primitives.ifc_schema import get_prompt_ifc_manifest
+    from engine.primitives.port_contracts import get_prompt_port_contracts
+    from engine.primitives.section_library import list_section_families_summary
+
+    kw = [w for w in brief.lower().split() if len(w) > 2][:12]
+    parts = [
+        get_prompt_ifc_manifest(keywords=kw, max_chars=2600),
+        get_prompt_catalog_context(brief, max_chars=2200),
+        list_section_families_summary(),
+        get_prompt_port_contracts(),
+    ]
+    return "\n\n".join(parts)
 
 
+# LEGACY_COMPAT_ONLY
 def _build_steel_canopy_graph(
     brief: str,
     params: dict[str, Any],
@@ -1030,12 +1215,13 @@ def _build_steel_canopy_graph(
     )
 
 
+# LEGACY_COMPAT_ONLY
 def _build_parametric_graph_from_spec(
     spec: dict[str, Any],
     brief: str,
     params: dict[str, Any],
 ) -> StructuralGraph:
-    """Build a StructuralGraph from a structured LLM parametric specification."""
+    """Build a StructuralGraph from a structured LLM parametric specification (legacy compatibility only)."""
     merged = dict(params)
     for k in (
         "clear_span_mm", "carriageway_width_mm", "freeboard_mm", "scour_depth_mm",
@@ -1063,6 +1249,7 @@ def _build_parametric_graph_from_spec(
     return _build_container_or_frame_graph(brief, merged, is_container=False)
 
 
+# LEGACY_COMPAT_ONLY
 def _synthesize_fallback_graph(brief: str, design_basis: dict[str, Any] | None) -> StructuralGraph:
     low = f"{brief} {(design_basis or {}).get('project_summary', '')}".lower()
     params = _extract_param_map(design_basis)
@@ -1096,8 +1283,8 @@ def normalize_and_validate_graph(graph: StructuralGraph) -> StructuralGraph:
         length = math.dist((n1.x_mm, n1.y_mm, n1.z_mm), (n2.x_mm, n2.y_mm, n2.z_mm))
         if length < 1.0:
             continue
-        m.width_mm = max(50.0, float(m.width_mm))
-        m.depth_mm = max(50.0, float(m.depth_mm))
+        m.width_mm = max(10.0, float(m.width_mm))
+        m.depth_mm = max(10.0, float(m.depth_mm))
         valid_members.append(m)
     graph.members = valid_members
 
@@ -1123,35 +1310,36 @@ def normalize_and_validate_graph(graph: StructuralGraph) -> StructuralGraph:
         s.depth_mm = max(250.0, float(s.depth_mm))
         s.q_allow_kpa = max(50.0, float(s.q_allow_kpa))
 
-    # 3. Transfer surface pressure loads to supporting nodes in SI units (kN)
-    surf_map = {s.id: s for s in graph.surfaces}
-    expanded_loads: list[StructuralLoad] = []
-    for ld in graph.loads:
-        if ld.target_type == "surface" and ld.target_id in surf_map and abs(ld.pressure_kpa) > 1e-6:
-            surf = surf_map[ld.target_id]
-            pts = [node_map[nid] for nid in surf.node_ids if nid in node_map]
-            if pts:
-                xs = [p.x_mm / 1000.0 for p in pts]
-                ys = [p.y_mm / 1000.0 for p in pts]
-                area_m2 = max(0.5, (max(xs) - min(xs)) * (max(ys) - min(ys)))
-                if surf.role == "tank_vessel" and surf.diameter_mm > 0:
-                    area_m2 = math.pi * ((surf.diameter_mm / 2000.0) ** 2)
-                total_fz_kn = -abs(ld.pressure_kpa) * area_m2
-                per_node_fz = round(total_fz_kn / len(pts), 3)
-                for idx, p in enumerate(pts, start=1):
-                    expanded_loads.append(
-                        StructuralLoad(
-                            id=f"{ld.id}_N{idx}",
-                            load_case=ld.load_case,
-                            target_type="node",
-                            target_id=p.id,
-                            fz_kn=per_node_fz,
-                            description=ld.description or f"Transferred from surface {surf.id} ({ld.pressure_kpa} kPa)",
+    # 3. Transfer surface pressure loads to supporting nodes in SI units (kN) for legacy non-compositional graphs
+    if graph.metadata.get("assembled_by") != "compositional_assembler":
+        surf_map = {s.id: s for s in graph.surfaces}
+        expanded_loads: list[StructuralLoad] = []
+        for ld in graph.loads:
+            if ld.target_type == "surface" and ld.target_id in surf_map and abs(ld.pressure_kpa) > 1e-6:
+                surf = surf_map[ld.target_id]
+                pts = [node_map[nid] for nid in surf.node_ids if nid in node_map]
+                if pts:
+                    xs = [p.x_mm / 1000.0 for p in pts]
+                    ys = [p.y_mm / 1000.0 for p in pts]
+                    area_m2 = max(0.5, (max(xs) - min(xs)) * (max(ys) - min(ys)))
+                    if surf.role == "tank_vessel" and surf.diameter_mm > 0:
+                        area_m2 = math.pi * ((surf.diameter_mm / 2000.0) ** 2)
+                    total_fz_kn = -abs(ld.pressure_kpa) * area_m2
+                    per_node_fz = round(total_fz_kn / len(pts), 3)
+                    for idx, p in enumerate(pts, start=1):
+                        expanded_loads.append(
+                            StructuralLoad(
+                                id=f"{ld.id}_N{idx}",
+                                load_case=ld.load_case,
+                                target_type="node",
+                                target_id=p.id,
+                                fz_kn=per_node_fz,
+                                description=ld.description or f"Transferred from surface {surf.id} ({ld.pressure_kpa} kPa)",
+                            )
                         )
-                    )
-                continue
-        expanded_loads.append(ld)
-    graph.loads = expanded_loads
+                    continue
+            expanded_loads.append(ld)
+        graph.loads = expanded_loads
     return graph
 
 
@@ -1162,15 +1350,27 @@ def synthesize_structural_graph(
     answers: dict[str, Any] | None = None,
     answered_questions: list[dict[str, Any]] | None = None,
     si_parameters: dict[str, Any] | list[dict[str, Any]] | None = None,
+    fidelity_contract: dict[str, Any] | None = None,
+    max_assembly_repairs: int = 3,
+    allow_fallback: bool = False,
     provider: str | None = None,
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
     http_post: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
 ) -> dict[str, Any]:
-    """Synthesize a universal SI-metric StructuralGraph from any brief + Design Basis / answers / SI params."""
+    """Synthesize a compositional SI-metric StructuralGraph via AssemblyPlan + 3-Gate Critic & Bounded Repair Loop."""
+    from engine.primitives.assembler import AssemblyPlan, assemble_plan_to_graph
+    from engine.primitives.critics import (
+        critic_gate1_topology_ports,
+        critic_gate2_fidelity,
+        critic_gate3_opensees_smoke,
+    )
+
     clean_brief = (brief or "").strip()
     merged_basis = dict(design_basis or {})
+    if fidelity_contract is None and isinstance(merged_basis.get("fidelity_contract"), dict):
+        fidelity_contract = merged_basis["fidelity_contract"]
     existing = _extract_param_map(merged_basis)
     if isinstance(si_parameters, dict):
         existing.update(si_parameters)
@@ -1191,55 +1391,184 @@ def synthesize_structural_graph(
     if answered_questions:
         merged_basis["answered_questions"] = answered_questions
 
-    prims_summary = _build_primitives_prompt_summary()
-    user_prompt = (
+    prims_summary = _build_primitives_prompt_summary(clean_brief)
+    base_prompt = (
         f"USER BRIEF:\n{clean_brief or 'Structural design'}\n\n"
-        f"AVAILABLE 3-TIER PRIMITIVES:\n{prims_summary}\n\n"
-        f"CONFIRMED DESIGN BASIS & ANSWERED QUESTIONS (SI METRIC):\n{json.dumps(merged_basis, ensure_ascii=False, indent=2)[:3200]}\n"
+        f"SCHEMA, CATALOG, SECTIONS & PORT CONTRACTS:\n{prims_summary}\n\n"
+        f"CONFIRMED DESIGN BASIS, SI PARAMETERS & ANSWERED QUESTIONS:\n{json.dumps(merged_basis, ensure_ascii=False, indent=2)[:3500]}\n"
     )
-    llm_res = call_llm_json(
-        GRAPH_SYSTEM_PROMPT,
-        user_prompt,
-        provider=provider,
-        model=model,
-        api_key=api_key,
-        base_url=base_url,
-        http_post=http_post,
-    )
+    if fidelity_contract:
+        base_prompt += f"\nFIDELITY CONTRACT (MUST HONOR):\n{json.dumps(fidelity_contract, ensure_ascii=False, indent=2)[:1500]}\n"
 
-    if llm_res["ok"] and isinstance(llm_res.get("data"), dict):
+    repair_log: list[dict[str, Any]] = []
+    last_plan: dict[str, Any] | None = None
+    last_llm_error: str | None = None
+    last_critic_errors: list[str] = []
+    last_stage = "llm_call"
+    last_provider = provider or "openai"
+    last_model = model or ""
+
+    total_attempts = 1 + max(0, int(max_assembly_repairs))
+    attempt_prompt = base_prompt
+
+    for attempt_idx in range(1, total_attempts + 1):
+        llm_res = call_llm_json(
+            GRAPH_SYSTEM_PROMPT,
+            attempt_prompt,
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            http_post=http_post,
+        )
+        last_provider = str(llm_res.get("provider") or last_provider)
+        last_model = str(llm_res.get("model") or last_model)
+
+        if not llm_res["ok"] or not isinstance(llm_res.get("data"), dict):
+            last_llm_error = str(llm_res.get("error") or "LLM returned empty/non-dict response")
+            last_stage = "llm_call"
+            is_parse_err = "not valid json" in last_llm_error.lower()
+            repair_log.append({
+                "attempt": attempt_idx,
+                "stage": "llm_call",
+                "status": "failed",
+                "errors": [last_llm_error],
+            })
+            if not is_parse_err or attempt_idx >= total_attempts:
+                break
+            attempt_prompt = (
+                f"{base_prompt}\n\n"
+                f"REPAIR FEEDBACK (Attempt {attempt_idx} failed JSON parsing):\n"
+                f"{last_llm_error}\n"
+                f"Return ONLY valid AssemblyPlan JSON."
+            )
+            continue
+
         raw_data = llm_res["data"]
-        try:
-            if raw_data.get("nodes") and raw_data.get("members"):
-                graph = normalize_and_validate_graph(StructuralGraph.model_validate(raw_data))
-            elif raw_data.get("archetype") or raw_data.get("typology"):
-                graph = normalize_and_validate_graph(_build_parametric_graph_from_spec(raw_data, clean_brief, existing))
-            else:
-                raise ValueError("LLM response missing nodes/members or archetype specification")
-            if graph.nodes and graph.members and graph.supports:
-                graph.metadata.setdefault("archetype", graph.typology)
-                graph.metadata["graph_source"] = "llm"
-                return {
-                    "graph": graph.model_dump(),
-                    "mode": "llm",
-                    "graph_source": "llm",
-                    "archetype": graph.metadata.get("archetype", graph.typology),
-                    "provider": llm_res["provider"],
-                    "model": llm_res["model"],
-                    "fallback_reason": None,
-                }
-        except Exception as exc:
-            llm_res["error"] = f"LLM StructuralGraph validation failed ({exc}); using deterministic graph synthesizer."
+        last_plan = raw_data
+        last_llm_error = None
 
+        # Parse AssemblyPlan (or direct StructuralGraph if nodes+members provided)
+        try:
+            if isinstance(raw_data.get("operations"), list):
+                plan = AssemblyPlan.model_validate(raw_data)
+                graph = assemble_plan_to_graph(
+                    plan,
+                    si_parameters=existing,
+                    fidelity_contract=fidelity_contract,
+                )
+            elif raw_data.get("nodes") and raw_data.get("members"):
+                graph = StructuralGraph.model_validate(raw_data)
+            else:
+                raise ValueError(
+                    "LLM JSON must be an `AssemblyPlan` with an `operations` list using the 11 compositional operators."
+                )
+        except Exception as exc:
+            err_msg = f"Plan schema/assembly error: {exc}"
+            last_critic_errors = [err_msg]
+            last_stage = "plan_parse"
+            repair_log.append({
+                "attempt": attempt_idx,
+                "stage": "plan_parse",
+                "status": "failed",
+                "errors": [err_msg],
+            })
+            if attempt_idx >= total_attempts:
+                break
+            attempt_prompt = (
+                f"{base_prompt}\n\n"
+                f"REPAIR FEEDBACK (Attempt {attempt_idx} failed AssemblyPlan validation):\n"
+                f"- {err_msg}\n\n"
+                f"PREVIOUS PLAN (compact):\n{json.dumps(raw_data, ensure_ascii=False)[:2200]}\n\n"
+                f"Fix ALL errors and return ONLY valid AssemblyPlan JSON."
+            )
+            continue
+
+        # Run 3-Gate Critic Loop
+        g1_ok, g1_errs = critic_gate1_topology_ports(graph)
+        g2_ok, g2_errs, g2_rep = critic_gate2_fidelity(graph, fidelity_contract)
+        g3_ok, g3_errs, g3_diag = critic_gate3_opensees_smoke(graph) if g1_ok else (False, ["Skipped Gate 3 due to Gate 1 topology/port failures."], {})
+
+        combined_errs = list(g1_errs) + list(g2_errs) + list(g3_errs)
+        if g1_ok and g2_ok and g3_ok:
+            repair_log.append({
+                "attempt": attempt_idx,
+                "stage": "critics_passed",
+                "status": "passed",
+                "gate1_ok": True,
+                "gate2_ok": True,
+                "gate3_ok": True,
+                "gate3_diag": g3_diag,
+                "errors": [],
+            })
+            graph.metadata.setdefault("archetype", graph.typology)
+            graph.metadata["graph_source"] = "llm"
+            graph.metadata["gate3_smoke"] = g3_diag
+            graph.fidelity_report = g2_rep
+            graph.assembly_repair_log = repair_log
+            return {
+                "graph": graph.model_dump(),
+                "mode": "llm",
+                "graph_source": "llm",
+                "archetype": graph.metadata.get("archetype", graph.typology),
+                "provider": last_provider,
+                "model": last_model,
+                "fallback_reason": None,
+                "assembly_repair_log": repair_log,
+                "fidelity_report": g2_rep,
+            }
+
+        last_critic_errors = combined_errs
+        last_stage = "gate1" if not g1_ok else ("gate2" if not g2_ok else "gate3")
+        repair_log.append({
+            "attempt": attempt_idx,
+            "stage": last_stage,
+            "status": "failed",
+            "gate1_ok": g1_ok,
+            "gate2_ok": g2_ok,
+            "gate3_ok": g3_ok,
+            "gate3_diag": g3_diag,
+            "errors": combined_errs,
+        })
+
+        if attempt_idx < total_attempts:
+            err_bullets = "\n".join(f"- {e}" for e in combined_errs[:12])
+            attempt_prompt = (
+                f"{base_prompt}\n\n"
+                f"REPAIR FEEDBACK (Attempt {attempt_idx} failed {last_stage}):\n"
+                f"{err_bullets}\n\n"
+                f"PREVIOUS PLAN (compact):\n{json.dumps(raw_data, ensure_ascii=False)[:2400]}\n\n"
+                f"Fix ALL listed errors above (missing bracing/supports, scale/levels/materials, IFC/Uniclass tags, or port mismatches) "
+                f"and return ONLY the repaired AssemblyPlan JSON."
+            )
+
+    if not allow_fallback:
+        summary_msg = last_llm_error or ("; ".join(last_critic_errors[:3]) if last_critic_errors else "Assembly synthesis failed.")
+        raise AssemblySynthesisError(
+            f"Assembly synthesis failed at stage '{last_stage}' (fallback disabled): {summary_msg}",
+            stage=last_stage,
+            llm_error=last_llm_error,
+            critic_errors=last_critic_errors,
+            repair_log=repair_log,
+            last_plan=last_plan,
+            fallback_used=False,
+        )
+
+    # Explicit legacy opt-in only (allow_fallback=True)
     fallback_graph = normalize_and_validate_graph(_synthesize_fallback_graph(clean_brief, merged_basis))
     fallback_graph.metadata.setdefault("archetype", fallback_graph.typology)
     fallback_graph.metadata["graph_source"] = "deterministic_fallback"
+    fallback_reason = last_llm_error or "; ".join(last_critic_errors[:3])
+    fallback_graph.fallback_reason = fallback_reason
+    fallback_graph.assembly_repair_log = repair_log
     return {
         "graph": fallback_graph.model_dump(),
         "mode": "deterministic_fallback",
         "graph_source": "deterministic_fallback",
         "archetype": fallback_graph.metadata.get("archetype", fallback_graph.typology),
-        "provider": llm_res["provider"],
-        "model": llm_res["model"],
-        "fallback_reason": llm_res.get("error"),
+        "provider": last_provider,
+        "model": last_model,
+        "fallback_reason": fallback_reason,
+        "assembly_repair_log": repair_log,
+        "fidelity_report": None,
     }

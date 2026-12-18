@@ -117,9 +117,9 @@ def section_properties_n_mm(
     release: str = "rigid",
 ) -> dict[str, float]:
     """Compute exact section and material properties in canonical N, mm, MPa units."""
-    w = max(20.0, float(width_mm))
-    d = max(20.0, float(depth_mm))
-    t = max(2.0, float(wall_thick_mm or 6.0))
+    w = max(10.0, float(width_mm))
+    d = max(10.0, float(depth_mm))
+    t = max(1.0, float(wall_thick_mm or 6.0))
     stype = (section_type or "rhs").lower()
 
     if stype == "rect":

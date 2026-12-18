@@ -1,0 +1,659 @@
+"""3-Gate Critic Suite for Compositional Structural Graphs (Topology/Ports, Fidelity, OpenSeesPy 3D N-mm-MPa Smoke)."""
+
+from __future__ import annotations
+
+from collections import deque
+import math
+import re
+from typing import Any
+
+from engine.primitives.fem_core import kn_to_n, knm_to_nmm
+from engine.primitives.ifc_schema import validate_ifc_entity
+from engine.primitives.mesher import mesh_surface_to_quads
+from engine.primitives.port_contracts import (
+    resolve_end_release,
+    validate_link_port_compatibility,
+    validate_member_release_for_role,
+)
+from engine.primitives.section_library import resolve_material_props, resolve_section
+from engine.primitives.uniclass_index import validate_uniclass_code
+from engine.structural_graph import StructuralGraph
+
+
+# ---------------------------------------------------------------------------
+# Gate 1: Schema, Topology, Port Compatibility & Connected-Component Critic
+# ---------------------------------------------------------------------------
+
+
+def critic_gate1_topology_ports(graph: StructuralGraph) -> tuple[bool, list[str]]:
+    """Validate schema invariants, IFC4X3/Uniclass tags, port contracts, and full connectivity to supports."""
+    errors: list[str] = list(graph.metadata.get("validation_errors") or [])
+
+    if not graph.nodes:
+        errors.append("Gate 1: StructuralGraph has zero nodes.")
+    if not graph.members and not graph.surfaces:
+        errors.append("Gate 1: StructuralGraph has neither 1D members nor 2D surfaces.")
+
+    ok_fac, msg_fac = validate_ifc_entity(graph.ifc_facility_type)
+    if not ok_fac:
+        errors.append(f"Gate 1: Invalid ifc_facility_type '{graph.ifc_facility_type}': {msg_fac}")
+
+    node_map = {n.id: n for n in graph.nodes}
+
+    # Member checks
+    for m in graph.members:
+        if m.start_node not in node_map:
+            errors.append(f"Gate 1: Member '{m.id}' references missing start_node '{m.start_node}'.")
+            continue
+        if m.end_node not in node_map:
+            errors.append(f"Gate 1: Member '{m.id}' references missing end_node '{m.end_node}'.")
+            continue
+        if m.start_node == m.end_node:
+            errors.append(f"Gate 1: Member '{m.id}' has identical start and end node '{m.start_node}'.")
+            continue
+        n1, n2 = node_map[m.start_node], node_map[m.end_node]
+        length = math.dist((n1.x_mm, n1.y_mm, n1.z_mm), (n2.x_mm, n2.y_mm, n2.z_mm))
+        if length < 1.0:
+            errors.append(f"Gate 1: Member '{m.id}' is zero-length ({length:.3f} mm < 1.0 mm).")
+
+        if m.ifc_entity:
+            ok_i, msg_i = validate_ifc_entity(m.ifc_entity, m.ifc_predefined_type)
+            if not ok_i:
+                errors.append(f"Gate 1: Member '{m.id}' invalid IFC entity: {msg_i}")
+        if m.uniclass_code and not validate_uniclass_code(m.uniclass_code):
+            errors.append(f"Gate 1: Member '{m.id}' invalid Uniclass code '{m.uniclass_code}'.")
+
+        rel_ok, rel_msg = validate_member_release_for_role(m.role, m.end_release or m.release)
+        if not rel_ok:
+            errors.append(f"Gate 1: Member '{m.id}' release mismatch: {rel_msg}")
+
+    # Surface checks
+    for s in graph.surfaces:
+        if len(s.node_ids) < 3:
+            errors.append(f"Gate 1: Surface '{s.id}' has fewer than 3 boundary nodes.")
+        for nid in s.node_ids:
+            if nid not in node_map:
+                errors.append(f"Gate 1: Surface '{s.id}' references missing node '{nid}'.")
+        if s.ifc_entity:
+            ok_i, msg_i = validate_ifc_entity(s.ifc_entity, s.ifc_predefined_type)
+            if not ok_i:
+                errors.append(f"Gate 1: Surface '{s.id}' invalid IFC entity: {msg_i}")
+        if s.uniclass_code and not validate_uniclass_code(s.uniclass_code):
+            errors.append(f"Gate 1: Surface '{s.id}' invalid Uniclass code '{s.uniclass_code}'.")
+
+    # Link checks
+    for lnk in graph.links:
+        if lnk.node_a not in node_map:
+            errors.append(f"Gate 1: Link '{lnk.id}' references missing node_a '{lnk.node_a}'.")
+        if lnk.node_b not in node_map:
+            errors.append(f"Gate 1: Link '{lnk.id}' references missing node_b '{lnk.node_b}'.")
+        ok_p, msg_p = validate_link_port_compatibility(lnk.link_type, lnk.port_a, lnk.port_b, lnk.axis)
+        if not ok_p:
+            errors.append(f"Gate 1: Link '{lnk.id}' port contract error: {msg_p}")
+
+    # Support checks
+    for sup in graph.supports:
+        if sup.node_id not in node_map:
+            errors.append(f"Gate 1: Support '{sup.id}' references missing node '{sup.node_id}'.")
+        if sup.ifc_entity:
+            ok_i, msg_i = validate_ifc_entity(sup.ifc_entity, sup.ifc_predefined_type)
+            if not ok_i:
+                errors.append(f"Gate 1: Support '{sup.id}' invalid IFC entity: {msg_i}")
+
+    # BFS/DFS connected-component check from supported nodes
+    adj: dict[str, set[str]] = {nid: set() for nid in node_map}
+    active_nodes: set[str] = set()
+    for m in graph.members:
+        if m.start_node in node_map and m.end_node in node_map:
+            adj[m.start_node].add(m.end_node)
+            adj[m.end_node].add(m.start_node)
+            active_nodes.add(m.start_node)
+            active_nodes.add(m.end_node)
+    for lnk in graph.links:
+        if lnk.node_a in node_map and lnk.node_b in node_map:
+            adj[lnk.node_a].add(lnk.node_b)
+            adj[lnk.node_b].add(lnk.node_a)
+            active_nodes.add(lnk.node_a)
+            active_nodes.add(lnk.node_b)
+    for s in graph.surfaces:
+        valid_s = [nid for nid in s.node_ids if nid in node_map]
+        for i, nid in enumerate(valid_s):
+            active_nodes.add(nid)
+            nxt = valid_s[(i + 1) % len(valid_s)]
+            adj[nid].add(nxt)
+            adj[nxt].add(nid)
+
+    supported_seeds: set[str] = {n.id for n in graph.nodes if n.restraint != "free"}
+    supported_seeds.update(sup.node_id for sup in graph.supports if sup.node_id in node_map)
+
+    if not supported_seeds:
+        errors.append("Gate 1: Graph has zero supported/restrained nodes (no load path to ground).")
+    else:
+        visited: set[str] = set(supported_seeds)
+        q: deque[str] = deque(supported_seeds)
+        while q:
+            cur = q.popleft()
+            for nb in adj.get(cur, ()):
+                if nb not in visited:
+                    visited.add(nb)
+                    q.append(nb)
+        disconnected = sorted(active_nodes - visited)
+        if disconnected:
+            preview = disconnected[:8]
+            errors.append(
+                f"Gate 1: Found {len(disconnected)} floating/disconnected structural node(s) with no path to any support: {preview}"
+            )
+
+    # Deduplicate errors preserving order
+    deduped = list(dict.fromkeys(errors))
+    return len(deduped) == 0, deduped
+
+
+# ---------------------------------------------------------------------------
+# Gate 2: Fidelity Critic
+# ---------------------------------------------------------------------------
+
+
+def _match_material_token(req: str, present_materials: set[str]) -> bool:
+    rl = req.strip().lower()
+    for pm in present_materials:
+        pml = pm.lower()
+        if rl in pml or pml in rl:
+            return True
+        if rl == "concrete" and any(k in pml for k in ("c20", "c25", "c30", "c35", "c40", "rc", "conc")):
+            return True
+        if rl == "steel" and any(k in pml for k in ("s235", "s275", "s355", "s460", "steel", "corten")):
+            return True
+        if rl == "timber" and any(k in pml for k in ("c16", "c24", "gl24", "gl28", "timber", "wood")):
+            return True
+        if rl in {"aluminium", "aluminum"} and any(k in pml for k in ("6082", "6061", "alu", "en aw")):
+            return True
+    return False
+
+
+def _bounds_pair(val: Any) -> tuple[float, float] | None:
+    if isinstance(val, (list, tuple)) and len(val) >= 2:
+        return float(val[0]), float(val[1])
+    if isinstance(val, dict) and ("min" in val or "max" in val):
+        return float(val.get("min", 0.0)), float(val.get("max", 1e9))
+    return None
+
+
+def critic_gate2_fidelity(
+    graph: StructuralGraph,
+    fidelity_contract: dict[str, Any] | None = None,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Verify assembled graph matches requested bounds, storeys, materials, foundations, roles, and answers."""
+    if not fidelity_contract:
+        return True, [], {"checked": False}
+
+    errors: list[str] = []
+    xs = [n.x_mm for n in graph.nodes] or [0.0]
+    ys = [n.y_mm for n in graph.nodes] or [0.0]
+    zs = [n.z_mm for n in graph.nodes] or [0.0]
+    span_x = max(xs) - min(xs)
+    span_y = max(ys) - min(ys)
+    span_z = max(zs) - min(zs)
+
+    for key, actual, axis_name in (
+        ("x_bounds_mm", span_x, "X span"),
+        ("x_span_mm", span_x, "X span"),
+        ("y_bounds_mm", span_y, "Y span"),
+        ("y_span_mm", span_y, "Y span"),
+        ("z_bounds_mm", span_z, "Z height"),
+        ("z_height_mm", span_z, "Z height"),
+    ):
+        if key in fidelity_contract:
+            rng = _bounds_pair(fidelity_contract[key])
+            if rng is not None and not (rng[0] - 1e-3 <= actual <= rng[1] + 1e-3):
+                errors.append(
+                    f"Gate 2: Expected {axis_name} in [{rng[0]:g}, {rng[1]:g}] mm, got {actual:g} mm."
+                )
+
+    # Levels / storeys check
+    distinct_z = sorted({round(n.z_mm, 1) for n in graph.nodes})
+    level_count = len(graph.levels) if graph.levels else len(distinct_z)
+    storey_count = max(0, level_count - 1) if level_count > 1 else 0
+
+    if fidelity_contract.get("min_levels") is not None:
+        ml = int(fidelity_contract["min_levels"])
+        if level_count < ml:
+            errors.append(f"Gate 2: Expected at least {ml} levels, got {level_count}.")
+    if fidelity_contract.get("expected_levels") is not None:
+        el = int(fidelity_contract["expected_levels"])
+        if level_count != el:
+            errors.append(f"Gate 2: Expected {el} levels, got {level_count}.")
+    if fidelity_contract.get("min_storeys") is not None:
+        ms = int(fidelity_contract["min_storeys"])
+        if storey_count < ms:
+            errors.append(f"Gate 2: Expected at least {ms} storeys, got {storey_count} (Z height {span_z:g} mm).")
+    if fidelity_contract.get("expected_storeys") is not None:
+        es = int(fidelity_contract["expected_storeys"])
+        if storey_count != es:
+            errors.append(f"Gate 2: Expected {es} storeys, got {storey_count} (Z height {span_z:g} mm).")
+
+    # Materials check
+    present_mats = {m.material for m in graph.members} | {s.material for s in graph.surfaces}
+    for req_mat in fidelity_contract.get("required_materials") or []:
+        if not _match_material_token(str(req_mat), present_mats):
+            errors.append(f"Gate 2: Required material '{req_mat}' not found (present: {sorted(present_mats)}).")
+
+    # Foundation types check
+    present_fnds = {s.foundation_type.lower() for s in graph.supports}
+    for req_fnd in fidelity_contract.get("required_foundation_types") or []:
+        if str(req_fnd).strip().lower() not in present_fnds:
+            errors.append(f"Gate 2: Required foundation type '{req_fnd}' not found (present: {sorted(present_fnds)}).")
+
+    # Roles check
+    present_roles = {m.role.lower() for m in graph.members} | {sf.role.lower() for sf in graph.surfaces}
+    for req_role in fidelity_contract.get("required_roles") or []:
+        if str(req_role).strip().lower() not in present_roles:
+            errors.append(f"Gate 2: Required structural role '{req_role}' not found (present: {sorted(present_roles)}).")
+
+    # Link types check
+    present_links = {lnk.link_type.lower() for lnk in graph.links}
+    for req_lnk in fidelity_contract.get("required_link_types") or []:
+        if str(req_lnk).strip().lower() not in present_links:
+            errors.append(f"Gate 2: Required connection_link type '{req_lnk}' not found (present: {sorted(present_links)}).")
+
+    # IFC facility check
+    req_fac = fidelity_contract.get("required_ifc_facility")
+    if req_fac and str(req_fac).strip() != graph.ifc_facility_type:
+        errors.append(f"Gate 2: Expected ifc_facility_type '{req_fac}', got '{graph.ifc_facility_type}'.")
+
+    # Counts
+    if fidelity_contract.get("min_members") is not None and len(graph.members) < int(fidelity_contract["min_members"]):
+        errors.append(f"Gate 2: Expected >= {fidelity_contract['min_members']} members, got {len(graph.members)}.")
+    if fidelity_contract.get("min_surfaces") is not None and len(graph.surfaces) < int(fidelity_contract["min_surfaces"]):
+        errors.append(f"Gate 2: Expected >= {fidelity_contract['min_surfaces']} surfaces, got {len(graph.surfaces)}.")
+    if fidelity_contract.get("min_openings") is not None and len(graph.openings) < int(fidelity_contract["min_openings"]):
+        errors.append(f"Gate 2: Expected >= {fidelity_contract['min_openings']} surface openings, got {len(graph.openings)}.")
+
+    # must_honor_answers
+    mha = fidelity_contract.get("must_honor_answers")
+    if isinstance(mha, dict):
+        for k, v in mha.items():
+            kl = k.lower()
+            if kl in {"storeys", "num_storeys", "storey_count"} and v is not None:
+                m_dig = re.search(r"(\d+)", str(v))
+                if m_dig and storey_count < int(m_dig.group(1)):
+                    errors.append(f"Gate 2: Answered {k}={v}, but graph has only {storey_count} storeys.")
+            elif kl in {"foundation_type"} and v:
+                if str(v).lower() not in present_fnds:
+                    errors.append(f"Gate 2: Answered {k}='{v}', but graph supports are {sorted(present_fnds)}.")
+            elif kl in {"q_allow_kpa"} and v is not None and graph.supports:
+                m_fl = re.search(r"(-?\d+(?:\.\d+)?)", str(v))
+                if m_fl:
+                    target_q = float(m_fl.group(1))
+                    if not any(abs(s.q_allow_kpa - target_q) <= max(5.0, 0.1 * target_q) for s in graph.supports):
+                        errors.append(f"Gate 2: Answered q_allow_kpa={target_q}, not reflected in support q_allow_kpa.")
+
+    report = {
+        "checked": True,
+        "passed": len(errors) == 0,
+        "span_x_mm": round(span_x, 1),
+        "span_y_mm": round(span_y, 1),
+        "span_z_mm": round(span_z, 1),
+        "level_count": level_count,
+        "storey_count": storey_count,
+        "materials_present": sorted(present_mats),
+        "foundation_types_present": sorted(present_fnds),
+        "link_types_present": sorted(present_links),
+        "errors": errors,
+    }
+    return len(errors) == 0, errors, report
+
+
+# ---------------------------------------------------------------------------
+# Gate 3: OpenSeesPy 3D (-ndm 3 -ndf 6, N / mm / MPa) Stability & Equilibrium Smoke Critic
+# ---------------------------------------------------------------------------
+
+
+def critic_gate3_opensees_smoke(graph: StructuralGraph) -> tuple[bool, list[str], dict[str, Any]]:
+    """Build 3D OpenSeesPy model in canonical N/mm/MPa units and verify stability & vertical equilibrium."""
+    import openseespy.opensees as ops
+
+    node_map = {n.id: n for n in graph.nodes}
+    if not node_map:
+        return False, ["Gate 3: Empty graph has no nodes to solve."], {}
+
+    errors: list[str] = []
+    max_disp_mm = 0.0
+    max_disp_node = ""
+    sum_fz_applied_n = 0.0
+    sum_rz_reaction_n = 0.0
+    analyze_rc = -1
+
+    try:
+        ops.wipe()
+        ops.model("basic", "-ndm", 3, "-ndf", 6)
+
+        nid_to_tag: dict[str, int] = {}
+        next_node_tag = 1
+
+        def _get_or_add_node(nid: str, x: float, y: float, z: float, restraint: str = "free") -> int:
+            nonlocal next_node_tag
+            if nid in nid_to_tag:
+                return nid_to_tag[nid]
+            tag = next_node_tag
+            next_node_tag += 1
+            nid_to_tag[nid] = tag
+            ops.node(tag, float(x), float(y), float(z))
+            if restraint == "fixed":
+                ops.fix(tag, 1, 1, 1, 1, 1, 1)
+            elif restraint == "pinned":
+                ops.fix(tag, 1, 1, 1, 0, 0, 0)
+            elif restraint == "roller":
+                ops.fix(tag, 0, 1, 1, 0, 0, 0)
+            return tag
+
+        restrained_tags: set[int] = set()
+        for n in graph.nodes:
+            t = _get_or_add_node(n.id, n.x_mm, n.y_mm, n.z_mm, n.restraint)
+            if n.restraint != "free":
+                restrained_tags.add(t)
+
+        # Track rotational participation (nodes connected to elasticBeamColumn or ShellMITC4)
+        rotational_nodes: set[str] = set()
+        for m in graph.members:
+            rel = resolve_end_release(m.end_release or m.release)
+            if rel.preset not in {"axial_only", "tension_only", "compression_only", "pinned", "pinned_ends"}:
+                rotational_nodes.add(m.start_node)
+                rotational_nodes.add(m.end_node)
+
+        # Geometric transformations (N, mm, MPa)
+        ops.geomTransf("Linear", 1, 1.0, 0.0, 0.0)  # Vertical columns
+        ops.geomTransf("Linear", 2, 0.0, 0.0, 1.0)  # Beams / inclined members
+
+        ele_tag = 1
+        mat_tag = 1
+        sec_tag = 1
+
+        member_udl_map: dict[str, tuple[float, float, float]] = {}
+        for ld in graph.loads:
+            if ld.target_type == "member" and ld.load_case in {"G_k", "Q_k"}:
+                cur = member_udl_map.get(ld.target_id, (0.0, 0.0, 0.0))
+                member_udl_map[ld.target_id] = (cur[0] + ld.qx_kn_m, cur[1] + ld.qy_kn_m, cur[2] + ld.qz_kn_m)
+
+        for m in graph.members:
+            if m.start_node not in node_map or m.end_node not in node_map:
+                continue
+            n1, n2 = node_map[m.start_node], node_map[m.end_node]
+            dx = n2.x_mm - n1.x_mm
+            dy = n2.y_mm - n1.y_mm
+            dz = n2.z_mm - n1.z_mm
+            length_mm = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if length_mm < 1.0:
+                continue
+
+            sec = resolve_section(
+                m.section_ref or {
+                    "section_type": m.section_type,
+                    "width_mm": m.width_mm,
+                    "depth_mm": m.depth_mm,
+                    "wall_thick_mm": m.wall_thick_mm,
+                },
+                material=m.material,
+            )
+            rel = resolve_end_release(m.end_release or m.release)
+            is_truss_like = rel.preset in {"axial_only", "tension_only", "compression_only"} or (
+                rel.preset in {"pinned", "pinned_ends"} and m.id not in member_udl_map
+            )
+
+            if is_truss_like:
+                ops.uniaxialMaterial("Elastic", mat_tag, sec.e_mpa)
+                ops.element("truss", ele_tag, nid_to_tag[m.start_node], nid_to_tag[m.end_node], sec.area_mm2, mat_tag)
+                mat_tag += 1
+                ele_tag += 1
+            elif rel.preset in {"pinned", "pinned_ends"}:
+                # Pinned beam with UDL: decouple bending rotations at ends via equalDOF(1,2,3)
+                # Couple torsion (4 or 6) at start only to avoid rigid-body axial spin of the beam itself
+                rel_s = _get_or_add_node(f"__REL_S_{m.id}", n1.x_mm, n1.y_mm, n1.z_mm, "free")
+                rel_e = _get_or_add_node(f"__REL_E_{m.id}", n2.x_mm, n2.y_mm, n2.z_mm, "free")
+                # Couple translations (1,2,3) at both ends + dominant axial-torsion DOF at start to prevent spin
+                adx, ady, adz = abs(dx), abs(dy), abs(dz)
+                torsion_dof = 4 if adx >= ady and adx >= adz else (5 if ady >= adx and ady >= adz else 6)
+                ops.equalDOF(nid_to_tag[m.start_node], rel_s, 1, 2, 3, torsion_dof)
+                ops.equalDOF(nid_to_tag[m.end_node], rel_e, 1, 2, 3)
+                transf_tag = 1 if (abs(dx) < 1.0 and abs(dy) < 1.0) else 2
+                ops.element(
+                    "elasticBeamColumn", ele_tag, rel_s, rel_e,
+                    sec.area_mm2, sec.e_mpa, sec.g_mpa, sec.j_mm4, sec.iy_mm4, sec.iz_mm4, transf_tag
+                )
+                ele_tag += 1
+            else:
+                transf_tag = 1 if (abs(dx) < 1.0 and abs(dy) < 1.0) else 2
+                ops.element(
+                    "elasticBeamColumn", ele_tag, nid_to_tag[m.start_node], nid_to_tag[m.end_node],
+                    sec.area_mm2, sec.e_mpa, sec.g_mpa, sec.j_mm4, sec.iy_mm4, sec.iz_mm4, transf_tag
+                )
+                ele_tag += 1
+                rotational_nodes.add(m.start_node)
+                rotational_nodes.add(m.end_node)
+
+        # 2D ShellMITC4 Surfaces & optional Winkler springs
+        surface_nodal_loads_n: dict[str, list[float]] = {}
+        for surf in graph.surfaces:
+            if len(surf.node_ids) != 4 or any(nid not in node_map for nid in surf.node_ids):
+                continue
+            corner_dicts = [
+                {"id": nid, "x_mm": node_map[nid].x_mm, "y_mm": node_map[nid].y_mm, "z_mm": node_map[nid].z_mm}
+                for nid in surf.node_ids
+            ]
+            surf_p_kpa = 0.0
+            for ld in graph.loads:
+                if ld.target_type == "surface" and ld.target_id == surf.id and ld.load_case in {"G_k", "Q_k"}:
+                    surf_p_kpa += ld.pressure_kpa
+
+            bundle = mesh_surface_to_quads(
+                surface_id=surf.id,
+                corner_nodes=corner_dicts,
+                thickness_mm=surf.thickness_mm,
+                material=surf.material,
+                nx=surf.mesh_nx or 4,
+                ny=surf.mesh_ny or 4,
+                pressure_kpa=surf_p_kpa,
+                subgrade_ks_kn_m3=surf.subgrade_ks_kn_m3,
+                start_ele_tag=ele_tag,
+                openings=surf.openings,
+            )
+            for nd in bundle.extra_nodes:
+                t_extra = _get_or_add_node(nd["id"], nd["x_mm"], nd["y_mm"], nd["z_mm"], nd.get("restraint", "free"))
+                if nd.get("restraint") == "fixed":
+                    restrained_tags.add(t_extra)
+
+            mat_p = resolve_material_props(surf.material)
+            e_shell = float((surf.orthotropic_props or {}).get("e_iso_equiv_mpa") or mat_p["e_mpa"])
+            ops.section("ElasticMembranePlateSection", sec_tag, e_shell, mat_p["nu"], surf.thickness_mm, 2.5e-9)
+            for q in bundle.shell_elements:
+                for qnid in q.node_ids:
+                    rotational_nodes.add(qnid)
+                ops.element(
+                    "ShellMITC4",
+                    ele_tag,
+                    nid_to_tag[q.node_ids[0]],
+                    nid_to_tag[q.node_ids[1]],
+                    nid_to_tag[q.node_ids[2]],
+                    nid_to_tag[q.node_ids[3]],
+                    sec_tag,
+                )
+                ele_tag += 1
+            sec_tag += 1
+
+            for sp in bundle.winkler_springs:
+                ops.uniaxialMaterial("Elastic", mat_tag, max(1.0, sp.kz_n_mm))
+                ops.element("zeroLength", ele_tag, nid_to_tag[sp.ground_node_id], nid_to_tag[sp.top_node_id], "-mat", mat_tag, "-dir", 3)
+                mat_tag += 1
+                ele_tag += 1
+
+            for nid, fvec in bundle.nodal_loads_n.items():
+                cur = surface_nodal_loads_n.setdefault(nid, [0.0, 0.0, 0.0])
+                cur[0] += fvec[0]
+                cur[1] += fvec[1]
+                cur[2] += fvec[2]
+
+        # Connection links (zeroLength in N/mm)
+        for lnk in graph.links:
+            if lnk.node_a not in node_map or lnk.node_b not in node_map:
+                continue
+            na, nb = node_map[lnk.node_a], node_map[lnk.node_b]
+            dist = math.dist((na.x_mm, na.y_mm, na.z_mm), (nb.x_mm, nb.y_mm, nb.z_mm))
+            kx = max(1.0, lnk.kx_kn_mm * 1000.0)
+            ky = max(1.0, lnk.ky_kn_mm * 1000.0)
+            kz = max(1.0, lnk.kz_kn_mm * 1000.0)
+            if lnk.link_type in {"roller_guide", "expansion_joint"}:
+                ax = (lnk.axis or "x").strip().lower().lstrip("+-")
+                if ax == "x":
+                    kx = 1e-4
+                elif ax == "y":
+                    ky = 1e-4
+                elif ax == "z":
+                    kz = 1e-4
+
+            if dist <= 5.0:
+                mats_l: list[int] = []
+                dirs_l: list[int] = []
+                for d_idx, k_val in ((1, kx), (2, ky), (3, kz)):
+                    if k_val > 1e-3:
+                        ops.uniaxialMaterial("Elastic", mat_tag, k_val)
+                        mats_l.append(mat_tag)
+                        dirs_l.append(d_idx)
+                        mat_tag += 1
+                for d_idx, kr_val in ((4, lnk.krx_knm_rad), (5, lnk.kry_knm_rad), (6, lnk.krz_knm_rad)):
+                    if kr_val > 0.0:
+                        ops.uniaxialMaterial("Elastic", mat_tag, kr_val * 1.0e6)
+                        mats_l.append(mat_tag)
+                        dirs_l.append(d_idx)
+                        mat_tag += 1
+                        rotational_nodes.add(lnk.node_a)
+                        rotational_nodes.add(lnk.node_b)
+                if mats_l:
+                    ops.element("zeroLength", ele_tag, nid_to_tag[lnk.node_a], nid_to_tag[lnk.node_b], "-mat", *mats_l, "-dir", *dirs_l)
+                    ele_tag += 1
+            else:
+                ops.element(
+                    "elasticBeamColumn", ele_tag, nid_to_tag[lnk.node_a], nid_to_tag[lnk.node_b],
+                    1e4, 210000.0, 80769.0, 1e7, 1e7, 1e7, 2
+                )
+                ele_tag += 1
+
+        # Fix ONLY rotational DOFs (4,5,6) on pure-truss nodes that have zero rotational element stiffness
+        for n in graph.nodes:
+            if n.restraint == "free" and n.id not in rotational_nodes and n.id in nid_to_tag:
+                ops.fix(nid_to_tag[n.id], 0, 0, 0, 1, 1, 1)
+
+        # Apply G_k + Q_k loads + small lateral perturbation (N, N*mm)
+        ops.timeSeries("Linear", 1)
+        ops.pattern("Plain", 1, 1)
+        nodal_f: dict[int, list[float]] = {t: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for t in nid_to_tag.values()}
+
+        for ld in graph.loads:
+            if ld.load_case not in {"G_k", "Q_k"}:
+                continue
+            if ld.target_type == "node" and ld.target_id in nid_to_tag:
+                t = nid_to_tag[ld.target_id]
+                nodal_f[t][0] += kn_to_n(ld.fx_kn)
+                nodal_f[t][1] += kn_to_n(ld.fy_kn)
+                nodal_f[t][2] += kn_to_n(ld.fz_kn)
+                nodal_f[t][3] += knm_to_nmm(ld.mx_knm)
+                nodal_f[t][4] += knm_to_nmm(ld.my_knm)
+                nodal_f[t][5] += knm_to_nmm(ld.mz_knm)
+            elif ld.target_type == "member":
+                m_match = next((m for m in graph.members if m.id == ld.target_id), None)
+                if m_match and m_match.start_node in nid_to_tag and m_match.end_node in nid_to_tag:
+                    n1, n2 = node_map[m_match.start_node], node_map[m_match.end_node]
+                    l_m = math.dist((n1.x_mm, n1.y_mm, n1.z_mm), (n2.x_mm, n2.y_mm, n2.z_mm)) / 1000.0
+                    for nid in (m_match.start_node, m_match.end_node):
+                        t = nid_to_tag[nid]
+                        nodal_f[t][0] += kn_to_n(ld.qx_kn_m * l_m * 0.5)
+                        nodal_f[t][1] += kn_to_n(ld.qy_kn_m * l_m * 0.5)
+                        nodal_f[t][2] += kn_to_n(ld.qz_kn_m * l_m * 0.5)
+
+        for nid, fvec in surface_nodal_loads_n.items():
+            if nid in nid_to_tag:
+                t = nid_to_tag[nid]
+                nodal_f[t][0] += fvec[0]
+                nodal_f[t][1] += fvec[1]
+                nodal_f[t][2] += fvec[2]
+
+        # Ensure non-zero gravity smoke load + small lateral perturbation on top free nodes
+        total_fz = sum(v[2] for v in nodal_f.values())
+        free_top = sorted(
+            [n for n in graph.nodes if n.restraint == "free"],
+            key=lambda n: -n.z_mm,
+        )
+        if abs(total_fz) < 1.0 and free_top:
+            per_n = -1000.0 / min(4, len(free_top))
+            for n in free_top[:4]:
+                nodal_f[nid_to_tag[n.id]][2] += per_n
+
+        # Small lateral perturbation (+100 N X, +50 N Y) to expose unbraced sway mechanisms
+        if free_top:
+            t_top = nid_to_tag[free_top[0].id]
+            nodal_f[t_top][0] += 100.0
+            nodal_f[t_top][1] += 50.0
+
+        for t, fvec in nodal_f.items():
+            if any(abs(v) > 1e-9 for v in fvec):
+                ops.load(t, *fvec)
+                sum_fz_applied_n += fvec[2]
+
+        ops.system("BandGeneral")
+        ops.numberer("RCM")
+        ops.constraints("Plain")
+        ops.integrator("LoadControl", 1.0)
+        ops.algorithm("Linear")
+        ops.analysis("Static")
+        analyze_rc = int(ops.analyze(1))
+
+        if analyze_rc != 0:
+            errors.append(
+                f"Gate 3: OpenSeesPy static smoke solve failed (rc={analyze_rc}) — singular stiffness matrix / unbraced mechanism or insufficient supports."
+            )
+            return False, errors, {"analyze_rc": analyze_rc, "sum_fz_applied_n": round(sum_fz_applied_n, 2)}
+
+        for n in graph.nodes:
+            t = nid_to_tag[n.id]
+            ux, uy, uz = float(ops.nodeDisp(t, 1)), float(ops.nodeDisp(t, 2)), float(ops.nodeDisp(t, 3))
+            if not (math.isfinite(ux) and math.isfinite(uy) and math.isfinite(uz)):
+                errors.append(f"Gate 3: Non-finite displacement at node '{n.id}' (singular/unstable DOF).")
+                return False, errors, {"analyze_rc": analyze_rc, "unstable_node": n.id}
+            mag = math.sqrt(ux * ux + uy * uy + uz * uz)
+            if mag > max_disp_mm:
+                max_disp_mm = mag
+                max_disp_node = n.id
+
+        if max_disp_mm >= 5000.0:
+            errors.append(
+                f"Gate 3: Excessive nodal displacement {max_disp_mm:.1f} mm >= 5000 mm at node '{max_disp_node}' (rigid-body drift / unbraced mechanism)."
+            )
+
+        ops.reactions()
+        for t in restrained_tags:
+            sum_rz_reaction_n += float(ops.nodeReaction(t, 3))
+
+        if abs(sum_fz_applied_n) > 1.0:
+            # Equilibrium: sum_rz_reaction + sum_fz_applied == 0
+            # Note: loads applied directly on fixed nodes are carried directly into reactions in OpenSeesPy
+            imbalance = abs(sum_rz_reaction_n + sum_fz_applied_n) / abs(sum_fz_applied_n)
+            if imbalance > 0.05:
+                errors.append(
+                    f"Gate 3: Global vertical equilibrium imbalance {imbalance * 100:.2f}% > 5% "
+                    f"(sum_Rz={sum_rz_reaction_n:.1f} N vs -sum_Fz={-sum_fz_applied_n:.1f} N)."
+                )
+    except Exception as exc:
+        errors.append(f"Gate 3: OpenSeesPy smoke exception ({type(exc).__name__}): {exc}")
+    finally:
+        try:
+            ops.wipe()
+        except Exception:
+            pass
+
+    diag = {
+        "analyze_rc": analyze_rc,
+        "max_disp_mm": round(max_disp_mm, 4),
+        "max_disp_node": max_disp_node,
+        "sum_fz_applied_n": round(sum_fz_applied_n, 2),
+        "sum_rz_reaction_n": round(sum_rz_reaction_n, 2),
+    }
+    return len(errors) == 0, errors, diag
