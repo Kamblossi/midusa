@@ -1,6 +1,11 @@
 """Midusa 3-Tier Structural Primitives Package (Tier 1 FEM, Tier 2 Analytical/IFC, Tier 3 Domain Catalog)."""
 
-from engine.primitives.assembler import AssemblyPlan, assemble_plan_to_graph
+from engine.primitives.assembler import (
+    AssemblyPlan,
+    assemble_plan_to_graph,
+    get_compact_assembly_schema_prompt,
+)
+from engine.primitives.plan_normalizer import normalize_assembly_plan_dict
 from engine.primitives.core_types import (
     ActiveForceState,
     BoundaryInterface,
@@ -87,6 +92,7 @@ __all__ = [
     "critic_gate2_fidelity",
     "critic_gate3_opensees_smoke",
     "get_analytical_counterpart",
+    "get_compact_assembly_schema_prompt",
     "get_ifc4x3_structural_map",
     "get_prompt_catalog_context",
     "get_prompt_ifc_manifest",
@@ -105,6 +111,7 @@ __all__ = [
     "n_to_kn",
     "next_larger_section",
     "nmm_to_knm",
+    "normalize_assembly_plan_dict",
     "resolve_codes_for_component",
     "resolve_domain_component",
     "resolve_end_release",

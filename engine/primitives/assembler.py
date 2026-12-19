@@ -17,6 +17,11 @@ from engine.primitives.core_types import (
     TopologicalDimension,
 )
 from engine.primitives.ifc_schema import get_analytical_counterpart, validate_ifc_entity
+from engine.primitives.plan_normalizer import (
+    TARGET_TYPE_ALIASES,
+    normalize_assembly_plan_dict,
+    normalize_enum_value,
+)
 from engine.primitives.port_contracts import (
     resolve_end_release,
     validate_link_port_compatibility,
@@ -62,7 +67,7 @@ class NodePlacementSpec(BaseModel):
     z_mm: float | None = None
     base_ref: str | None = None
     offset_mm: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
-    restraint: str = "free"
+    restraint: Literal["free", "pinned", "fixed", "roller"] = "free"
     port_type: str | None = None
     label: str = ""
 
@@ -81,7 +86,7 @@ class SpanMemberOp(BaseModel):
     section_ref: str | dict[str, Any] = "SHS 100x100x5.0"
     material_id: str | None = None
     role: str = "beam"
-    end_release: str | dict[str, Any] = "rigid"
+    end_release: Literal["rigid", "pinned", "pinned_ends", "axial_only", "tension_only", "compression_only"] | dict[str, Any] = "rigid"
     beta_angle_deg: float = 0.0
     ifc_entity: str | None = None
     ifc_predefined_type: str | None = None
@@ -123,13 +128,13 @@ class RepeatLinearOp(BaseModel):
     section_ref: str | dict[str, Any] = "SHS 30x30x1.5"
     material_id: str | None = None
     role: str = "picket"
-    end_release: str | dict[str, Any] = "rigid"
+    end_release: Literal["rigid", "pinned", "pinned_ends", "axial_only", "tension_only", "compression_only"] | dict[str, Any] = "rigid"
     ifc_entity: str | None = None
     ifc_predefined_type: str | None = None
     uniclass_code: str | None = None
     # Mode B: repeated node
     node_ref: str | list[float] | None = None
-    restraint: str = "free"
+    restraint: Literal["free", "pinned", "fixed", "roller"] = "free"
     # Mode C: nested sub-ops
     sub_ops: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -147,7 +152,7 @@ class GenerateTrussOp(BaseModel):
     web_section_ref: str | dict[str, Any] = "CHS 60.3x3.6"
     vertical_section_ref: str | dict[str, Any] | None = None
     material_id: str | None = None
-    web_release: str = "pinned"
+    web_release: Literal["rigid", "pinned", "pinned_ends", "axial_only", "tension_only", "compression_only"] = "pinned"
     ifc_entity: str = "IfcMember"
     ifc_predefined_type: str | None = None
     uniclass_code: str | None = None
@@ -178,7 +183,18 @@ class ConnectionLinkOp(BaseModel):
     id: str | None = None
     node_a: str
     node_b: str | None = None
-    link_type: str
+    link_type: Literal[
+        "pinned_hinge",
+        "roller_guide",
+        "elastomeric_bearing",
+        "pot_bearing",
+        "twist_lock",
+        "expansion_joint",
+        "bolted_shear_tab",
+        "compression_only_contact",
+        "tension_only_anchor",
+        "base_plate_anchor",
+    ]
     port_a: str | None = None
     port_b: str | None = None
     axis: str | None = None
@@ -193,7 +209,7 @@ class ConnectionLinkOp(BaseModel):
     cap_compression_kn: float | None = None
     cap_shear_kn: float | None = None
     cap_moment_knm: float | None = None
-    slave_restraint: str | None = None
+    slave_restraint: Literal["free", "pinned", "fixed", "roller"] | None = None
     ifc_entity: str | None = None
     ifc_predefined_type: str | None = None
     uniclass_code: str | None = None
@@ -247,30 +263,7 @@ class ApplyLoadOp(BaseModel):
     @field_validator("target_type", mode="before")
     @classmethod
     def _normalize_target_type(cls, value: Any) -> Any:
-        if not isinstance(value, str):
-            return value
-        key = value.strip().lower().replace("-", "_").replace(" ", "_")
-        synonyms = {
-            "point": "node",
-            "nodal": "node",
-            "joint": "node",
-            "point_load": "node",
-            "line": "member",
-            "beam": "member",
-            "column": "member",
-            "bar": "member",
-            "udl": "member",
-            "area": "surface",
-            "panel": "surface",
-            "slab": "surface",
-            "shell": "surface",
-            "pressure": "surface",
-            "distributed": "surface",
-            "self_weight": "self_weight_auto",
-            "gravity_auto": "self_weight_auto",
-            "dead_auto": "self_weight_auto",
-        }
-        return synonyms.get(key, key)
+        return normalize_enum_value(value, TARGET_TYPE_ALIASES)
 
 
 class AddAnnotationOp(BaseModel):
@@ -312,6 +305,90 @@ class AssemblyPlan(BaseModel):
     material_defs: dict[str, Any] = Field(default_factory=dict)
     annotations: list[Any] = Field(default_factory=list)
     operations: list[AssemblyOperation] = Field(default_factory=list)
+
+
+def get_compact_assembly_schema_prompt() -> str:
+    """Generate a compact, single-source-of-truth AssemblyPlan schema summary from Pydantic."""
+    schema = AssemblyPlan.model_json_schema()
+    defs = schema.get("$defs") or {}
+    props = schema.get("properties") or {}
+    top_req = set(schema.get("required") or [])
+
+    def _extract_literals(prop_schema: dict[str, Any]) -> list[str]:
+        vals: list[str] = []
+        if "const" in prop_schema:
+            vals.append(str(prop_schema["const"]))
+        if isinstance(prop_schema.get("enum"), list):
+            vals.extend(str(v) for v in prop_schema["enum"])
+        for branch_key in ("anyOf", "oneOf"):
+            for sub in prop_schema.get(branch_key) or []:
+                if not isinstance(sub, dict):
+                    continue
+                if "const" in sub:
+                    vals.append(str(sub["const"]))
+                if isinstance(sub.get("enum"), list):
+                    vals.extend(str(v) for v in sub["enum"])
+                if "$ref" in sub:
+                    ref_name = sub["$ref"].rsplit("/", 1)[-1]
+                    if ref_name in defs:
+                        vals.extend(_extract_literals(defs[ref_name]))
+        return list(dict.fromkeys(vals))
+
+    def _fmt_field(name: str, prop_schema: dict[str, Any], is_req: bool) -> str:
+        lits = _extract_literals(prop_schema)
+        req_tag = "*" if is_req else ""
+        if lits:
+            return f"{name}{req_tag}: {' | '.join(lits)}"
+        if "default" in prop_schema and prop_schema["default"] is not None:
+            return f"{name}{req_tag}={prop_schema['default']!r}"
+        return f"{name}{req_tag}"
+
+    lines: list[str] = ["ASSEMBLYPLAN SCHEMA (single source of truth from Pydantic; * = required):"]
+    top_fields = [
+        _fmt_field(k, v, k in top_req)
+        for k, v in props.items()
+        if k != "operations"
+    ]
+    lines.append("Top-level: " + ", ".join(top_fields) + ", operations*")
+    lines.append("Operators (11):")
+
+    ops_schema = (props.get("operations") or {}).get("items") or {}
+    mapping = (ops_schema.get("discriminator") or {}).get("mapping") or {}
+    op_refs: list[tuple[str, str]] = []
+    if mapping:
+        for op_name, ref in mapping.items():
+            op_refs.append((op_name, ref.rsplit("/", 1)[-1]))
+    else:
+        for sub in ops_schema.get("oneOf") or ops_schema.get("anyOf") or []:
+            if isinstance(sub, dict) and "$ref" in sub:
+                rname = sub["$ref"].rsplit("/", 1)[-1]
+                rdef = defs.get(rname, {})
+                op_lits = _extract_literals((rdef.get("properties") or {}).get("op", {}))
+                op_refs.append((op_lits[0] if op_lits else rname, rname))
+
+    for op_name, def_name in op_refs:
+        op_def = defs.get(def_name, {})
+        op_props = op_def.get("properties") or {}
+        op_req = set(op_def.get("required") or [])
+        req_parts: list[str] = []
+        opt_parts: list[str] = []
+        for fname, fschema in op_props.items():
+            if fname == "op":
+                continue
+            formatted = _fmt_field(fname, fschema, fname in op_req)
+            if fname in op_req:
+                req_parts.append(formatted)
+            else:
+                opt_parts.append(formatted)
+        line = f'- op="{op_name}": ' + ", ".join(req_parts + opt_parts)
+        if def_name == "PlaceNodesOp" and "NodePlacementSpec" in defs:
+            ns = defs["NodePlacementSpec"]
+            ns_req = set(ns.get("required") or [])
+            ns_fields = [_fmt_field(k, v, k in ns_req) for k, v in (ns.get("properties") or {}).items()]
+            line += f" (node item: {', '.join(ns_fields)})"
+        lines.append(line)
+
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1650,7 +1727,12 @@ def assemble_plan_to_graph(
     fidelity_contract: dict[str, Any] | None = None,
 ) -> StructuralGraph:
     """Execute an 11-operator AssemblyPlan into a validated, geometry-clean StructuralGraph."""
-    plan_model = plan if isinstance(plan, AssemblyPlan) else AssemblyPlan.model_validate(plan)
+    norm_log: list[str] = []
+    if isinstance(plan, AssemblyPlan):
+        plan_model = plan
+    else:
+        normalized_plan, norm_log = normalize_assembly_plan_dict(plan)
+        plan_model = AssemblyPlan.model_validate(normalized_plan)
     builder = _AssemblyBuilder(plan_model)
 
     ok_fac, msg_fac = validate_ifc_entity(plan_model.ifc_facility_type)
@@ -1689,6 +1771,7 @@ def assemble_plan_to_graph(
         "summary": plan_model.summary,
         "material_defs": plan_model.material_defs,
         "validation_errors": builder.validation_errors,
+        "normalization_log": norm_log,
     }
     if si_parameters:
         meta["si_parameters"] = si_parameters

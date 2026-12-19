@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 import ezdxf
 import pytest
@@ -839,14 +840,17 @@ def test_apply_load_target_type_normalization_and_plan_parse_repair_retry() -> N
     import json
     from unittest.mock import MagicMock
 
-    from engine.primitives.assembler import ApplyLoadOp
+    from engine.primitives.assembler import ApplyLoadOp, get_compact_assembly_schema_prompt
     from engine.structural_graph import (
         AssemblySynthesisError,
         GRAPH_SYSTEM_PROMPT,
         synthesize_structural_graph,
     )
 
-    assert '"node | member | surface | self_weight_auto"' in GRAPH_SYSTEM_PROMPT
+    schema_prompt = get_compact_assembly_schema_prompt()
+    for lit in ("node", "member", "surface", "self_weight_auto"):
+        assert lit in schema_prompt
+    assert "node | member | surface | self_weight_auto" not in GRAPH_SYSTEM_PROMPT
 
     for raw, expected in [
         ("point", "node"),
@@ -1007,5 +1011,319 @@ def test_apply_load_target_type_normalization_and_plan_parse_repair_retry() -> N
         )
     assert exc_info.value.stage == "plan_parse"
     assert len(exc_info.value.repair_log) == 2
+
+
+def test_schema_prompt_sync_and_plan_normalizer_and_unified_repair_loop() -> None:
+    import json
+    from unittest.mock import MagicMock
+
+    from engine.llm_provider import call_llm_json
+    from engine.primitives.assembler import AssemblyPlan, get_compact_assembly_schema_prompt
+    from engine.primitives.plan_normalizer import normalize_assembly_plan_dict
+    from engine.structural_graph import synthesize_structural_graph
+
+    # 1. get_compact_assembly_schema_prompt stays in sync with AssemblyPlan literals & all 11 operators
+    schema_prompt = get_compact_assembly_schema_prompt()
+    for op_name in (
+        "define_grid",
+        "place_nodes",
+        "span_member",
+        "populate_frame_grid",
+        "repeat_linear",
+        "generate_truss",
+        "surface_panel",
+        "connection_link",
+        "place_support",
+        "apply_load",
+        "add_annotation",
+    ):
+        assert f'op="{op_name}"' in schema_prompt
+    for token in (
+        "node",
+        "member",
+        "surface",
+        "self_weight_auto",
+        "scissor_x",
+        "pad_footing",
+        "elastomeric_bearing",
+        "orthotropic_shell",
+    ):
+        assert token in schema_prompt
+
+    # 2. normalize_assembly_plan_dict normalizes aliases across operators + numeric strings + accurate log
+    raw_plan = {
+        "title": "Normalized Multi-Operator Assembly",
+        "typology": "steel_frame",
+        "ifc_facility_type": "IfcBuilding",
+        "material_defs": {"ST": {"grade": "S275"}},
+        "operations": [
+            {
+                "op": "define_grid",
+                "x_axes": [{"label": "A", "coord_mm": "0 mm"}, {"label": "B", "coord_mm": "5200 mm"}],
+                "y_axes": [{"label": "1", "coord_mm": "0 mm"}, {"label": "2", "coord_mm": "4000 mm"}],
+                "levels": [{"id": "L0", "elevation_mm": "0 mm"}, {"id": "L1", "elevation_mm": "3200 mm"}],
+            },
+            {
+                "op": "place_nodes",
+                "nodes": [
+                    {"id": "N_TOP", "coords_mm": ["0 mm", "0 mm", "3200 mm"], "restraint": "Fixed Support"},
+                ],
+            },
+            {
+                "op": "span_member",
+                "id": "BR1",
+                "start": "A:1:L0",
+                "end": "B:1:L1",
+                "section_ref": "CHS 76.1x4.0",
+                "material_id": "ST",
+                "role": "bracing",
+                "end_release": "pin",
+            },
+            {
+                "op": "generate_truss",
+                "id_prefix": "TR1",
+                "start_a": ["0 mm", "0 mm", "3200 mm"],
+                "end_a": ["5200 mm", "0 mm", "3200 mm"],
+                "start_b": ["0 mm", "0 mm", "4000 mm"],
+                "end_b": ["5200 mm", "0 mm", "4000 mm"],
+                "panel_count": 4,
+                "topology": "Scissor-X",
+                "web_release": "truss",
+            },
+            {
+                "op": "surface_panel",
+                "id": "DECK",
+                "boundary_refs": ["A:1:L1", "B:1:L1", "B:2:L1", "A:2:L1"],
+                "thickness_mm": "150 mm",
+                "behavior": "plate",
+            },
+            {
+                "op": "connection_link",
+                "id": "LNK1",
+                "node_a": "A:1:L1",
+                "link_type": "Rubber Bearing",
+            },
+            {
+                "op": "place_support",
+                "id": "FND1",
+                "target_refs": ["A:1:L0", "B:1:L0"],
+                "support_type": "isolated_footing",
+                "allowable_bearing_kpa": "200 kPa",
+                "dimensions_mm": ["1500 mm", "1500 mm", "450 mm"],
+            },
+            {
+                "op": "apply_load",
+                "id": "LD1",
+                "load_case": "Qk",
+                "target_type": "point_load",
+                "target_refs": ["A:1:L1"],
+                "point_force_kn": ["0 kN", "0 kN", "-25.0 kN"],
+            },
+        ],
+    }
+
+    normalized, norm_log = normalize_assembly_plan_dict(raw_plan)
+    # Input dict must not be mutated
+    assert raw_plan["operations"][0]["x_axes"][1]["coord_mm"] == "5200 mm"
+    assert raw_plan["operations"][7]["target_type"] == "point_load"
+
+    # Verify normalized values across all operators
+    assert normalized["operations"][0]["x_axes"][1]["coord_mm"] == 5200.0
+    assert normalized["operations"][1]["nodes"][0]["restraint"] == "fixed"
+    assert normalized["operations"][2]["start_ref"] == "A:1:L0"
+    assert normalized["operations"][2]["end_ref"] == "B:1:L1"
+    assert normalized["operations"][2]["end_release"] == "pinned"
+    assert normalized["operations"][3]["topology"] == "scissor_x"
+    assert normalized["operations"][3]["web_release"] == "axial_only"
+    assert normalized["operations"][4]["behavior"] == "shell"
+    assert normalized["operations"][4]["thickness_mm"] == 150.0
+    assert normalized["operations"][5]["link_type"] == "elastomeric_bearing"
+    assert normalized["operations"][6]["support_type"] == "pad_footing"
+    assert normalized["operations"][6]["allowable_bearing_kpa"] == 200.0
+    assert normalized["operations"][6]["dimensions_mm"] == [1500.0, 1500.0, 450.0]
+    assert normalized["operations"][7]["target_type"] == "node"
+    assert normalized["operations"][7]["point_force_kn"] == [0.0, 0.0, -25.0]
+
+    # Verify accurate normalization_log entries
+    log_joined = "\n".join(norm_log)
+    for expected_sub in (
+        "'5200 mm' -> 5200.0",
+        "'Fixed Support' -> 'fixed'",
+        "operations[2].start -> operations[2].start_ref",
+        "'pin' -> 'pinned'",
+        "'Scissor-X' -> 'scissor_x'",
+        "'plate' -> 'shell'",
+        "'Rubber Bearing' -> 'elastomeric_bearing'",
+        "'isolated_footing' -> 'pad_footing'",
+        "'point_load' -> 'node'",
+    ):
+        assert expected_sub in log_joined
+    assert len(norm_log) >= 20
+    # Normalized dict must validate cleanly against AssemblyPlan
+    validated = AssemblyPlan.model_validate(normalized)
+    assert len(validated.operations) == 8
+
+    # 3. Unified repair loop recovers cleanly from invalid plan_parse on attempt 1 -> valid on attempt 2
+    bad_plan = {
+        "title": "Portal Frame",
+        "typology": "steel_frame",
+        "ifc_facility_type": "IfcBuilding",
+        "material_defs": {"ST": {"grade": "S275"}},
+        "operations": [
+            {
+                "op": "place_support",
+                "id": "SUP1",
+                "target_refs": ["A:1:L0"],
+                "support_type": "sky_hook_invalid",
+            },
+        ],
+    }
+    recoverable_plan = {
+        "title": "Portal Frame",
+        "typology": "steel_frame",
+        "ifc_facility_type": "IfcBuilding",
+        "material_defs": {"ST": {"grade": "S275"}},
+        "operations": [
+            {
+                "op": "define_grid",
+                "x_axes": [{"label": "A", "coord_mm": "0 mm"}, {"label": "B", "coord_mm": "5200 mm"}],
+                "y_axes": [{"label": "1", "coord_mm": "0 mm"}, {"label": "2", "coord_mm": "4000 mm"}],
+                "levels": [{"id": "L0", "elevation_mm": "0 mm"}, {"id": "L1", "elevation_mm": "3200 mm"}],
+            },
+            {
+                "op": "populate_frame_grid",
+                "column_section_ref": "SHS 200x200x8.0",
+                "beam_x_section_ref": "IPE 240",
+                "beam_y_section_ref": "IPE 240",
+                "material_id": "ST",
+                "include_slabs": False,
+            },
+            {
+                "op": "span_member",
+                "id": "BR1",
+                "group": "BRACE",
+                "start": "A:1:L0",
+                "end": "B:1:L1",
+                "section_ref": "CHS 76.1x4.0",
+                "material_id": "ST",
+                "role": "bracing",
+                "end_release": "pin",
+            },
+            {
+                "op": "span_member",
+                "id": "BR2",
+                "group": "BRACE",
+                "start": "A:1:L0",
+                "end": "A:2:L1",
+                "section_ref": "CHS 76.1x4.0",
+                "material_id": "ST",
+                "role": "bracing",
+                "end_release": "pin",
+            },
+            {
+                "op": "place_support",
+                "id": "FND",
+                "target_refs": ["A:1:L0", "B:1:L0", "B:2:L0", "A:2:L0"],
+                "support_type": "isolated_footing",
+                "allowable_bearing_kpa": "180 kPa",
+                "dimensions_mm": ["1200 mm", "1200 mm", "400 mm"],
+            },
+            {
+                "op": "apply_load",
+                "id": "LD_PT",
+                "load_case": "Qk",
+                "target_type": "point_load",
+                "target_refs": ["A:1:L1"],
+                "point_force_kn": ["0 kN", "0 kN", "-15.0 kN"],
+            },
+        ],
+    }
+
+    seen: list[dict] = []
+
+    def _recovering_post(url, headers, payload, timeout):
+        seen.append(payload)
+        resp = MagicMock()
+        resp.status_code = 200
+        body_obj = bad_plan if len(seen) == 1 else recoverable_plan
+        resp.json.return_value = {"choices": [{"message": {"content": json.dumps(body_obj)}}]}
+        resp.text = json.dumps(resp.json.return_value)
+        return resp
+
+    res = synthesize_structural_graph(
+        brief="Single-bay 5.2m x 4.0m steel frame",
+        max_assembly_repairs=2,
+        provider="openai",
+        model="gpt-4o-mini",
+        api_key="test-key",
+        http_post=_recovering_post,
+    )
+    assert len(seen) == 2
+    assert seen[0]["response_format"] == {"type": "json_object"}
+    assert seen[0]["stream"] is True
+    retry_prompt = seen[1]["messages"][-1]["content"]
+    assert "sky_hook_invalid" in retry_prompt
+    assert "pad_footing" in retry_prompt
+    assert res["mode"] == "llm"
+    assert res["assembly_repair_log"][0]["stage"] == "plan_parse"
+    assert res["assembly_repair_log"][0]["status"] == "failed"
+    assert res["assembly_repair_log"][1]["status"] == "passed"
+    assert res["graph"]["metadata"]["normalization_log"]
+
+    # 4. Structured json_mode fallback test in call_llm_json (json_schema -> json_object -> plain)
+    rf_modes: list[Any] = []
+
+    def _rf_fallback_post(url, headers, payload, timeout):
+        rf_modes.append(payload.get("response_format"))
+        resp = MagicMock()
+        if payload.get("response_format") is not None:
+            resp.status_code = 400
+            resp.json.return_value = {"error": {"message": "response_format rejected"}}
+            resp.text = "response_format rejected"
+            return resp
+        resp.status_code = 200
+        resp.json.return_value = {"choices": [{"message": {"content": '{"ok": true}'}}]}
+        resp.text = '{"ok": true}'
+        return resp
+
+    llm_out = call_llm_json(
+        "sys",
+        "usr",
+        provider="openai",
+        model="gpt-4o-mini",
+        api_key="sk-test",
+        json_mode=True,
+        json_schema={"type": "object"},
+        http_post=_rf_fallback_post,
+    )
+    assert llm_out["ok"] is True
+    assert rf_modes == [{"type": "json_schema", "json_schema": {"name": "assembly_plan", "schema": {"type": "object"}}}, {"type": "json_object"}, None]
+
+    # 5. Unified repair loop also recovers from json_extract failure on attempt 1
+    json_err_calls = {"n": 0}
+
+    def _json_extract_retry_post(url, headers, payload, timeout):
+        json_err_calls["n"] += 1
+        resp = MagicMock()
+        resp.status_code = 200
+        if json_err_calls["n"] == 1:
+            resp.json.return_value = {"choices": [{"message": {"content": "Not valid JSON prose output"}}]}
+        else:
+            resp.json.return_value = {"choices": [{"message": {"content": json.dumps(recoverable_plan)}}]}
+        resp.text = json.dumps(resp.json.return_value)
+        return resp
+
+    res_json_recover = synthesize_structural_graph(
+        brief="Single-bay 5.2m x 4.0m steel frame",
+        max_assembly_repairs=1,
+        provider="openai",
+        model="gpt-4o-mini",
+        api_key="test-key",
+        http_post=_json_extract_retry_post,
+    )
+    assert res_json_recover["mode"] == "llm"
+    assert res_json_recover["assembly_repair_log"][0]["stage"] == "json_extract"
+    assert res_json_recover["assembly_repair_log"][1]["status"] == "passed"
+
 
 

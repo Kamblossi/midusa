@@ -194,6 +194,22 @@ def _default_http_post(url: str, headers: dict[str, str], payload: dict[str, Any
     return httpx.post(url, headers=headers, json=payload, timeout=timeout)
 
 
+def _build_response_format(
+    provider: str,
+    *,
+    json_mode: bool = False,
+    json_schema: dict[str, Any] | None = None,
+    schema_name: str = "assembly_plan",
+) -> dict[str, Any] | None:
+    """Build provider-compatible structured JSON response_format payload."""
+    if json_mode and json_schema and provider == "openai":
+        return {
+            "type": "json_schema",
+            "json_schema": {"name": schema_name, "schema": json_schema},
+        }
+    return {"type": "json_object"}
+
+
 def call_llm_json(
     system_prompt: str,
     user_prompt: str,
@@ -205,6 +221,8 @@ def call_llm_json(
     timeout_s: float | None = None,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     retry_delay_s: float = 1.5,
+    json_mode: bool = False,
+    json_schema: dict[str, Any] | None = None,
     http_post: Callable[[str, dict[str, str], dict[str, Any], float | None], Any] | None = None,
 ) -> dict[str, Any]:
     """Invoke a BYOK LLM provider expecting a JSON object response.
@@ -268,6 +286,13 @@ def call_llm_json(
             }
             resp = _post_with_retry(url, headers, payload)
             status = int(getattr(resp, "status_code", 0) or 0)
+            if status == 400 and "responseMimeType" in (payload.get("generationConfig") or {}):
+                payload_no_mime = {
+                    **payload,
+                    "generationConfig": {k: v for k, v in payload["generationConfig"].items() if k != "responseMimeType"},
+                }
+                resp = _post_with_retry(url, headers, payload_no_mime)
+                status = int(getattr(resp, "status_code", 0) or 0)
             if status < 200 or status >= 300:
                 detail = _extract_http_error_detail(resp)
                 return {
@@ -288,6 +313,9 @@ def call_llm_json(
             headers = {"Content-Type": "application/json"}
             if resolved_key:
                 headers["Authorization"] = f"Bearer {resolved_key}"
+            response_format = _build_response_format(
+                prov, json_mode=json_mode, json_schema=json_schema
+            )
             payload = {
                 "model": resolved_model,
                 "temperature": 0.2,
@@ -296,16 +324,22 @@ def call_llm_json(
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                "response_format": {"type": "json_object"},
                 "stream": True,
             }
+            if response_format is not None:
+                payload["response_format"] = response_format
             resp = _post_with_retry(url, headers, payload)
             status = int(getattr(resp, "status_code", 0) or 0)
-            if status == 400:
-                # Some QwenCloud / DeepSeek / local endpoints reject response_format=json_object
-                payload_no_rf = {k: v for k, v in payload.items() if k != "response_format"}
-                resp = _post_with_retry(url, headers, payload_no_rf)
-                status = int(getattr(resp, "status_code", 0) or 0)
+            if status in (400, 422) and isinstance(payload.get("response_format"), dict):
+                if payload["response_format"].get("type") == "json_schema":
+                    payload_json_obj = {**payload, "response_format": {"type": "json_object"}}
+                    resp = _post_with_retry(url, headers, payload_json_obj)
+                    status = int(getattr(resp, "status_code", 0) or 0)
+                if status in (400, 422):
+                    # Some QwenCloud / DeepSeek / local endpoints reject response_format altogether
+                    payload_no_rf = {k: v for k, v in payload.items() if k != "response_format"}
+                    resp = _post_with_retry(url, headers, payload_no_rf)
+                    status = int(getattr(resp, "status_code", 0) or 0)
             if status < 200 or status >= 300:
                 detail = _extract_http_error_detail(resp)
                 return {
@@ -335,9 +369,11 @@ def call_llm_json(
             return {
                 "ok": False,
                 "mode": "deterministic_fallback",
+                "error_kind": "json_extract",
                 "provider": prov,
                 "model": resolved_model,
                 "data": None,
+                "raw_excerpt": raw_text[:400] if raw_text else "",
                 "endpoint_url": url,
                 "error": f"LLM response was not valid JSON{detail}; using deterministic fallback.",
             }

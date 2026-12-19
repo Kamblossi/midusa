@@ -345,11 +345,11 @@ Return ONLY a valid JSON object matching the 11-operator `AssemblyPlan` contract
     {"op": "span_member", "id": "M1", "group": "GIRDER", "start_ref": "A:1:L1", "end_ref": "B:1:L1", "section_ref": "IPE 300", "material_id": "STEEL_MAIN", "role": "beam", "end_release": "rigid", "ifc_entity": "IfcBeam", "ifc_predefined_type": "BEAM"},
     {"op": "populate_frame_grid", "column_section_ref": "RECT 350x350", "beam_x_section_ref": "RECT 300x500", "beam_y_section_ref": "RECT 300x500", "material_id": "CONC_MAIN", "omit_cells": [], "omit_columns": [], "include_slabs": true, "slab_thickness_mm": 175},
     {"op": "repeat_linear", "id_prefix": "PURLIN", "total_vec_mm": [0, 8000, 0], "max_spacing_mm": 1200, "start_ref": "A:1:L1", "end_ref": "B:1:L1", "section_ref": "PFC 150x75", "role": "purlin"},
-    {"op": "generate_truss", "id_prefix": "TR1", "start_a": "A:1:L1", "end_a": "B:1:L1", "start_b": [0, 0, 4400], "end_b": [6000, 0, 4400], "panel_count": 6, "topology": "warren | pratt | howe | scissor_x | king_post | queen_post | vierendeel", "chord_section_ref": "SHS 100x100x5.0", "web_section_ref": "CHS 60.3x3.6", "web_release": "pinned"},
+    {"op": "generate_truss", "id_prefix": "TR1", "start_a": "A:1:L1", "end_a": "B:1:L1", "start_b": [0, 0, 4400], "end_b": [6000, 0, 4400], "panel_count": 6, "topology": "warren", "chord_section_ref": "SHS 100x100x5.0", "web_section_ref": "CHS 60.3x3.6", "web_release": "pinned"},
     {"op": "surface_panel", "id": "SLAB_1", "boundary_refs": ["A:1:L1", "B:1:L1", "B:2:L1", "A:2:L1"], "thickness_mm": 175, "material_id": "CONC_MAIN", "role": "slab", "behavior": "shell", "openings": [{"id": "LIFT_SHAFT", "u_mm": 2000, "v_mm": 1500, "width_mm": 1800, "height_mm": 1800}], "ifc_entity": "IfcSlab", "ifc_predefined_type": "FLOOR"},
-    {"op": "connection_link", "id": "LNK1", "node_a": "NODE_UPPER", "node_b": "NODE_LOWER", "link_type": "elastomeric_bearing | roller_guide | twist_lock | pinned_hinge | pot_bearing | expansion_joint | bolted_shear_tab | compression_only_contact | tension_only_anchor | base_plate_anchor", "port_a": "TOP_SEAT", "port_b": "BASE_BEARING", "axis": "x", "kx_kn_mm": 50, "ky_kn_mm": 50, "kz_kn_mm": 1200},
-    {"op": "place_support", "id": "FND", "target_refs": ["A:1:L0", "B:1:L0"], "support_type": "pad_footing | strip_footing | raft_foundation | pile_group | ballast_block | winkler_bed | anchor_peg | fixed | pinned | roller", "allowable_bearing_kpa": 200, "dimensions_mm": [1800, 1800, 500], "ifc_entity": "IfcFooting", "ifc_predefined_type": "PAD_FOOTING"},
-    {"op": "apply_load", "id": "LD_G", "load_case": "Gk", "target_type": "node | member | surface | self_weight_auto"},
+    {"op": "connection_link", "id": "LNK1", "node_a": "NODE_UPPER", "node_b": "NODE_LOWER", "link_type": "elastomeric_bearing", "port_a": "TOP_SEAT", "port_b": "BASE_BEARING", "axis": "x", "kx_kn_mm": 50, "ky_kn_mm": 50, "kz_kn_mm": 1200},
+    {"op": "place_support", "id": "FND", "target_refs": ["A:1:L0", "B:1:L0"], "support_type": "pad_footing", "allowable_bearing_kpa": 200, "dimensions_mm": [1800, 1800, 500], "ifc_entity": "IfcFooting", "ifc_predefined_type": "PAD_FOOTING"},
+    {"op": "apply_load", "id": "LD_G", "load_case": "Gk", "target_type": "self_weight_auto"},
     {"op": "apply_load", "id": "LD_Q", "load_case": "Qk", "target_type": "surface", "target_refs": ["SLAB_1"], "pressure_surface_kpa": 3.0},
     {"op": "add_annotation", "kind": "geotech", "label": "Allowable Soil Bearing", "value": 200, "unit": "kPa", "code_ref": "EN 1997-1"}
   ]
@@ -357,9 +357,10 @@ Return ONLY a valid JSON object matching the 11-operator `AssemblyPlan` contract
 
 CRITICAL ENGINEERING RULES:
 1. Compose ANY structure requested (multi-storey frames with cores/setbacks, gates, gazebos, modular ISO 668 containers, trusses, retaining walls, bridges, towers, walkways) directly from the 11 operators at true full-scale dimensions.
-2. NEVER emit abstract IFC classes like IfcBuildingElement or IfcFacilityPart; use concrete IFC4X3_ADD2 entities and valid PredefinedType values.
-3. Ensure EVERY member and surface has a complete load path through connected nodes/links to restrained supports (no floating components, no unbraced sway mechanisms).
-4. Honor every parameter in Design Basis, Answered Questions, and Fidelity Contract."""
+2. Obey the exact operator names, required fields, and allowed Literal/enum values listed in the ASSEMBLYPLAN SCHEMA section of the prompt.
+3. NEVER emit abstract IFC classes like IfcBuildingElement or IfcFacilityPart; use concrete IFC4X3_ADD2 entities and valid PredefinedType values.
+4. Ensure EVERY member and surface has a complete load path through connected nodes/links to restrained supports (no floating components, no unbraced sway mechanisms).
+5. Honor every parameter in Design Basis, Answered Questions, and Fidelity Contract."""
 
 
 def _extract_param_map(design_basis: dict[str, Any] | None) -> dict[str, Any]:
@@ -963,7 +964,8 @@ def _build_footpath_civil_graph(brief: str, params: dict[str, Any]) -> Structura
 
 
 def _build_primitives_prompt_summary(brief: str = "") -> str:
-    """Return dynamic IFC4X3_ADD2, Uniclass 2015, SI section library, and port contract context for LLM synthesis."""
+    """Return single-source-of-truth AssemblyPlan schema, IFC4X3_ADD2, Uniclass 2015, SI section library, and port contracts."""
+    from engine.primitives.assembler import get_compact_assembly_schema_prompt
     from engine.primitives.domain_catalog import get_prompt_catalog_context
     from engine.primitives.ifc_schema import get_prompt_ifc_manifest
     from engine.primitives.port_contracts import get_prompt_port_contracts
@@ -971,6 +973,7 @@ def _build_primitives_prompt_summary(brief: str = "") -> str:
 
     kw = [w for w in brief.lower().split() if len(w) > 2][:12]
     parts = [
+        get_compact_assembly_schema_prompt(),
         get_prompt_ifc_manifest(keywords=kw, max_chars=2600),
         get_prompt_catalog_context(brief, max_chars=2200),
         list_section_families_summary(),
@@ -1343,6 +1346,24 @@ def normalize_and_validate_graph(graph: StructuralGraph) -> StructuralGraph:
     return graph
 
 
+def _format_pydantic_errors(exc: ValidationError, max_errors: int = 8) -> list[str]:
+    """Format Pydantic ValidationError entries compactly with path, offending value, and allowed literals."""
+    formatted: list[str] = []
+    for err in exc.errors()[:max_errors]:
+        loc = ".".join(str(p) for p in err.get("loc", ())) or "<root>"
+        msg = str(err.get("msg") or "")
+        inp = err.get("input")
+        if isinstance(inp, (dict, list)):
+            inp_repr = json.dumps(inp, ensure_ascii=False)[:80]
+        else:
+            inp_repr = repr(inp)[:80]
+        ctx = err.get("ctx") or {}
+        expected = ctx.get("expected")
+        allowed_note = f" (allowed: {expected})" if expected and str(expected) not in msg else ""
+        formatted.append(f"{loc}: got {inp_repr} — {msg}{allowed_note}")
+    return formatted
+
+
 def synthesize_structural_graph(
     brief: str,
     design_basis: dict[str, Any] | None = None,
@@ -1366,6 +1387,7 @@ def synthesize_structural_graph(
         critic_gate2_fidelity,
         critic_gate3_opensees_smoke,
     )
+    from engine.primitives.plan_normalizer import normalize_assembly_plan_dict
 
     clean_brief = (brief or "").strip()
     merged_basis = dict(design_basis or {})
@@ -1411,6 +1433,12 @@ def synthesize_structural_graph(
     total_attempts = 1 + max(0, int(max_assembly_repairs))
     attempt_prompt = base_prompt
 
+    _stage_labels = {
+        "json_extract": "JSON extraction",
+        "plan_parse": "AssemblyPlan validation",
+        "assemble": "assembly execution",
+    }
+
     for attempt_idx in range(1, total_attempts + 1):
         llm_res = call_llm_json(
             GRAPH_SYSTEM_PROMPT,
@@ -1419,152 +1447,155 @@ def synthesize_structural_graph(
             model=model,
             api_key=api_key,
             base_url=base_url,
+            json_mode=True,
             http_post=http_post,
         )
         last_provider = str(llm_res.get("provider") or last_provider)
         last_model = str(llm_res.get("model") or last_model)
 
+        stage = "llm_call"
+        stage_errors: list[str] = []
+        is_retryable = True
+        raw_data: dict[str, Any] | None = None
+        norm_log: list[str] = []
+        log_extra: dict[str, Any] = {}
+
+        # Stage 1: LLM transport / JSON extraction
         if not llm_res["ok"] or not isinstance(llm_res.get("data"), dict):
-            last_llm_error = str(llm_res.get("error") or "LLM returned empty/non-dict response")
-            last_stage = "llm_call"
-            is_parse_err = "not valid json" in last_llm_error.lower()
-            repair_log.append({
-                "attempt": attempt_idx,
-                "stage": "llm_call",
-                "status": "failed",
-                "errors": [last_llm_error],
-            })
-            if not is_parse_err or attempt_idx >= total_attempts:
-                break
-            attempt_prompt = (
-                f"{base_prompt}\n\n"
-                f"REPAIR FEEDBACK (Attempt {attempt_idx} failed JSON parsing):\n"
-                f"{last_llm_error}\n"
-                f"Return ONLY valid AssemblyPlan JSON."
+            err_msg = str(llm_res.get("error") or "LLM returned empty/non-dict response")
+            is_json_extract = (
+                llm_res.get("error_kind") == "json_extract"
+                or "not valid json" in err_msg.lower()
             )
-            continue
+            stage = "json_extract" if is_json_extract else "llm_call"
+            is_retryable = is_json_extract
+            stage_errors = [err_msg]
+            last_llm_error = err_msg
+        else:
+            raw_data = llm_res["data"]
+            last_plan = raw_data
+            last_llm_error = None
+            plan: AssemblyPlan | None = None
+            graph: StructuralGraph | None = None
 
-        raw_data = llm_res["data"]
-        last_plan = raw_data
-        last_llm_error = None
+            # Stage 2: Pre-parse normalization + Pydantic schema validation
+            try:
+                if isinstance(raw_data.get("operations"), list):
+                    normalized_raw, norm_log = normalize_assembly_plan_dict(raw_data)
+                    plan = AssemblyPlan.model_validate(normalized_raw)
+                elif raw_data.get("nodes") and raw_data.get("members"):
+                    graph = StructuralGraph.model_validate(raw_data)
+                else:
+                    raise ValueError(
+                        "LLM JSON must be an `AssemblyPlan` with an `operations` list using the 11 compositional operators."
+                    )
+            except ValidationError as exc:
+                stage = "plan_parse"
+                stage_errors = _format_pydantic_errors(exc) or [str(exc)]
+            except Exception as exc:
+                stage = "plan_parse"
+                stage_errors = [f"Plan schema error: {exc}"]
 
-        # Parse AssemblyPlan (or direct StructuralGraph if nodes+members provided)
-        try:
-            if isinstance(raw_data.get("operations"), list):
-                plan = AssemblyPlan.model_validate(raw_data)
-                graph = assemble_plan_to_graph(
-                    plan,
-                    si_parameters=existing,
-                    fidelity_contract=fidelity_contract,
+            # Stage 3: Compositional assembly execution
+            if not stage_errors and plan is not None:
+                try:
+                    graph = assemble_plan_to_graph(
+                        plan,
+                        si_parameters=existing,
+                        fidelity_contract=fidelity_contract,
+                    )
+                    graph.metadata["normalization_log"] = list(norm_log)
+                except Exception as exc:
+                    stage = "assemble"
+                    stage_errors = [f"Assembly execution error: {exc}"]
+
+            # Stage 4: 3-Gate Critic Loop
+            if not stage_errors and graph is not None:
+                graph.metadata.setdefault("normalization_log", list(norm_log))
+                g1_ok, g1_errs = critic_gate1_topology_ports(graph)
+                g2_ok, g2_errs, g2_rep = critic_gate2_fidelity(graph, fidelity_contract)
+                g3_ok, g3_errs, g3_diag = (
+                    critic_gate3_opensees_smoke(graph)
+                    if g1_ok
+                    else (False, ["Skipped Gate 3 due to Gate 1 topology/port failures."], {})
                 )
-            elif raw_data.get("nodes") and raw_data.get("members"):
-                graph = StructuralGraph.model_validate(raw_data)
-            else:
-                raise ValueError(
-                    "LLM JSON must be an `AssemblyPlan` with an `operations` list using the 11 compositional operators."
-                )
-        except ValidationError as exc:
-            err_parts = [
-                f"{'.'.join(str(p) for p in e.get('loc', ()))}: {e.get('msg', '')}"
-                for e in exc.errors()[:6]
-            ]
-            err_msg = f"Plan schema ValidationError: {'; '.join(err_parts) or exc}"
-            last_critic_errors = [err_msg]
-            last_stage = "plan_parse"
-            repair_log.append({
-                "attempt": attempt_idx,
-                "stage": "plan_parse",
-                "status": "failed",
-                "errors": [err_msg],
-            })
-            if attempt_idx >= total_attempts:
-                break
-            attempt_prompt = (
-                f"{base_prompt}\n\n"
-                f"REPAIR FEEDBACK (Attempt {attempt_idx} failed AssemblyPlan validation):\n"
-                f"- {err_msg}\n\n"
-                f"PREVIOUS PLAN (compact):\n{json.dumps(raw_data, ensure_ascii=False)[:2200]}\n\n"
-                f"Fix ALL schema/literal errors (including exact apply_load target_type: 'node' | 'member' | 'surface' | 'self_weight_auto') and return ONLY valid AssemblyPlan JSON."
-            )
-            continue
-        except Exception as exc:
-            err_msg = f"Plan schema/assembly error: {exc}"
-            last_critic_errors = [err_msg]
-            last_stage = "plan_parse"
-            repair_log.append({
-                "attempt": attempt_idx,
-                "stage": "plan_parse",
-                "status": "failed",
-                "errors": [err_msg],
-            })
-            if attempt_idx >= total_attempts:
-                break
-            attempt_prompt = (
-                f"{base_prompt}\n\n"
-                f"REPAIR FEEDBACK (Attempt {attempt_idx} failed AssemblyPlan validation):\n"
-                f"- {err_msg}\n\n"
-                f"PREVIOUS PLAN (compact):\n{json.dumps(raw_data, ensure_ascii=False)[:2200]}\n\n"
-                f"Fix ALL errors and return ONLY valid AssemblyPlan JSON."
-            )
-            continue
 
-        # Run 3-Gate Critic Loop
-        g1_ok, g1_errs = critic_gate1_topology_ports(graph)
-        g2_ok, g2_errs, g2_rep = critic_gate2_fidelity(graph, fidelity_contract)
-        g3_ok, g3_errs, g3_diag = critic_gate3_opensees_smoke(graph) if g1_ok else (False, ["Skipped Gate 3 due to Gate 1 topology/port failures."], {})
+                if g1_ok and g2_ok and g3_ok:
+                    repair_log.append({
+                        "attempt": attempt_idx,
+                        "stage": "critics_passed",
+                        "status": "passed",
+                        "gate1_ok": True,
+                        "gate2_ok": True,
+                        "gate3_ok": True,
+                        "gate3_diag": g3_diag,
+                        "normalization_log": norm_log,
+                        "errors": [],
+                    })
+                    graph.metadata.setdefault("archetype", graph.typology)
+                    graph.metadata["graph_source"] = "llm"
+                    graph.metadata["gate3_smoke"] = g3_diag
+                    graph.fidelity_report = g2_rep
+                    graph.assembly_repair_log = repair_log
+                    return {
+                        "graph": graph.model_dump(),
+                        "mode": "llm",
+                        "graph_source": "llm",
+                        "archetype": graph.metadata.get("archetype", graph.typology),
+                        "provider": last_provider,
+                        "model": last_model,
+                        "fallback_reason": None,
+                        "assembly_repair_log": repair_log,
+                        "fidelity_report": g2_rep,
+                    }
 
-        combined_errs = list(g1_errs) + list(g2_errs) + list(g3_errs)
-        if g1_ok and g2_ok and g3_ok:
-            repair_log.append({
-                "attempt": attempt_idx,
-                "stage": "critics_passed",
-                "status": "passed",
-                "gate1_ok": True,
-                "gate2_ok": True,
-                "gate3_ok": True,
-                "gate3_diag": g3_diag,
-                "errors": [],
-            })
-            graph.metadata.setdefault("archetype", graph.typology)
-            graph.metadata["graph_source"] = "llm"
-            graph.metadata["gate3_smoke"] = g3_diag
-            graph.fidelity_report = g2_rep
-            graph.assembly_repair_log = repair_log
-            return {
-                "graph": graph.model_dump(),
-                "mode": "llm",
-                "graph_source": "llm",
-                "archetype": graph.metadata.get("archetype", graph.typology),
-                "provider": last_provider,
-                "model": last_model,
-                "fallback_reason": None,
-                "assembly_repair_log": repair_log,
-                "fidelity_report": g2_rep,
-            }
+                stage = "gate1" if not g1_ok else ("gate2" if not g2_ok else "gate3")
+                stage_errors = list(g1_errs) + list(g2_errs) + list(g3_errs)
+                log_extra = {
+                    "gate1_ok": g1_ok,
+                    "gate2_ok": g2_ok,
+                    "gate3_ok": g3_ok,
+                    "gate3_diag": g3_diag,
+                }
 
-        last_critic_errors = combined_errs
-        last_stage = "gate1" if not g1_ok else ("gate2" if not g2_ok else "gate3")
-        repair_log.append({
+        # Unified failure recording and bounded repair prompt construction for ALL stages
+        last_stage = stage
+        if stage not in ("llm_call", "json_extract"):
+            last_critic_errors = stage_errors
+
+        entry: dict[str, Any] = {
             "attempt": attempt_idx,
-            "stage": last_stage,
+            "stage": stage,
             "status": "failed",
-            "gate1_ok": g1_ok,
-            "gate2_ok": g2_ok,
-            "gate3_ok": g3_ok,
-            "gate3_diag": g3_diag,
-            "errors": combined_errs,
-        })
+            "errors": stage_errors,
+            **log_extra,
+        }
+        if norm_log:
+            entry["normalization_log"] = norm_log
+        repair_log.append(entry)
 
-        if attempt_idx < total_attempts:
-            err_bullets = "\n".join(f"- {e}" for e in combined_errs[:12])
-            attempt_prompt = (
-                f"{base_prompt}\n\n"
-                f"REPAIR FEEDBACK (Attempt {attempt_idx} failed {last_stage}):\n"
-                f"{err_bullets}\n\n"
-                f"PREVIOUS PLAN (compact):\n{json.dumps(raw_data, ensure_ascii=False)[:2400]}\n\n"
-                f"Fix ALL listed errors above (missing bracing/supports, scale/levels/materials, IFC/Uniclass tags, or port mismatches) "
-                f"and return ONLY the repaired AssemblyPlan JSON."
+        if not is_retryable or attempt_idx >= total_attempts:
+            break
+
+        stage_label = _stage_labels.get(stage, stage)
+        err_bullets = "\n".join(f"- {e}" for e in stage_errors[:12])
+        prev_block = (
+            f"PREVIOUS PLAN (compact):\n{json.dumps(raw_data, ensure_ascii=False)[:2400]}\n\n"
+            if raw_data is not None
+            else (
+                f"RAW OUTPUT EXCERPT:\n{llm_res.get('raw_excerpt', '')}\n\n"
+                if llm_res.get("raw_excerpt")
+                else ""
             )
+        )
+        attempt_prompt = (
+            f"{base_prompt}\n\n"
+            f"REPAIR FEEDBACK (Attempt {attempt_idx} failed {stage_label}):\n"
+            f"{err_bullets}\n\n"
+            f"{prev_block}"
+            f"Fix ALL listed errors above (schema/literal fields, missing bracing/supports, scale/levels/materials, IFC/Uniclass tags, or port mismatches) "
+            f"and return ONLY the repaired valid AssemblyPlan JSON."
+        )
 
     if not allow_fallback:
         summary_msg = last_llm_error or ("; ".join(last_critic_errors[:3]) if last_critic_errors else "Assembly synthesis failed.")
