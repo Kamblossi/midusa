@@ -6,7 +6,7 @@ import math
 import re
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from engine.primitives.core_types import (
     ActiveForceState,
@@ -243,6 +243,34 @@ class ApplyLoadOp(BaseModel):
     pressure_surface_kpa: float = 0.0
     gravity_g_kn_m3: float | None = None
     description: str = ""
+
+    @field_validator("target_type", mode="before")
+    @classmethod
+    def _normalize_target_type(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        key = value.strip().lower().replace("-", "_").replace(" ", "_")
+        synonyms = {
+            "point": "node",
+            "nodal": "node",
+            "joint": "node",
+            "point_load": "node",
+            "line": "member",
+            "beam": "member",
+            "column": "member",
+            "bar": "member",
+            "udl": "member",
+            "area": "surface",
+            "panel": "surface",
+            "slab": "surface",
+            "shell": "surface",
+            "pressure": "surface",
+            "distributed": "surface",
+            "self_weight": "self_weight_auto",
+            "gravity_auto": "self_weight_auto",
+            "dead_auto": "self_weight_auto",
+        }
+        return synonyms.get(key, key)
 
 
 class AddAnnotationOp(BaseModel):

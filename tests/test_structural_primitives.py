@@ -834,3 +834,178 @@ def test_wave1_critic_gates_and_bounded_repair_loop() -> None:
     assert no_key_exc.value.fallback_used is False
     assert no_key_exc.value.stage == "llm_call"
 
+
+def test_apply_load_target_type_normalization_and_plan_parse_repair_retry() -> None:
+    import json
+    from unittest.mock import MagicMock
+
+    from engine.primitives.assembler import ApplyLoadOp
+    from engine.structural_graph import (
+        AssemblySynthesisError,
+        GRAPH_SYSTEM_PROMPT,
+        synthesize_structural_graph,
+    )
+
+    assert '"node | member | surface | self_weight_auto"' in GRAPH_SYSTEM_PROMPT
+
+    for raw, expected in [
+        ("point", "node"),
+        ("nodal", "node"),
+        ("joint", "node"),
+        ("point_load", "node"),
+        ("line", "member"),
+        ("beam", "member"),
+        ("column", "member"),
+        ("bar", "member"),
+        ("udl", "member"),
+        ("area", "surface"),
+        ("panel", "surface"),
+        ("slab", "surface"),
+        ("shell", "surface"),
+        ("pressure", "surface"),
+        ("distributed", "surface"),
+        ("self_weight", "self_weight_auto"),
+        ("gravity_auto", "self_weight_auto"),
+        ("dead_auto", "self_weight_auto"),
+    ]:
+        op = ApplyLoadOp(op="apply_load", target_type=raw)
+        assert op.target_type == expected
+
+    bad_schema_plan = {
+        "title": "Simple Frame",
+        "typology": "steel_frame",
+        "ifc_facility_type": "IfcBuilding",
+        "material_defs": {"ST": {"grade": "S275"}},
+        "operations": [
+            {
+                "op": "define_grid",
+                "x_axes": [{"label": "A", "coord_mm": 0}, {"label": "B", "coord_mm": 4000}],
+                "y_axes": [{"label": "1", "coord_mm": 0}, {"label": "2", "coord_mm": 4000}],
+                "levels": [{"id": "L0", "elevation_mm": 0}, {"id": "L1", "elevation_mm": 3000}],
+            },
+            {
+                "op": "apply_load",
+                "id": "LD_BAD",
+                "load_case": "Qk",
+                "target_type": "invalid_typo_target",
+                "target_refs": ["A:1:L1"],
+                "point_force_kn": [0, 0, -10.0],
+            },
+        ],
+    }
+
+    valid_plan = {
+        "title": "Simple Frame",
+        "typology": "steel_frame",
+        "ifc_facility_type": "IfcBuilding",
+        "material_defs": {"ST": {"grade": "S275"}},
+        "operations": [
+            {
+                "op": "define_grid",
+                "x_axes": [{"label": "A", "coord_mm": 0}, {"label": "B", "coord_mm": 4000}],
+                "y_axes": [{"label": "1", "coord_mm": 0}, {"label": "2", "coord_mm": 4000}],
+                "levels": [{"id": "L0", "elevation_mm": 0}, {"id": "L1", "elevation_mm": 3000}],
+            },
+            {
+                "op": "populate_frame_grid",
+                "column_section_ref": "SHS 200x200x8.0",
+                "beam_x_section_ref": "IPE 240",
+                "beam_y_section_ref": "IPE 240",
+                "material_id": "ST",
+                "include_slabs": False,
+            },
+            {
+                "op": "span_member",
+                "id": "BR1",
+                "group": "BRACE",
+                "start_ref": "A:1:L0",
+                "end_ref": "B:1:L1",
+                "section_ref": "CHS 76.1x4.0",
+                "material_id": "ST",
+                "role": "bracing",
+                "end_release": "pinned",
+                "ifc_entity": "IfcMember",
+                "ifc_predefined_type": "BRACE",
+            },
+            {
+                "op": "span_member",
+                "id": "BR2",
+                "group": "BRACE",
+                "start_ref": "A:1:L0",
+                "end_ref": "A:2:L1",
+                "section_ref": "CHS 76.1x4.0",
+                "material_id": "ST",
+                "role": "bracing",
+                "end_release": "pinned",
+                "ifc_entity": "IfcMember",
+                "ifc_predefined_type": "BRACE",
+            },
+            {
+                "op": "place_support",
+                "id": "FND",
+                "target_refs": ["A:1:L0", "B:1:L0", "B:2:L0", "A:2:L0"],
+                "support_type": "pad_footing",
+                "allowable_bearing_kpa": 150,
+                "dimensions_mm": [1200, 1200, 400],
+                "ifc_entity": "IfcFooting",
+                "ifc_predefined_type": "PAD_FOOTING",
+            },
+            {
+                "op": "apply_load",
+                "id": "LD_PT",
+                "load_case": "Qk",
+                "target_type": "point",
+                "target_refs": ["A:1:L1"],
+                "point_force_kn": [0, 0, -15.0],
+            },
+        ],
+    }
+
+    seen_prompts: list[str] = []
+
+    def _retry_post(url, headers, payload, timeout):
+        user_msg = payload["messages"][-1]["content"]
+        seen_prompts.append(user_msg)
+        resp = MagicMock()
+        resp.status_code = 200
+        chosen = bad_schema_plan if len(seen_prompts) == 1 else valid_plan
+        resp.json.return_value = {"choices": [{"message": {"content": json.dumps(chosen)}}]}
+        resp.text = json.dumps(resp.json.return_value)
+        return resp
+
+    res = synthesize_structural_graph(
+        brief="Single-bay 4m x 4m x 3m steel frame",
+        max_assembly_repairs=2,
+        provider="openai",
+        model="gpt-4o-mini",
+        api_key="test-key",
+        http_post=_retry_post,
+    )
+    assert len(seen_prompts) == 2
+    assert "REPAIR FEEDBACK (Attempt 1 failed AssemblyPlan validation)" in seen_prompts[1]
+    assert res["mode"] == "llm"
+    assert res["assembly_repair_log"][0]["stage"] == "plan_parse"
+    assert res["assembly_repair_log"][0]["status"] == "failed"
+    assert res["assembly_repair_log"][1]["status"] == "passed"
+
+    # Exhausted plan_parse retries raise AssemblySynthesisError(stage="plan_parse")
+    def _always_bad_schema_post(url, headers, payload, timeout):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"choices": [{"message": {"content": json.dumps(bad_schema_plan)}}]}
+        resp.text = json.dumps(resp.json.return_value)
+        return resp
+
+    with pytest.raises(AssemblySynthesisError) as exc_info:
+        synthesize_structural_graph(
+            brief="Single-bay 4m x 4m x 3m steel frame",
+            max_assembly_repairs=1,
+            provider="openai",
+            model="gpt-4o-mini",
+            api_key="test-key",
+            http_post=_always_bad_schema_post,
+        )
+    assert exc_info.value.stage == "plan_parse"
+    assert len(exc_info.value.repair_log) == 2
+
+

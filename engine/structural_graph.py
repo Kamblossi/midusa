@@ -6,7 +6,7 @@ import json
 import math
 from typing import Annotated, Any, Callable, Literal
 
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 from engine.llm_provider import call_llm_json
 
@@ -349,7 +349,7 @@ Return ONLY a valid JSON object matching the 11-operator `AssemblyPlan` contract
     {"op": "surface_panel", "id": "SLAB_1", "boundary_refs": ["A:1:L1", "B:1:L1", "B:2:L1", "A:2:L1"], "thickness_mm": 175, "material_id": "CONC_MAIN", "role": "slab", "behavior": "shell", "openings": [{"id": "LIFT_SHAFT", "u_mm": 2000, "v_mm": 1500, "width_mm": 1800, "height_mm": 1800}], "ifc_entity": "IfcSlab", "ifc_predefined_type": "FLOOR"},
     {"op": "connection_link", "id": "LNK1", "node_a": "NODE_UPPER", "node_b": "NODE_LOWER", "link_type": "elastomeric_bearing | roller_guide | twist_lock | pinned_hinge | pot_bearing | expansion_joint | bolted_shear_tab | compression_only_contact | tension_only_anchor | base_plate_anchor", "port_a": "TOP_SEAT", "port_b": "BASE_BEARING", "axis": "x", "kx_kn_mm": 50, "ky_kn_mm": 50, "kz_kn_mm": 1200},
     {"op": "place_support", "id": "FND", "target_refs": ["A:1:L0", "B:1:L0"], "support_type": "pad_footing | strip_footing | raft_foundation | pile_group | ballast_block | winkler_bed | anchor_peg | fixed | pinned | roller", "allowable_bearing_kpa": 200, "dimensions_mm": [1800, 1800, 500], "ifc_entity": "IfcFooting", "ifc_predefined_type": "PAD_FOOTING"},
-    {"op": "apply_load", "id": "LD_G", "load_case": "Gk", "target_type": "self_weight_auto"},
+    {"op": "apply_load", "id": "LD_G", "load_case": "Gk", "target_type": "node | member | surface | self_weight_auto"},
     {"op": "apply_load", "id": "LD_Q", "load_case": "Qk", "target_type": "surface", "target_refs": ["SLAB_1"], "pressure_surface_kpa": 3.0},
     {"op": "add_annotation", "kind": "geotech", "label": "Allowable Soil Bearing", "value": 200, "unit": "kPa", "code_ref": "EN 1997-1"}
   ]
@@ -1463,6 +1463,30 @@ def synthesize_structural_graph(
                 raise ValueError(
                     "LLM JSON must be an `AssemblyPlan` with an `operations` list using the 11 compositional operators."
                 )
+        except ValidationError as exc:
+            err_parts = [
+                f"{'.'.join(str(p) for p in e.get('loc', ()))}: {e.get('msg', '')}"
+                for e in exc.errors()[:6]
+            ]
+            err_msg = f"Plan schema ValidationError: {'; '.join(err_parts) or exc}"
+            last_critic_errors = [err_msg]
+            last_stage = "plan_parse"
+            repair_log.append({
+                "attempt": attempt_idx,
+                "stage": "plan_parse",
+                "status": "failed",
+                "errors": [err_msg],
+            })
+            if attempt_idx >= total_attempts:
+                break
+            attempt_prompt = (
+                f"{base_prompt}\n\n"
+                f"REPAIR FEEDBACK (Attempt {attempt_idx} failed AssemblyPlan validation):\n"
+                f"- {err_msg}\n\n"
+                f"PREVIOUS PLAN (compact):\n{json.dumps(raw_data, ensure_ascii=False)[:2200]}\n\n"
+                f"Fix ALL schema/literal errors (including exact apply_load target_type: 'node' | 'member' | 'surface' | 'self_weight_auto') and return ONLY valid AssemblyPlan JSON."
+            )
+            continue
         except Exception as exc:
             err_msg = f"Plan schema/assembly error: {exc}"
             last_critic_errors = [err_msg]
