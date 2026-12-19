@@ -51,6 +51,15 @@ from engine.structural_graph import (
 # Pydantic v2 Schemas for the 11 Compositional Operators & AssemblyPlan
 # ---------------------------------------------------------------------------
 
+Vector3D = Annotated[
+    list[float],
+    Field(
+        min_length=3,
+        max_length=3,
+        json_schema_extra={"vector_shape": "[x, y, z]"},
+    ),
+]
+
 
 class DefineGridOp(BaseModel):
     op: Literal["define_grid"]
@@ -61,12 +70,18 @@ class DefineGridOp(BaseModel):
 
 class NodePlacementSpec(BaseModel):
     id: str
-    coords_mm: list[float] | None = None
+    coords_mm: Vector3D | None = Field(
+        default=None,
+        json_schema_extra={"vector_example": "[0.0, 0.0, 3000.0]"},
+    )
     x_mm: float | None = None
     y_mm: float | None = None
     z_mm: float | None = None
     base_ref: str | None = None
-    offset_mm: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    offset_mm: Vector3D = Field(
+        default_factory=lambda: [0.0, 0.0, 0.0],
+        json_schema_extra={"vector_example": "[1500.0, 0.0, 0.0]"},
+    )
     restraint: Literal["free", "pinned", "fixed", "roller"] = "free"
     port_type: str | None = None
     label: str = ""
@@ -117,8 +132,14 @@ class RepeatLinearOp(BaseModel):
     op: Literal["repeat_linear"]
     id_prefix: str = "REP"
     count: int | None = None
-    step_vec_mm: list[float] | None = None
-    total_vec_mm: list[float] | None = None
+    step_vec_mm: Vector3D | None = Field(
+        default=None,
+        json_schema_extra={"vector_example": "[600.0, 0.0, 0.0]"},
+    )
+    total_vec_mm: Vector3D | None = Field(
+        default=None,
+        json_schema_extra={"vector_example": "[0.0, 8000.0, 0.0]"},
+    )
     max_spacing_mm: float | None = None
     include_ends: bool = True
     # Mode A: repeated 1D segment
@@ -253,9 +274,18 @@ class ApplyLoadOp(BaseModel):
     target_type: Literal["node", "member", "surface", "self_weight_auto"] = "node"
     target_refs: list[str] = Field(default_factory=list)
     target_id: str | None = None
-    point_force_kn: list[float] | None = None
-    point_moment_knm: list[float] | None = None
-    udl_member_kn_m: list[float] | None = None
+    point_force_kn: Vector3D | None = Field(
+        default=None,
+        json_schema_extra={"vector_example": "[0.0, 0.5, 0.0] (+Y lateral) or [0.0, 0.0, -15.0] (downward gravity)"},
+    )
+    point_moment_knm: Vector3D | None = Field(
+        default=None,
+        json_schema_extra={"vector_example": "[0.0, 10.0, 0.0]"},
+    )
+    udl_member_kn_m: Vector3D | None = Field(
+        default=None,
+        json_schema_extra={"vector_example": "[0.0, 0.35, 0.0] (+Y lateral) or [0.0, 0.0, -3.5] (downward gravity)"},
+    )
     pressure_surface_kpa: float = 0.0
     gravity_g_kn_m3: float | None = None
     description: str = ""
@@ -274,7 +304,10 @@ class AddAnnotationOp(BaseModel):
     value: str | float | None = None
     unit: str = ""
     anchor_refs: list[str] = Field(default_factory=list)
-    coords_mm: list[float] | None = None
+    coords_mm: Vector3D | None = Field(
+        default=None,
+        json_schema_extra={"vector_example": "[2200.0, 2100.0, 800.0]"},
+    )
     code_ref: str = ""
     notes: str = ""
 
@@ -334,16 +367,40 @@ def get_compact_assembly_schema_prompt() -> str:
                         vals.extend(_extract_literals(defs[ref_name]))
         return list(dict.fromkeys(vals))
 
+    def _extract_vector_info(prop_schema: dict[str, Any]) -> tuple[str | None, str | None]:
+        shape = prop_schema.get("vector_shape")
+        example = prop_schema.get("vector_example")
+        if not shape and prop_schema.get("type") == "array" and prop_schema.get("minItems") == 3 and prop_schema.get("maxItems") == 3:
+            shape = "[x, y, z]"
+        for branch_key in ("anyOf", "oneOf"):
+            for sub in prop_schema.get(branch_key) or []:
+                if not isinstance(sub, dict):
+                    continue
+                if not shape:
+                    shape = sub.get("vector_shape") or (
+                        "[x, y, z]" if sub.get("type") == "array" and sub.get("minItems") == 3 and sub.get("maxItems") == 3 else None
+                    )
+                if not example:
+                    example = sub.get("vector_example")
+        return shape, example
+
     def _fmt_field(name: str, prop_schema: dict[str, Any], is_req: bool) -> str:
         lits = _extract_literals(prop_schema)
         req_tag = "*" if is_req else ""
         if lits:
             return f"{name}{req_tag}: {' | '.join(lits)}"
+        vec_shape, vec_ex = _extract_vector_info(prop_schema)
+        if vec_shape:
+            ex_note = f", e.g. {vec_ex}" if vec_ex else ""
+            return f"{name}{req_tag}: {vec_shape} (3 floats{ex_note})"
         if "default" in prop_schema and prop_schema["default"] is not None:
             return f"{name}{req_tag}={prop_schema['default']!r}"
         return f"{name}{req_tag}"
 
-    lines: list[str] = ["ASSEMBLYPLAN SCHEMA (single source of truth from Pydantic; * = required):"]
+    lines: list[str] = [
+        "ASSEMBLYPLAN SCHEMA (single source of truth from Pydantic; * = required):",
+        "GLOBAL COORDINATE CONVENTION: +Z is vertical UP, gravity is -Z (e.g. [0.0, 0.0, -15.0]), lateral wind/push is ±X/±Y (e.g. [0.5, 0.0, 0.0] or [0.0, 0.5, 0.0]). Never pass bare scalars for 3D [x, y, z] vector fields.",
+    ]
     top_fields = [
         _fmt_field(k, v, k in top_req)
         for k, v in props.items()

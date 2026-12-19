@@ -168,6 +168,54 @@ def _parse_numeric_list(
     ]
 
 
+_VECTOR_KEY_TRIPLETS: tuple[tuple[str, str, str], ...] = (
+    ("x", "y", "z"),
+    ("fx", "fy", "fz"),
+    ("mx", "my", "mz"),
+    ("wx", "wy", "wz"),
+    ("qx", "qy", "qz"),
+    ("dx", "dy", "dz"),
+)
+
+
+def _normalize_vector3d(
+    value: Any,
+    path: str,
+    log: list[str],
+) -> Any:
+    """Normalize a 3D vector list or axis-named dict into [x, y, z] floats.
+
+    Bare scalars (e.g. ``0.5`` or ``"0.5 kN"``) are intentionally left untouched so
+    Pydantic rejects them with an explicit ``[x, y, z]`` repair hint rather than
+    silently guessing an engineering load axis.
+    """
+    if isinstance(value, list):
+        return _parse_numeric_list(value, path, log)
+    if not isinstance(value, dict) or not value:
+        return value
+
+    low_map = {str(k).strip().lower(): v for k, v in value.items()}
+    matched_triplet: tuple[str, str, str] | None = None
+    for triplet in _VECTOR_KEY_TRIPLETS:
+        if set(low_map.keys()).issubset(triplet):
+            matched_triplet = triplet
+            break
+    if matched_triplet is None:
+        return value
+
+    vec: list[float] = []
+    tmp_log: list[str] = []
+    for axis_k in matched_triplet:
+        raw_comp = low_map.get(axis_k, 0.0)
+        parsed_comp = _parse_numeric_scalar(raw_comp, f"{path}.{axis_k}", tmp_log)
+        if isinstance(parsed_comp, bool) or not isinstance(parsed_comp, (int, float)):
+            return value
+        vec.append(float(parsed_comp))
+
+    log.append(f"{path}: {value!r} -> {vec!r}")
+    return vec
+
+
 def _rename_key_if_missing(
     d: dict[str, Any],
     old_key: str,
@@ -266,7 +314,7 @@ def _normalize_operation(op_raw: Any, path: str, log: list[str]) -> Any:
                         nd[nk] = _parse_numeric_scalar(nd[nk], f"{npath}.{nk}", log)
                 for lk in ("coords_mm", "offset_mm"):
                     if lk in nd:
-                        nd[lk] = _parse_numeric_list(nd[lk], f"{npath}.{lk}", log)
+                        nd[lk] = _normalize_vector3d(nd[lk], f"{npath}.{lk}", log)
                 if "restraint" in nd:
                     nd["restraint"] = normalize_enum_value(
                         nd["restraint"], RESTRAINT_ALIASES, f"{npath}.restraint", log
@@ -306,7 +354,7 @@ def _normalize_operation(op_raw: Any, path: str, log: list[str]) -> Any:
                 c = dict(c_raw)
                 for lk in ("offset_mm", "direction_vec_mm"):
                     if lk in c:
-                        c[lk] = _parse_numeric_list(c[lk], f"{path}.cantilevers[{idx}].{lk}", log)
+                        c[lk] = _normalize_vector3d(c[lk], f"{path}.cantilevers[{idx}].{lk}", log)
                 new_cants.append(c)
             op["cantilevers"] = new_cants
 
@@ -325,7 +373,7 @@ def _normalize_operation(op_raw: Any, path: str, log: list[str]) -> Any:
             op["max_spacing_mm"] = _parse_numeric_scalar(op["max_spacing_mm"], f"{path}.max_spacing_mm", log)
         for lk in ("step_vec_mm", "total_vec_mm"):
             if lk in op:
-                op[lk] = _parse_numeric_list(op[lk], f"{path}.{lk}", log)
+                op[lk] = _normalize_vector3d(op[lk], f"{path}.{lk}", log)
         if "end_release" in op and isinstance(op["end_release"], str):
             op["end_release"] = normalize_enum_value(
                 op["end_release"], END_RELEASE_ALIASES, f"{path}.end_release", log
@@ -467,14 +515,14 @@ def _normalize_operation(op_raw: Any, path: str, log: list[str]) -> Any:
             )
         for lk in ("point_force_kn", "point_moment_knm", "udl_member_kn_m"):
             if lk in op:
-                op[lk] = _parse_numeric_list(op[lk], f"{path}.{lk}", log)
+                op[lk] = _normalize_vector3d(op[lk], f"{path}.{lk}", log)
         for nk in ("pressure_surface_kpa", "gravity_g_kn_m3"):
             if nk in op:
                 op[nk] = _parse_numeric_scalar(op[nk], f"{path}.{nk}", log)
 
     elif op_name == "add_annotation":
         if "coords_mm" in op:
-            op["coords_mm"] = _parse_numeric_list(op["coords_mm"], f"{path}.coords_mm", log)
+            op["coords_mm"] = _normalize_vector3d(op["coords_mm"], f"{path}.coords_mm", log)
 
     return op
 

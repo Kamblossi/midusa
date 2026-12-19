@@ -1326,4 +1326,206 @@ def test_schema_prompt_sync_and_plan_normalizer_and_unified_repair_loop() -> Non
     assert res_json_recover["assembly_repair_log"][1]["status"] == "passed"
 
 
+def test_vector3d_schema_dict_coercion_and_bare_scalar_repair_loop() -> None:
+    from unittest.mock import MagicMock
+
+    from fastapi.testclient import TestClient
+
+    from engine.primitives.assembler import AssemblyPlan, get_compact_assembly_schema_prompt
+    from engine.primitives.plan_normalizer import normalize_assembly_plan_dict
+    from engine.structural_graph import (
+        AssemblySynthesisError,
+        GRAPH_SYSTEM_PROMPT,
+        synthesize_structural_graph,
+    )
+    from ui.app import app
+
+    # 1. Schema prompt reflects global +Z convention and [x, y, z] 3-vector shapes for all vector fields
+    schema_prompt = get_compact_assembly_schema_prompt()
+    assert "+Z" in schema_prompt and "-Z" in schema_prompt
+    for vec_field in (
+        "point_force_kn",
+        "point_moment_knm",
+        "udl_member_kn_m",
+        "coords_mm",
+        "offset_mm",
+        "step_vec_mm",
+        "total_vec_mm",
+    ):
+        assert f"{vec_field}: [x, y, z]" in schema_prompt
+    assert " | " not in GRAPH_SYSTEM_PROMPT
+
+    # 2. Dict-to-vector coercion works across x/y/z, fx/fy/fz, wx/wy/wz, while bare scalars are NOT guessed
+    raw_dict_vecs = {
+        "title": "Vector Normalization Test",
+        "typology": "steel_frame",
+        "ifc_facility_type": "IfcBuilding",
+        "operations": [
+            {
+                "op": "place_nodes",
+                "nodes": [
+                    {"id": "N1", "coords_mm": {"x": "0 mm", "y": "0 mm", "z": "3000 mm"}, "offset_mm": {"x": 100, "y": 0, "z": 0}},
+                ],
+            },
+            {
+                "op": "repeat_linear",
+                "id_prefix": "R",
+                "count": 2,
+                "step_vec_mm": {"x": 1000, "y": 0, "z": 0},
+                "node_ref": "N1",
+            },
+            {
+                "op": "apply_load",
+                "id": "L_PT",
+                "load_case": "Wk",
+                "target_type": "node",
+                "target_refs": ["N1"],
+                "point_force_kn": {"fx": "0.5 kN", "fy": 0.0, "fz": 0.0},
+            },
+            {
+                "op": "apply_load",
+                "id": "L_UDL",
+                "load_case": "Wk",
+                "target_type": "member",
+                "target_refs": ["M1"],
+                "udl_member_kn_m": {"wx": 0.0, "wy": 0.35, "wz": 0.0},
+            },
+        ],
+    }
+    norm_vecs, vec_log = normalize_assembly_plan_dict(raw_dict_vecs)
+    assert norm_vecs["operations"][0]["nodes"][0]["coords_mm"] == [0.0, 0.0, 3000.0]
+    assert norm_vecs["operations"][0]["nodes"][0]["offset_mm"] == [100.0, 0.0, 0.0]
+    assert norm_vecs["operations"][1]["step_vec_mm"] == [1000.0, 0.0, 0.0]
+    assert norm_vecs["operations"][2]["point_force_kn"] == [0.5, 0.0, 0.0]
+    assert norm_vecs["operations"][3]["udl_member_kn_m"] == [0.0, 0.35, 0.0]
+    assert len(vec_log) == 5
+    AssemblyPlan.model_validate(norm_vecs)
+
+    # Strict safety rule: bare scalars on force/moment/UDL vector fields are NOT normalized to a guessed axis
+    bare_scalar_plan = {
+        "title": "Bare Scalar Reject Test",
+        "typology": "steel_frame",
+        "ifc_facility_type": "IfcBuilding",
+        "material_defs": {"ST": {"grade": "S275"}},
+        "operations": [
+            {
+                "op": "define_grid",
+                "x_axes": [{"label": "A", "coord_mm": 0}, {"label": "B", "coord_mm": 4000}],
+                "y_axes": [{"label": "1", "coord_mm": 0}, {"label": "2", "coord_mm": 4000}],
+                "levels": [{"id": "L0", "elevation_mm": 0}, {"id": "L1", "elevation_mm": 3000}],
+            },
+            {
+                "op": "populate_frame_grid",
+                "column_section_ref": "SHS 200x200x8.0",
+                "beam_x_section_ref": "IPE 240",
+                "beam_y_section_ref": "IPE 240",
+                "material_id": "ST",
+                "include_slabs": False,
+            },
+            {
+                "op": "span_member",
+                "id": "BR1",
+                "start_ref": "A:1:L0",
+                "end_ref": "B:1:L1",
+                "section_ref": "CHS 76.1x4.0",
+                "material_id": "ST",
+                "role": "bracing",
+                "end_release": "pinned",
+            },
+            {
+                "op": "span_member",
+                "id": "BR2",
+                "start_ref": "A:1:L0",
+                "end_ref": "A:2:L1",
+                "section_ref": "CHS 76.1x4.0",
+                "material_id": "ST",
+                "role": "bracing",
+                "end_release": "pinned",
+            },
+            {
+                "op": "place_support",
+                "id": "FND",
+                "target_refs": ["A:1:L0", "B:1:L0", "B:2:L0", "A:2:L0"],
+                "support_type": "pad_footing",
+            },
+            {
+                "op": "apply_load",
+                "id": "LD_SCALAR",
+                "load_case": "Wk",
+                "target_type": "node",
+                "target_refs": ["A:1:L1"],
+                "point_force_kn": 0.5,
+            },
+        ],
+    }
+    untouched, untouched_log = normalize_assembly_plan_dict(bare_scalar_plan)
+    assert untouched["operations"][-1]["point_force_kn"] == 0.5
+    assert untouched_log == []
+
+    # 3. Bare scalar fails plan_parse with [x, y, z] hint and recovers cleanly on attempt 2
+    fixed_vector_plan = json.loads(json.dumps(bare_scalar_plan))
+    fixed_vector_plan["operations"][-1]["point_force_kn"] = [0.0, 0.5, 0.0]
+
+    prompts_seen: list[str] = []
+
+    def _scalar_then_vector_post(url, headers, payload, timeout):
+        prompts_seen.append(payload["messages"][-1]["content"])
+        resp = MagicMock()
+        resp.status_code = 200
+        chosen = bare_scalar_plan if len(prompts_seen) == 1 else fixed_vector_plan
+        resp.json.return_value = {"choices": [{"message": {"content": json.dumps(chosen)}}]}
+        resp.text = json.dumps(resp.json.return_value)
+        return resp
+
+    res = synthesize_structural_graph(
+        brief="Single-bay 4m x 4m x 3m steel frame with 0.5 kN lateral push",
+        max_assembly_repairs=2,
+        provider="openai",
+        model="gpt-4o-mini",
+        api_key="test-key",
+        http_post=_scalar_then_vector_post,
+    )
+    assert len(prompts_seen) == 2
+    assert "Expected a 3-element [x, y, z] list in kN" in prompts_seen[1]
+    assert res["mode"] == "llm"
+    assert res["assembly_repair_log"][0]["stage"] == "plan_parse"
+    assert res["assembly_repair_log"][0]["status"] == "failed"
+    assert "Expected a 3-element [x, y, z] list" in res["assembly_repair_log"][0]["errors"][0]
+    assert res["assembly_repair_log"][1]["status"] == "passed"
+
+    # Exhausted plan_parse retries expose assembly_repair_log in HTTP 422 JSON payload
+    client = TestClient(app)
+
+    def _always_scalar_post(url, headers, payload, timeout):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"choices": [{"message": {"content": json.dumps(bare_scalar_plan)}}]}
+        resp.text = json.dumps(resp.json.return_value)
+        return resp
+
+    import engine.structural_graph as sg_mod
+    orig_call = sg_mod.call_llm_json
+    try:
+        sg_mod.call_llm_json = lambda *a, **kw: orig_call(*a, **{**kw, "http_post": _always_scalar_post})
+        r422 = client.post(
+            "/api/design/synthesize-and-run",
+            json={
+                "brief": "4m steel frame",
+                "provider": "openai",
+                "api_key": "test-key",
+                "allow_fallback": False,
+            },
+        )
+    finally:
+        sg_mod.call_llm_json = orig_call
+
+    assert r422.status_code == 422
+    body422 = r422.json()
+    assert body422["fallback_used"] is False
+    assert body422["stage"] == "plan_parse"
+    assert len(body422["assembly_repair_log"]) == 4
+    assert body422["assembly_repair_log"] == body422["repair_log"]
+
+
+
 

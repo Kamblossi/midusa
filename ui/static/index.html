@@ -2154,6 +2154,7 @@
         li.textContent = errTxt;
         ul.appendChild(li);
       });
+      renderAssemblyRepairLog(payload || {});
     }
 
     function renderProvenanceAndFidelity(data) {
@@ -2228,7 +2229,7 @@
     function renderAssemblyRepairLog(data) {
       const list = $("checkpoint-list");
       if (!list) return;
-      const logs = data.assembly_repair_log || [];
+      const logs = data.assembly_repair_log || data.repair_log || [];
       const calcRepairs = data.calc?.repair_actions || [];
       list.innerHTML = "";
       if (!logs.length && !calcRepairs.length) {

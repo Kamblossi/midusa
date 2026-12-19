@@ -118,6 +118,7 @@ class AssemblySynthesisError(RuntimeError):
             "llm_error": self.llm_error,
             "critic_errors": self.critic_errors,
             "repair_log": self.repair_log,
+            "assembly_repair_log": self.repair_log,
             "last_plan": self.last_plan,
             "fallback_used": self.fallback_used,
         }
@@ -331,7 +332,7 @@ Return ONLY a valid JSON object matching the 11-operator `AssemblyPlan` contract
   "title": "<concise project title with real SI dimensions>",
   "summary": "<short engineering structural system description>",
   "typology": "<snake_case descriptor matching the requested facility>",
-  "ifc_facility_type": "IfcBuilding | IfcBridge | IfcRoad | IfcFacility",
+  "ifc_facility_type": "IfcBuilding",
   "material_defs": {
     "CONC_MAIN": {"grade": "C30/37"},
     "STEEL_MAIN": {"grade": "S355"}
@@ -1346,11 +1347,16 @@ def normalize_and_validate_graph(graph: StructuralGraph) -> StructuralGraph:
     return graph
 
 
+_LOAD_VECTOR_FIELDS = {"point_force_kn", "point_moment_knm", "udl_member_kn_m"}
+_GEOM_VECTOR_FIELDS = {"coords_mm", "offset_mm", "step_vec_mm", "total_vec_mm"}
+
+
 def _format_pydantic_errors(exc: ValidationError, max_errors: int = 8) -> list[str]:
-    """Format Pydantic ValidationError entries compactly with path, offending value, and allowed literals."""
+    """Format Pydantic ValidationError entries compactly with path, offending value, and allowed literals/vector shape hints."""
     formatted: list[str] = []
     for err in exc.errors()[:max_errors]:
-        loc = ".".join(str(p) for p in err.get("loc", ())) or "<root>"
+        loc_parts = [str(p) for p in err.get("loc", ())]
+        loc = ".".join(loc_parts) or "<root>"
         msg = str(err.get("msg") or "")
         inp = err.get("input")
         if isinstance(inp, (dict, list)):
@@ -1360,7 +1366,12 @@ def _format_pydantic_errors(exc: ValidationError, max_errors: int = 8) -> list[s
         ctx = err.get("ctx") or {}
         expected = ctx.get("expected")
         allowed_note = f" (allowed: {expected})" if expected and str(expected) not in msg else ""
-        formatted.append(f"{loc}: got {inp_repr} — {msg}{allowed_note}")
+        vector_hint = ""
+        if any(part in _LOAD_VECTOR_FIELDS for part in loc_parts):
+            vector_hint = " Expected a 3-element [x, y, z] list in kN (or kN/m), e.g. [0.0, 0.5, 0.0] for +Y lateral or [0.0, 0.0, -0.25] for downward gravity."
+        elif any(part in _GEOM_VECTOR_FIELDS for part in loc_parts):
+            vector_hint = " Expected a 3-element [x, y, z] list in mm (global +Z is up), e.g. [1500.0, 0.0, 0.0]."
+        formatted.append(f"{loc}: got {inp_repr} — {msg}{allowed_note}{vector_hint}")
     return formatted
 
 

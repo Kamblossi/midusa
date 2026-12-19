@@ -491,6 +491,8 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
                     "llm_error": exc.llm_error,
                     "critic_errors": exc.critic_errors,
                     "repair_log": exc.repair_log,
+                    "assembly_repair_log": exc.repair_log,
+                    "assembly_repair_count": len([r for r in exc.repair_log if r.get("status") != "passed"]),
                     "last_plan": exc.last_plan,
                 },
             )
