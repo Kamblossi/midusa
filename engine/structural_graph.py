@@ -360,8 +360,9 @@ CRITICAL ENGINEERING RULES:
 1. Compose ANY structure requested (multi-storey frames with cores/setbacks, gates, gazebos, modular ISO 668 containers, trusses, retaining walls, bridges, towers, walkways) directly from the 11 operators at true full-scale dimensions.
 2. Obey the exact operator names, required fields, and allowed Literal/enum values listed in the ASSEMBLYPLAN SCHEMA section of the prompt.
 3. NEVER emit abstract IFC classes like IfcBuildingElement or IfcFacilityPart; use concrete IFC4X3_ADD2 entities and valid PredefinedType values.
-4. Ensure EVERY member and surface has a complete load path through connected nodes/links to restrained supports (no floating components, no unbraced sway mechanisms).
-5. Honor every parameter in Design Basis, Answered Questions, and Fidelity Contract."""
+4. Ensure EVERY member, surface, and independent physical sub-assembly (posts, end-stops, ground tracks, pedestals, free-standing frames) has an explicit load path to ground via place_support or connection_link (no floating components, no unbraced sway mechanisms).
+5. Honor every parameter in Design Basis, Answered Questions, and Fidelity Contract.
+6. Support EVERY corner/edge of any 2D surface_panel (slabs, bridge decks, roofs) across both X and Y (provide columns, abutment stems/walls, bearings, and supports under ALL corners — never support only one edge of a 3D plate), keep connection_link nodes local to the joint they connect (never stretch a link across the width or span of a slab), and place edge beams/kerbs/upstands/parapets directly on the host slab/deck edge nodes (or join them vertically to the host edge nodes)."""
 
 
 def _extract_param_map(design_basis: dict[str, Any] | None) -> dict[str, Any]:
@@ -1458,6 +1459,7 @@ def synthesize_structural_graph(
             model=model,
             api_key=api_key,
             base_url=base_url,
+            max_tokens=32768,
             json_mode=True,
             http_post=http_post,
         )
@@ -1475,8 +1477,9 @@ def synthesize_structural_graph(
         if not llm_res["ok"] or not isinstance(llm_res.get("data"), dict):
             err_msg = str(llm_res.get("error") or "LLM returned empty/non-dict response")
             is_json_extract = (
-                llm_res.get("error_kind") == "json_extract"
+                llm_res.get("error_kind") in ("json_extract", "truncation")
                 or "not valid json" in err_msg.lower()
+                or "truncated" in err_msg.lower()
             )
             stage = "json_extract" if is_json_extract else "llm_call"
             is_retryable = is_json_extract
@@ -1590,15 +1593,13 @@ def synthesize_structural_graph(
 
         stage_label = _stage_labels.get(stage, stage)
         err_bullets = "\n".join(f"- {e}" for e in stage_errors[:12])
-        prev_block = (
-            f"PREVIOUS PLAN (compact):\n{json.dumps(raw_data, ensure_ascii=False)[:2400]}\n\n"
-            if raw_data is not None
-            else (
-                f"RAW OUTPUT EXCERPT:\n{llm_res.get('raw_excerpt', '')}\n\n"
-                if llm_res.get("raw_excerpt")
-                else ""
-            )
-        )
+        if raw_data is not None:
+            compact_plan = {k: v for k, v in raw_data.items() if k != "annotations"}
+            prev_block = f"PREVIOUS PLAN (compact):\n{json.dumps(compact_plan, ensure_ascii=False)[:12000]}\n\n"
+        elif llm_res.get("raw_excerpt"):
+            prev_block = f"RAW OUTPUT EXCERPT:\n{llm_res.get('raw_excerpt', '')}\n\n"
+        else:
+            prev_block = ""
         attempt_prompt = (
             f"{base_prompt}\n\n"
             f"REPAIR FEEDBACK (Attempt {attempt_idx} failed {stage_label}):\n"

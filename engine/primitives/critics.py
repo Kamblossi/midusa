@@ -123,8 +123,22 @@ def critic_gate1_topology_ports(graph: StructuralGraph) -> tuple[bool, list[str]
             adj[nid].add(nxt)
             adj[nxt].add(nid)
 
+    surf_node_map = {s.id: [nid for nid in s.node_ids if nid in node_map] for s in graph.surfaces}
+    mem_node_map = {
+        m.id: [nid for nid in (m.start_node, m.end_node) if nid in node_map]
+        for m in graph.members
+    }
     supported_seeds: set[str] = {n.id for n in graph.nodes if n.restraint != "free"}
-    supported_seeds.update(sup.node_id for sup in graph.supports if sup.node_id in node_map)
+    for sup in graph.supports:
+        if sup.node_id in node_map:
+            supported_seeds.add(sup.node_id)
+        for tref in getattr(sup, "target_refs", None) or []:
+            if tref in node_map:
+                supported_seeds.add(tref)
+            elif tref in surf_node_map:
+                supported_seeds.update(surf_node_map[tref])
+            elif tref in mem_node_map:
+                supported_seeds.update(mem_node_map[tref])
 
     if not supported_seeds:
         errors.append("Gate 1: Graph has zero supported/restrained nodes (no load path to ground).")
@@ -139,9 +153,110 @@ def critic_gate1_topology_ports(graph: StructuralGraph) -> tuple[bool, list[str]
                     q.append(nb)
         disconnected = sorted(active_nodes - visited)
         if disconnected:
-            preview = disconnected[:8]
+            # Group disconnected nodes into sub-assemblies for clear remediation diagnostics
+            remaining = set(disconnected)
+            components: list[list[str]] = []
+            while remaining:
+                seed = min(remaining)
+                comp: list[str] = []
+                cq: deque[str] = deque([seed])
+                remaining.remove(seed)
+                while cq:
+                    cur = cq.popleft()
+                    comp.append(cur)
+                    for nb in adj.get(cur, ()):
+                        if nb in remaining:
+                            remaining.remove(nb)
+                            cq.append(nb)
+                components.append(sorted(comp))
+
+            comp_summaries: list[str] = []
+            for cidx, comp in enumerate(components[:4], start=1):
+                cset = set(comp)
+                roles = sorted(
+                    {m.role for m in graph.members if m.start_node in cset or m.end_node in cset}
+                    | {s.role for s in graph.surfaces if any(nid in cset for nid in s.node_ids)}
+                )
+                xs = [node_map[nid].x_mm for nid in comp if nid in node_map]
+                ys = [node_map[nid].y_mm for nid in comp if nid in node_map]
+                zs = [node_map[nid].z_mm for nid in comp if nid in node_map]
+                bbox = (
+                    f"X=[{min(xs):.0f}..{max(xs):.0f}], Y=[{min(ys):.0f}..{max(ys):.0f}], Z=[{min(zs):.0f}..{max(zs):.0f}] mm"
+                    if xs else ""
+                )
+                comp_summaries.append(
+                    f"sub-assembly #{cidx} ({len(comp)} nodes {comp[:6]}, roles={roles or ['node']}, {bbox})"
+                )
+            nearest_hint = ""
+            supported_active = active_nodes & visited
+            if supported_active and disconnected:
+                best_pair: tuple[float, str, str] | None = None
+                for dn in disconnected:
+                    nd_d = node_map.get(dn)
+                    if nd_d is None:
+                        continue
+                    for sn in supported_active:
+                        nd_s = node_map.get(sn)
+                        if nd_s is None:
+                            continue
+                        dist = math.dist((nd_d.x_mm, nd_d.y_mm, nd_d.z_mm), (nd_s.x_mm, nd_s.y_mm, nd_s.z_mm))
+                        if best_pair is None or dist < best_pair[0]:
+                            best_pair = (dist, dn, sn)
+                if best_pair is not None:
+                    d_mm, dn, sn = best_pair
+                    nd_d, nd_s = node_map[dn], node_map[sn]
+                    nearest_hint = (
+                        f" Nearest supported pair: floating '{dn}'@[{nd_d.x_mm:.0f},{nd_d.y_mm:.0f},{nd_d.z_mm:.0f}] "
+                        f"<-> supported '{sn}'@[{nd_s.x_mm:.0f},{nd_s.y_mm:.0f},{nd_s.z_mm:.0f}] (dist={d_mm:.0f} mm)."
+                    )
             errors.append(
-                f"Gate 1: Found {len(disconnected)} floating/disconnected structural node(s) with no path to any support: {preview}"
+                f"Gate 1: Found {len(disconnected)} floating/disconnected structural node(s) with no path to any support "
+                f"({'; '.join(comp_summaries)}). Every independent sub-assembly must have its own load path to ground "
+                f"via `place_support` on its base nodes or `connection_link` joining it to a supported assembly "
+                f"(for edge beams/kerbs/upstands on a slab or deck, either share the host slab edge nodes or connect them "
+                f"downward with vertical members/links).{nearest_hint}"
+            )
+
+        # Check for dead-end connection_link endpoints (orphan nodes with no member/surface/support/other-link)
+        non_link_deg: dict[str, int] = {n.id: 0 for n in graph.nodes}
+        for m in graph.members:
+            if m.start_node in non_link_deg:
+                non_link_deg[m.start_node] += 1
+            if m.end_node in non_link_deg:
+                non_link_deg[m.end_node] += 1
+        for sf in graph.surfaces:
+            for nid in sf.node_ids:
+                if nid in non_link_deg:
+                    non_link_deg[nid] += 1
+        link_count_per_node: dict[str, int] = {}
+        for lnk in graph.links:
+            link_count_per_node[lnk.node_a] = link_count_per_node.get(lnk.node_a, 0) + 1
+            link_count_per_node[lnk.node_b] = link_count_per_node.get(lnk.node_b, 0) + 1
+        for lnk in graph.links:
+            for ep in (lnk.node_a, lnk.node_b):
+                if "_SLAVE_" in ep:
+                    continue
+                if ep not in supported_seeds and non_link_deg.get(ep, 0) == 0 and link_count_per_node.get(ep, 0) <= 1:
+                    nd_ep = node_map.get(ep)
+                    cstr = f"@[{nd_ep.x_mm:.0f},{nd_ep.y_mm:.0f},{nd_ep.z_mm:.0f}]" if nd_ep else ""
+                    errors.append(
+                        f"Gate 1: Connection link '{lnk.id}' ({lnk.link_type}) endpoint '{ep}'{cstr} is a dead-end orphan "
+                        f"(zero attached members, surfaces, or supports). Connect '{lnk.id}' directly between active structural "
+                        f"nodes on each sub-assembly (rather than an unused `place_nodes` point)."
+                    )
+
+        # Check for isolated/unused support nodes (degree 0 in members/links/surfaces)
+        unused_sups = sorted(nid for nid in supported_seeds if not adj.get(nid))
+        if unused_sups:
+            u_desc = [
+                f"{nid}@{[round(node_map[nid].x_mm), round(node_map[nid].y_mm), round(node_map[nid].z_mm)]}"
+                if nid in node_map else nid
+                for nid in unused_sups[:6]
+            ]
+            errors.append(
+                f"Gate 1: Found {len(unused_sups)} supported/foundation node(s) with zero connected members, links, or surfaces "
+                f"({', '.join(u_desc)}). Every support node must connect to the structure above (e.g. via columns, walls, "
+                f"abutment stems, pedestals, or links) so all corners/ends share load."
             )
 
     # Deduplicate errors preserving order
@@ -156,10 +271,20 @@ def critic_gate1_topology_ports(graph: StructuralGraph) -> tuple[bool, list[str]
 
 def _match_material_token(req: str, present_materials: set[str]) -> bool:
     rl = req.strip().lower()
+    req_conc = re.match(r"^c(\d{2})/\d{2}$", rl)
+    req_steel = re.match(r"^s(\d{3})", rl)
     for pm in present_materials:
         pml = pm.lower()
         if rl in pml or pml in rl:
             return True
+        if req_conc:
+            pm_conc = re.match(r"^c(\d{2})/\d{2}", pml)
+            if pm_conc and int(pm_conc.group(1)) >= int(req_conc.group(1)):
+                return True
+        if req_steel:
+            pm_steel = re.match(r"^s(\d{3})", pml)
+            if pm_steel and int(pm_steel.group(1)) >= int(req_steel.group(1)):
+                return True
         if rl == "concrete" and any(k in pml for k in ("c20", "c25", "c30", "c35", "c40", "rc", "conc")):
             return True
         if rl == "steel" and any(k in pml for k in ("s235", "s275", "s355", "s460", "steel", "corten")):
@@ -234,6 +359,14 @@ def critic_gate2_fidelity(
 
     # Materials check
     present_mats = {m.material for m in graph.members} | {s.material for s in graph.surfaces}
+    if graph.supports:
+        mdefs = (graph.metadata or {}).get("material_defs") or {}
+        if isinstance(mdefs, dict):
+            for mv in mdefs.values():
+                if isinstance(mv, dict) and mv.get("grade"):
+                    present_mats.add(str(mv["grade"]))
+                elif isinstance(mv, str) and mv.strip():
+                    present_mats.add(mv.strip())
     for req_mat in fidelity_contract.get("required_materials") or []:
         if not _match_material_token(str(req_mat), present_mats):
             errors.append(f"Gate 2: Required material '{req_mat}' not found (present: {sorted(present_mats)}).")
@@ -279,7 +412,23 @@ def critic_gate2_fidelity(
                 if m_dig and storey_count < int(m_dig.group(1)):
                     errors.append(f"Gate 2: Answered {k}={v}, but graph has only {storey_count} storeys.")
             elif kl in {"foundation_type"} and v:
-                if str(v).lower() not in present_fnds:
+                vl = str(v).strip().lower()
+                fnd_canon = vl
+                if "pile" in vl:
+                    fnd_canon = "pile_group"
+                elif "ballast" in vl:
+                    fnd_canon = "ballast_block"
+                elif "winkler" in vl:
+                    fnd_canon = "winkler_bed"
+                elif "raft" in vl or "mat" in vl:
+                    fnd_canon = "raft_foundation"
+                elif "pad" in vl or "pedestal" in vl:
+                    fnd_canon = "pad_footing"
+                elif "strip" in vl:
+                    fnd_canon = "strip_footing"
+                elif "peg" in vl or "anchor" in vl:
+                    fnd_canon = "anchor_peg"
+                if fnd_canon not in present_fnds and vl not in present_fnds:
                     errors.append(f"Gate 2: Answered {k}='{v}', but graph supports are {sorted(present_fnds)}.")
             elif kl in {"q_allow_kpa"} and v is not None and graph.supports:
                 m_fl = re.search(r"(-?\d+(?:\.\d+)?)", str(v))
@@ -307,6 +456,16 @@ def critic_gate2_fidelity(
 # ---------------------------------------------------------------------------
 # Gate 3: OpenSeesPy 3D (-ndm 3 -ndf 6, N / mm / MPa) Stability & Equilibrium Smoke Critic
 # ---------------------------------------------------------------------------
+
+
+def _select_transf_tag(dx: float, dy: float, dz: float) -> int:
+    """Select an OpenSeesPy geomTransf tag whose reference vector is never parallel to the element axis."""
+    length = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if length < 1e-9:
+        return 2
+    horiz = math.sqrt(dx * dx + dy * dy)
+    # Tag 1 uses v=(1,0,0) for vertical/near-vertical elements; tag 2 uses v=(0,0,1) otherwise.
+    return 1 if (horiz / length) < 0.05 else 2
 
 
 def critic_gate3_opensees_smoke(graph: StructuralGraph) -> tuple[bool, list[str], dict[str, Any]]:
@@ -347,9 +506,21 @@ def critic_gate3_opensees_smoke(graph: StructuralGraph) -> tuple[bool, list[str]
                 ops.fix(tag, 0, 1, 1, 0, 0, 0)
             return tag
 
+        active_ele_nodes: set[str] = set()
+        for m in graph.members:
+            active_ele_nodes.add(m.start_node)
+            active_ele_nodes.add(m.end_node)
+        for lnk in graph.links:
+            active_ele_nodes.add(lnk.node_a)
+            active_ele_nodes.add(lnk.node_b)
+        for sf in graph.surfaces:
+            if len(sf.node_ids) == 4 and sf.thickness_mm > 0:
+                active_ele_nodes.update(sf.node_ids)
+
         restrained_tags: set[int] = set()
         for n in graph.nodes:
-            t = _get_or_add_node(n.id, n.x_mm, n.y_mm, n.z_mm, n.restraint)
+            eff_restraint = n.restraint if n.id in active_ele_nodes else "fixed"
+            t = _get_or_add_node(n.id, n.x_mm, n.y_mm, n.z_mm, eff_restraint)
             if n.restraint != "free":
                 restrained_tags.add(t)
 
@@ -415,14 +586,18 @@ def critic_gate3_opensees_smoke(graph: StructuralGraph) -> tuple[bool, list[str]
                 torsion_dof = 4 if adx >= ady and adx >= adz else (5 if ady >= adx and ady >= adz else 6)
                 ops.equalDOF(nid_to_tag[m.start_node], rel_s, 1, 2, 3, torsion_dof)
                 ops.equalDOF(nid_to_tag[m.end_node], rel_e, 1, 2, 3)
-                transf_tag = 1 if (abs(dx) < 1.0 and abs(dy) < 1.0) else 2
+                if nid_to_tag[m.start_node] in restrained_tags:
+                    restrained_tags.add(rel_s)
+                if nid_to_tag[m.end_node] in restrained_tags:
+                    restrained_tags.add(rel_e)
+                transf_tag = _select_transf_tag(dx, dy, dz)
                 ops.element(
                     "elasticBeamColumn", ele_tag, rel_s, rel_e,
                     sec.area_mm2, sec.e_mpa, sec.g_mpa, sec.j_mm4, sec.iy_mm4, sec.iz_mm4, transf_tag
                 )
                 ele_tag += 1
             else:
-                transf_tag = 1 if (abs(dx) < 1.0 and abs(dy) < 1.0) else 2
+                transf_tag = _select_transf_tag(dx, dy, dz)
                 ops.element(
                     "elasticBeamColumn", ele_tag, nid_to_tag[m.start_node], nid_to_tag[m.end_node],
                     sec.area_mm2, sec.e_mpa, sec.g_mpa, sec.j_mm4, sec.iy_mm4, sec.iz_mm4, transf_tag
@@ -531,15 +706,20 @@ def critic_gate3_opensees_smoke(graph: StructuralGraph) -> tuple[bool, list[str]
                     ops.element("zeroLength", ele_tag, nid_to_tag[lnk.node_a], nid_to_tag[lnk.node_b], "-mat", *mats_l, "-dir", *dirs_l)
                     ele_tag += 1
             else:
+                link_transf = _select_transf_tag(
+                    nb.x_mm - na.x_mm, nb.y_mm - na.y_mm, nb.z_mm - na.z_mm
+                )
                 ops.element(
                     "elasticBeamColumn", ele_tag, nid_to_tag[lnk.node_a], nid_to_tag[lnk.node_b],
-                    1e4, 210000.0, 80769.0, 1e7, 1e7, 1e7, 2
+                    1e4, 210000.0, 80769.0, 1e7, 1e7, 1e7, link_transf
                 )
+                rotational_nodes.add(lnk.node_a)
+                rotational_nodes.add(lnk.node_b)
                 ele_tag += 1
 
         # Fix ONLY rotational DOFs (4,5,6) on pure-truss nodes that have zero rotational element stiffness
         for n in graph.nodes:
-            if n.restraint == "free" and n.id not in rotational_nodes and n.id in nid_to_tag:
+            if n.restraint == "free" and n.id in active_ele_nodes and n.id not in rotational_nodes and n.id in nid_to_tag:
                 ops.fix(nid_to_tag[n.id], 0, 0, 0, 1, 1, 1)
 
         # Apply G_k + Q_k loads + small lateral perturbation (N, N*mm)
@@ -612,6 +792,7 @@ def critic_gate3_opensees_smoke(graph: StructuralGraph) -> tuple[bool, list[str]
             )
             return False, errors, {"analyze_rc": analyze_rc, "sum_fz_applied_n": round(sum_fz_applied_n, 2)}
 
+        node_disps: list[tuple[float, str]] = []
         for n in graph.nodes:
             t = nid_to_tag[n.id]
             ux, uy, uz = float(ops.nodeDisp(t, 1)), float(ops.nodeDisp(t, 2)), float(ops.nodeDisp(t, 3))
@@ -619,13 +800,70 @@ def critic_gate3_opensees_smoke(graph: StructuralGraph) -> tuple[bool, list[str]
                 errors.append(f"Gate 3: Non-finite displacement at node '{n.id}' (singular/unstable DOF).")
                 return False, errors, {"analyze_rc": analyze_rc, "unstable_node": n.id}
             mag = math.sqrt(ux * ux + uy * uy + uz * uz)
+            node_disps.append((mag, n.id))
             if mag > max_disp_mm:
                 max_disp_mm = mag
                 max_disp_node = n.id
 
-        if max_disp_mm >= 5000.0:
+        xs_all = [n.x_mm for n in graph.nodes]
+        ys_all = [n.y_mm for n in graph.nodes]
+        zs_all = [n.z_mm for n in graph.nodes]
+        bbox_diag_mm = math.sqrt(
+            (max(xs_all) - min(xs_all)) ** 2 + (max(ys_all) - min(ys_all)) ** 2 + (max(zs_all) - min(zs_all)) ** 2
+        ) if xs_all else 0.0
+        disp_limit_mm = max(450.0, min(1500.0, 0.03 * bbox_diag_mm))
+        if max_disp_mm >= disp_limit_mm:
+            nd_bad = node_map.get(max_disp_node)
+            coord_str = (
+                f"[{nd_bad.x_mm:.0f}, {nd_bad.y_mm:.0f}, {nd_bad.z_mm:.0f}] mm"
+                if nd_bad else "unknown"
+            )
+            attached: list[str] = []
+            for m in graph.members:
+                if m.start_node == max_disp_node or m.end_node == max_disp_node:
+                    other_id = m.end_node if m.start_node == max_disp_node else m.start_node
+                    on = node_map.get(other_id)
+                    ocoord = f"[{on.x_mm:.0f},{on.y_mm:.0f},{on.z_mm:.0f}]" if on else ""
+                    attached.append(f"{m.id}({m.role},{m.release},to={other_id}{ocoord})")
+            for lnk in graph.links:
+                if lnk.node_a == max_disp_node or lnk.node_b == max_disp_node:
+                    other_id = lnk.node_b if lnk.node_a == max_disp_node else lnk.node_a
+                    attached.append(f"link:{lnk.id}({lnk.link_type},to={other_id})")
+            top_disp = ", ".join(
+                f"{nid}@[{round(node_map[nid].x_mm)},{round(node_map[nid].y_mm)},{round(node_map[nid].z_mm)}]={d:.0f}mm"
+                for d, nid in sorted(node_disps, reverse=True)[:4]
+                if nid in node_map and d >= disp_limit_mm * 0.5
+            )
+            disp_map = {nid: d for d, nid in node_disps}
+            corner_notes: list[str] = []
+            supported_or_linked = {s.node_id for s in graph.supports} | {l.node_a for l in graph.links} | {l.node_b for l in graph.links}
+            for s in graph.supports:
+                supported_or_linked.update(getattr(s, "target_refs", None) or [])
+            for sf in graph.surfaces:
+                bad_corners = [
+                    cid for cid in sf.node_ids
+                    if disp_map.get(cid, 0.0) >= disp_limit_mm * 0.5 and cid not in supported_or_linked
+                ]
+                if bad_corners:
+                    corner_notes.append(f"surface '{sf.id}' corners {bad_corners} deflect wildly with no direct support/bearing/link")
+            long_links = []
+            for lnk in graph.links:
+                na_l, nb_l = node_map.get(lnk.node_a), node_map.get(lnk.node_b)
+                if na_l and nb_l:
+                    ldist = math.dist((na_l.x_mm, na_l.y_mm, na_l.z_mm), (nb_l.x_mm, nb_l.y_mm, nb_l.z_mm))
+                    if ldist > 1500.0:
+                        long_links.append(f"{lnk.id}({lnk.node_a}<->{lnk.node_b}, {ldist:.0f}mm)")
+            extra_diag = ""
+            if top_disp:
+                extra_diag += f" Top displaced nodes: [{top_disp}]."
+            if corner_notes:
+                extra_diag += f" Unsupported plate corners: {'; '.join(corner_notes)} — add supports/stems/bearings under ALL corners!"
+            if long_links:
+                extra_diag += f" Over-stretched links (>1.5m): {long_links[:4]} — link each node to its closest adjacent node instead!"
             errors.append(
-                f"Gate 3: Excessive nodal displacement {max_disp_mm:.1f} mm >= 5000 mm at node '{max_disp_node}' (rigid-body drift / unbraced mechanism)."
+                f"Gate 3: Excessive nodal displacement {max_disp_mm:.1f} mm >= {disp_limit_mm:.0f} mm at node '{max_disp_node}' "
+                f"(coords={coord_str}; attached={attached[:6]}).{extra_diag} Check for an unsupported deck/beam corner, missing abutment/column "
+                f"support path, dead-end pinned/truss member, missing bracing, or unrestrained DOF."
             )
 
         ops.reactions()

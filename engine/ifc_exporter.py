@@ -63,29 +63,75 @@ def _concrete_spatial_container_type(requested: str | None, facility_entity: str
     return fallback if ok_fb else "IfcBuildingStorey"
 
 
+_IFC4X3_SCHEMA = None
+
+
+def _ifc4x3_decl(entity_name: str):
+    global _IFC4X3_SCHEMA
+    try:
+        import ifcopenshell
+        if _IFC4X3_SCHEMA is None:
+            _IFC4X3_SCHEMA = ifcopenshell.schema_by_name("IFC4X3_ADD2")
+        return _IFC4X3_SCHEMA.declaration_by_name(entity_name)
+    except Exception:
+        return None
+
+
+def _is_physical_ifc_element(entity_name: str) -> bool:
+    decl = _ifc4x3_decl(entity_name)
+    if decl is None:
+        return False
+    try:
+        attr_names = {a.name() for a in decl.all_attributes()}
+        if not {"GlobalId", "ObjectPlacement", "Representation"}.issubset(attr_names):
+            return False
+        cur = decl
+        while cur is not None:
+            if cur.name() == "IfcElement":
+                return True
+            cur = cur.supertype() if hasattr(cur, "supertype") else None
+        return False
+    except Exception:
+        return False
+
+
+def _has_predefined_type_attr(entity_name: str) -> bool:
+    decl = _ifc4x3_decl(entity_name)
+    if decl is None:
+        return False
+    try:
+        return any(a.name() == "PredefinedType" for a in decl.all_attributes())
+    except Exception:
+        return False
+
+
 def _validated_entity_and_type(
     requested_entity: str | None,
     requested_predef: str | None,
     default_entity: str,
     default_predef: str | None = None,
+    *,
+    require_element: bool = True,
 ) -> tuple[str, str | None]:
     ent = (requested_entity or "").strip()
     if not ent or ent == "IfcBuildingElement":
         ent = default_entity
     ok, _ = validate_ifc_entity(ent)
-    if not ok:
+    if not ok or (require_element and not _is_physical_ifc_element(ent)):
         ent = default_entity
         ok_def, _ = validate_ifc_entity(ent)
-        if not ok_def:
+        if not ok_def or (require_element and not _is_physical_ifc_element(ent)):
             ent = "IfcMember"
     predef = (requested_predef or default_predef or "").strip().upper() or None
-    if predef:
+    if predef and _has_predefined_type_attr(ent):
         ok_p, _ = validate_ifc_entity(ent, predef)
         if not ok_p:
             if default_predef and validate_ifc_entity(ent, default_predef.upper())[0]:
                 predef = default_predef.upper()
             else:
                 predef = None
+    else:
+        predef = None
     return ent, predef
 
 
@@ -206,7 +252,7 @@ def export_graph_to_ifc4x3(
             req_fac = "IfcBridge"
         elif "footpath" in topo_l or "road" in topo_l:
             req_fac = "IfcRoad"
-    facility_entity, _ = _validated_entity_and_type(req_fac, None, "IfcBuilding", None)
+    facility_entity, _ = _validated_entity_and_type(req_fac, None, "IfcBuilding", None, require_element=False)
     if facility_entity not in {"IfcBuilding", "IfcBridge", "IfcRoad", "IfcFacility"}:
         facility_entity = "IfcBuilding"
 

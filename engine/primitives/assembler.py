@@ -143,8 +143,14 @@ class RepeatLinearOp(BaseModel):
     max_spacing_mm: float | None = None
     include_ends: bool = True
     # Mode A: repeated 1D segment
-    start_ref: str | list[float] | None = None
-    end_ref: str | list[float] | None = None
+    start_ref: str | list[float] | None = Field(
+        default=None,
+        description="Start of ONE template member (e.g. bottom of one vertical picket, NOT the array span)",
+    )
+    end_ref: str | list[float] | None = Field(
+        default=None,
+        description="End of ONE template member (e.g. top of one vertical picket, perpendicular to total_vec_mm)",
+    )
     group: str = "REP"
     section_ref: str | dict[str, Any] = "SHS 30x30x1.5"
     material_id: str | None = None
@@ -387,15 +393,17 @@ def get_compact_assembly_schema_prompt() -> str:
     def _fmt_field(name: str, prop_schema: dict[str, Any], is_req: bool) -> str:
         lits = _extract_literals(prop_schema)
         req_tag = "*" if is_req else ""
+        desc = str(prop_schema.get("description") or "").strip()
+        desc_note = f" [{desc}]" if desc else ""
         if lits:
-            return f"{name}{req_tag}: {' | '.join(lits)}"
+            return f"{name}{req_tag}: {' | '.join(lits)}{desc_note}"
         vec_shape, vec_ex = _extract_vector_info(prop_schema)
         if vec_shape:
             ex_note = f", e.g. {vec_ex}" if vec_ex else ""
-            return f"{name}{req_tag}: {vec_shape} (3 floats{ex_note})"
+            return f"{name}{req_tag}: {vec_shape} (3 floats{ex_note}){desc_note}"
         if "default" in prop_schema and prop_schema["default"] is not None:
-            return f"{name}{req_tag}={prop_schema['default']!r}"
-        return f"{name}{req_tag}"
+            return f"{name}{req_tag}={prop_schema['default']!r}{desc_note}"
+        return f"{name}{req_tag}{desc_note}"
 
     lines: list[str] = [
         "ASSEMBLYPLAN SCHEMA (single source of truth from Pydantic; * = required):",
@@ -629,12 +637,15 @@ class _AssemblyBuilder:
 
         uc = (uniclass_code or "").strip()
         if uc:
+            resolved = resolve_codes_for_component(description=description, role=role, material=material)
             if not validate_uniclass_code(uc):
-                self.validation_errors.append(f"{context_label}: Invalid Uniclass 2015 code '{uc}'.")
+                sugg = [c for c in (resolved.get("uniclass_ss"), resolved.get("uniclass_pr"), resolved.get("uniclass_ef")) if c]
+                self.validation_errors.append(
+                    f"{context_label}: Invalid Uniclass 2015 code '{uc}'. Valid examples for '{role}': {sugg}."
+                )
             ef = uc if uc.startswith("EF_") else ""
             ss = uc if uc.startswith("Ss_") else ""
             pr = uc if uc.startswith("Pr_") else ""
-            resolved = resolve_codes_for_component(description=description, role=role, material=material)
             ef = ef or resolved["uniclass_ef"]
             ss = ss or resolved["uniclass_ss"]
             pr = pr or resolved["uniclass_pr"]
@@ -1089,6 +1100,22 @@ class _AssemblyBuilder:
             except KeyError as exc:
                 self.validation_errors.append(f"repeat_linear({op.id_prefix}): {exc}")
                 return
+            mem_vec = (p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2])
+            mem_len = math.sqrt(mem_vec[0] ** 2 + mem_vec[1] ** 2 + mem_vec[2] ** 2)
+            step_len = math.sqrt(step[0] ** 2 + step[1] ** 2 + step[2] ** 2)
+            if len(indices) > 1 and mem_len > 1.0 and step_len > 1.0:
+                cx = mem_vec[1] * step[2] - mem_vec[2] * step[1]
+                cy = mem_vec[2] * step[0] - mem_vec[0] * step[2]
+                cz = mem_vec[0] * step[1] - mem_vec[1] * step[0]
+                sin_angle = math.sqrt(cx * cx + cy * cy + cz * cz) / (mem_len * step_len)
+                if sin_angle < 0.05 and step_len < 0.9 * mem_len:
+                    self.validation_errors.append(
+                        f"repeat_linear({op.id_prefix}): template member start_ref->end_ref (length {mem_len:.0f} mm) "
+                        f"is parallel to repeat step ({step_len:.0f} mm < {mem_len:.0f} mm), creating overlapping collinear "
+                        f"members and dead-end tips. Set start_ref->end_ref to ONE template member perpendicular to the array "
+                        f"(e.g. bottom rail to top rail for vertical pickets)."
+                    )
+                    return
             for k in indices:
                 dx, dy, dz = k * step[0], k * step[1], k * step[2]
                 n1 = f"{op.id_prefix}_S_{k}"
@@ -1454,31 +1481,73 @@ class _AssemblyBuilder:
             restraint = "fixed"
 
         surf_lookup = {s.id: s for s in self.surfaces}
+        member_lookup = {m.id: m for m in self.members}
         for idx, tref in enumerate(refs, start=1):
             tref_s = self._maybe_suffix_ref(str(tref).strip(), id_suffix)
-            if tref_s in surf_lookup and stype == "winkler_bed":
+            if tref_s in surf_lookup:
                 surf = surf_lookup[tref_s]
-                if op.subgrade_ks_kn_m3 > 0:
+                if stype == "winkler_bed" and op.subgrade_ks_kn_m3 > 0:
                     surf.subgrade_ks_kn_m3 = float(op.subgrade_ks_kn_m3)
-                if surf.node_ids:
-                    anchor_nid = surf.node_ids[0]
-                    if anchor_nid in self.nodes and self.nodes[anchor_nid].restraint == "free":
-                        self.nodes[anchor_nid].restraint = "pinned"
+                valid_snids = [nid for nid in surf.node_ids if nid in self.nodes]
+                if valid_snids:
+                    for snid in valid_snids:
+                        if _RESTRAINT_RANK.get(restraint, 0) > _RESTRAINT_RANK.get(self.nodes[snid].restraint, 0):
+                            self.nodes[snid].restraint = restraint  # type: ignore[assignment]
+                    anchor_nid = valid_snids[0]
                     self.supports.append(
                         StructuralSupport(
                             id=f"{op.id or self.next_id('SUP')}_{idx}" if len(refs) > 1 else (op.id or self.next_id("SUP")),
                             node_id=anchor_nid,
-                            foundation_type="winkler_bed",
+                            foundation_type=stype,
                             width_mm=w_mm,
                             length_mm=l_mm,
                             depth_mm=d_mm,
                             q_allow_kpa=float(op.allowable_bearing_kpa),
-                            subgrade_ks_kn_m3=float(op.subgrade_ks_kn_m3 or 20000.0),
-                            target_refs=[tref_s],
+                            subgrade_ks_kn_m3=float(op.subgrade_ks_kn_m3 or (20000.0 if stype == "winkler_bed" else 0.0)),
+                            target_refs=list(valid_snids),
                             embedment_mm=float(op.embedment_mm),
+                            pile_count=int(op.pile_count),
+                            pile_diameter_mm=float(op.pile_diameter_mm),
+                            pile_length_mm=float(op.pile_length_mm),
                             uplift_capacity_kn=float(op.uplift_capacity_kn),
                             sliding_friction_mu=float(op.sliding_friction_mu),
-                            tier1_fem_type="fem_zerolength_link",
+                            tier1_fem_type="fem_zerolength_link" if stype == "winkler_bed" else "fem_node_0d",
+                            uniclass_code=uc_main,
+                            uniclass_ef=uc_ef,
+                            uniclass_ss=uc_ss,
+                            uniclass_pr=uc_pr,
+                            ifc_entity=ent,
+                            ifc_predefined_type=op.ifc_predefined_type,
+                        )
+                    )
+                continue
+
+            if tref_s in member_lookup:
+                mem = member_lookup[tref_s]
+                for m_idx, mnid in enumerate((mem.start_node, mem.end_node), start=1):
+                    if mnid not in self.nodes:
+                        continue
+                    nd = self.nodes[mnid]
+                    if _RESTRAINT_RANK.get(restraint, 0) > _RESTRAINT_RANK.get(nd.restraint, 0):
+                        nd.restraint = restraint  # type: ignore[assignment]
+                    self.supports.append(
+                        StructuralSupport(
+                            id=f"{op.id or self.next_id('SUP')}_{idx}_{m_idx}",
+                            node_id=mnid,
+                            foundation_type=stype,
+                            width_mm=w_mm,
+                            length_mm=l_mm,
+                            depth_mm=d_mm,
+                            q_allow_kpa=float(op.allowable_bearing_kpa),
+                            subgrade_ks_kn_m3=float(op.subgrade_ks_kn_m3),
+                            target_refs=[mnid],
+                            embedment_mm=float(op.embedment_mm),
+                            pile_count=int(op.pile_count),
+                            pile_diameter_mm=float(op.pile_diameter_mm),
+                            pile_length_mm=float(op.pile_length_mm),
+                            uplift_capacity_kn=float(op.uplift_capacity_kn),
+                            sliding_friction_mu=float(op.sliding_friction_mu),
+                            tier1_fem_type="fem_zerolength_link" if stype == "winkler_bed" else "fem_node_0d",
                             uniclass_code=uc_main,
                             uniclass_ef=uc_ef,
                             uniclass_ss=uc_ss,

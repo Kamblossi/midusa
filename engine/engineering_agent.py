@@ -1013,7 +1013,7 @@ def build_fidelity_contract(
         if s_num and s_num >= 1:
             storeys = int(s_num)
     if storeys is None:
-        m_st = re.search(r"(\d+)\s*\+?\s*(?:storey|storeys|story|stories|floor|floors)", low)
+        m_st = re.search(r"(\d+)\s*\+?[\s-]*(?:storey|storeys|story|stories|floor|floors)", low)
         if m_st:
             storeys = int(m_st.group(1))
 
@@ -1051,9 +1051,22 @@ def build_fidelity_contract(
     if width_val and width_val >= 1000:
         plan_y_range = [round(width_val * 0.85, 1), round(width_val * 2.0, 1)]
 
-    # 3. Materials
+    # 3. Materials (ignore foundation-only parentheticals when checking superstructure grades, and avoid requiring both sides of "S355/S275")
+    super_mat_text = re.sub(
+        r"(?:concrete\s+(?:pad|plinth|ballast|pedestal|footing|foundation|pier)|(?:pad|strip|pedestal|plinth|footing)s?)[^.;\n]*",
+        " ",
+        combined,
+        flags=re.IGNORECASE,
+    )
+    # Collapse slash alternatives like "S355/S275" to the primary grade "S355"
+    super_mat_text = re.sub(
+        r"\b(S\d{3}|C\d{2}/\d{2})\s*/\s*(?:S\d{3}|C\d{2}/\d{2})\b",
+        r"\1",
+        super_mat_text,
+        flags=re.IGNORECASE,
+    )
     req_mats: list[str] = []
-    for token in re.findall(r"\b(C\d{2}/\d{2}|B500[A-C]|S235|S275|S355|S460|C16|C24|GL24h|6082-T6|6061-T6)\b", combined, re.IGNORECASE):
+    for token in re.findall(r"\b(C\d{2}/\d{2}|B500[A-C]|S235|S275|S355|S460|C16|C24|GL24h|6082-T6|6061-T6)\b", super_mat_text, re.IGNORECASE):
         up = token.upper()
         if up.startswith("B500"):
             continue
@@ -1065,33 +1078,48 @@ def build_fidelity_contract(
             " ",
             low,
         )
-        if "concrete" in super_text or "rc " in super_text or "fc_mpa" in param_map:
+        has_steel = (
+            "steel" in super_text
+            or "fy_mpa" in param_map
+            or "fy_plate_mpa" in param_map
+            or any(w in low for w in ("gazebo", "canopy", "gate", "container"))
+        )
+        has_concrete = (
+            "concrete" in super_text
+            or "rc " in super_text
+            or ("fc_mpa" in param_map and not has_steel)
+        )
+        if has_concrete:
             req_mats.append("concrete")
-        elif "steel" in low or "fy_mpa" in param_map or "fy_plate_mpa" in param_map or any(w in low for w in ("gazebo", "canopy", "gate", "container")):
+        if has_steel:
             req_mats.append("steel")
-        elif "timber" in low or "glulam" in low:
-            req_mats.append("timber")
-        elif "aluminium" in low or "aluminum" in low:
-            req_mats.append("aluminium")
+        if not req_mats:
+            if "timber" in low or "glulam" in low:
+                req_mats.append("timber")
+            elif "aluminium" in low or "aluminum" in low:
+                req_mats.append("aluminium")
 
-    # 4. Foundation type
-    req_fnd: str | None = None
+    # 4. Foundation type (explicit user answer takes precedence over brief alternatives)
+    def _infer_fnd(txt: str) -> str | None:
+        t = (txt or "").lower()
+        if "pile" in t:
+            return "pile_group"
+        if "ballast" in t:
+            return "ballast_block"
+        if "winkler" in t:
+            return "winkler_bed"
+        if "raft" in t:
+            return "raft_foundation"
+        if "pad" in t or "pedestal" in t:
+            return "pad_footing"
+        if "strip" in t:
+            return "strip_footing"
+        if "anchor_peg" in t or "ground peg" in t:
+            return "anchor_peg"
+        return None
+
     fnd_raw = str(param_map.get("foundation_type") or "").lower()
-    fnd_hay = f"{fnd_raw} {low}"
-    if "pile" in fnd_hay:
-        req_fnd = "pile_group"
-    elif "ballast" in fnd_hay:
-        req_fnd = "ballast_block"
-    elif "winkler" in fnd_hay:
-        req_fnd = "winkler_bed"
-    elif "raft" in fnd_hay:
-        req_fnd = "raft_foundation"
-    elif "strip" in fnd_hay:
-        req_fnd = "strip_footing"
-    elif "anchor_peg" in fnd_hay or "ground peg" in fnd_hay:
-        req_fnd = "anchor_peg"
-    elif "pad" in fnd_hay:
-        req_fnd = "pad_footing"
+    req_fnd: str | None = _infer_fnd(fnd_raw) or _infer_fnd(low)
 
     # 5. Required link types
     req_links: list[str] = []

@@ -210,6 +210,15 @@ def _build_response_format(
     return {"type": "json_object"}
 
 
+def get_configured_enable_thinking() -> bool | None:
+    raw = os.environ.get("MIDUSA_LLM_ENABLE_THINKING", "").strip().lower()
+    if raw in {"0", "false", "no", "off", "disabled"}:
+        return False
+    if raw in {"1", "true", "yes", "on", "enabled"}:
+        return True
+    return None
+
+
 def call_llm_json(
     system_prompt: str,
     user_prompt: str,
@@ -223,6 +232,7 @@ def call_llm_json(
     retry_delay_s: float = 1.5,
     json_mode: bool = False,
     json_schema: dict[str, Any] | None = None,
+    enable_thinking: bool | None = None,
     http_post: Callable[[str, dict[str, str], dict[str, Any], float | None], Any] | None = None,
 ) -> dict[str, Any]:
     """Invoke a BYOK LLM provider expecting a JSON object response.
@@ -328,8 +338,18 @@ def call_llm_json(
             }
             if response_format is not None:
                 payload["response_format"] = response_format
+            resolved_thinking = (
+                enable_thinking if enable_thinking is not None else get_configured_enable_thinking()
+            )
+            if resolved_thinking is not None:
+                payload["enable_thinking"] = bool(resolved_thinking)
             resp = _post_with_retry(url, headers, payload)
             status = int(getattr(resp, "status_code", 0) or 0)
+            if status in (400, 422) and "enable_thinking" in payload:
+                # Providers outside DashScope may reject enable_thinking
+                payload = {k: v for k, v in payload.items() if k != "enable_thinking"}
+                resp = _post_with_retry(url, headers, payload)
+                status = int(getattr(resp, "status_code", 0) or 0)
             if status in (400, 422) and isinstance(payload.get("response_format"), dict):
                 if payload["response_format"].get("type") == "json_schema":
                     payload_json_obj = {**payload, "response_format": {"type": "json_object"}}
@@ -361,6 +381,21 @@ def call_llm_json(
         if parsed is None:
             choice = (body.get("choices") or [{}])[0]
             finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+            if finish_reason == "length":
+                return {
+                    "ok": False,
+                    "mode": "deterministic_fallback",
+                    "error_kind": "truncation",
+                    "provider": prov,
+                    "model": resolved_model,
+                    "data": None,
+                    "raw_excerpt": raw_text[-400:] if raw_text else "",
+                    "endpoint_url": url,
+                    "error": (
+                        f"LLM output was truncated due to max_tokens limit "
+                        f"(finish_reason=length; max_tokens={max_tokens}); response was incomplete JSON."
+                    ),
+                }
             detail = (
                 f" (finish_reason={finish_reason}; max_tokens={max_tokens})"
                 if finish_reason

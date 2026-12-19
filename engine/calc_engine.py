@@ -865,19 +865,36 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
             rotational_nodes.add(m.start_node)
             rotational_nodes.add(m.end_node)
     for lnk in links:
-        if lnk.krx_knm_rad > 0 or lnk.kry_knm_rad > 0 or lnk.krz_knm_rad > 0:
+        na_l = node_lookup.get(lnk.node_a)
+        nb_l = node_lookup.get(lnk.node_b)
+        l_dist = math.dist((na_l.x_mm, na_l.y_mm, na_l.z_mm), (nb_l.x_mm, nb_l.y_mm, nb_l.z_mm)) if (na_l and nb_l) else 0.0
+        if lnk.krx_knm_rad > 0 or lnk.kry_knm_rad > 0 or lnk.krz_knm_rad > 0 or l_dist > 5.0:
             rotational_nodes.add(lnk.node_a)
             rotational_nodes.add(lnk.node_b)
+    for surf in graph.surfaces:
+        if len(surf.node_ids) == 4 and surf.thickness_mm > 0:
+            rotational_nodes.update(surf.node_ids)
 
     def _build_and_solve(factors: dict[str, float], *, force_planar_fix: bool = False) -> tuple[int, dict[str, int], dict[str, int], dict[str, float], bool]:
         ops.wipe()
         ops.model("basic", "-ndm", 3, "-ndf", 6)
 
+        active_ele_nodes: set[str] = set()
+        for m in graph.members:
+            active_ele_nodes.add(m.start_node)
+            active_ele_nodes.add(m.end_node)
+        for lnk in links:
+            active_ele_nodes.add(lnk.node_a)
+            active_ele_nodes.add(lnk.node_b)
+        for sf in graph.surfaces:
+            if len(sf.node_ids) == 4 and sf.thickness_mm > 0:
+                active_ele_nodes.update(sf.node_ids)
+
         free_dofs = 0
         for n in graph.nodes:
             tag = node_tag_map[n.id]
             ops.node(tag, float(n.x_mm), float(n.y_mm), float(n.z_mm))
-            if n.restraint == "fixed":
+            if n.restraint == "fixed" or n.id not in active_ele_nodes:
                 ops.fix(tag, 1, 1, 1, 1, 1, 1)
             elif n.restraint == "pinned":
                 if force_planar_fix:
@@ -916,8 +933,9 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
         for m in graph.members:
             n1 = node_lookup[m.start_node]
             n2 = node_lookup[m.end_node]
-            dx = abs(n2.x_mm - n1.x_mm)
-            dy = abs(n2.y_mm - n1.y_mm)
+            mdx = n2.x_mm - n1.x_mm
+            mdy = n2.y_mm - n1.y_mm
+            mdz = n2.z_mm - n1.z_mm
             p = member_props[m.id]
             rel = resolve_end_release(getattr(m, "end_release", None) or m.release)
             use_truss = (not force_planar_fix) and rel.preset in {"axial_only", "tension_only", "compression_only"}
@@ -926,7 +944,9 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
                 ops.element("truss", ele_tag, node_tag_map[m.start_node], node_tag_map[m.end_node], float(p["A_mm2"]), mat_tag)
                 mat_tag += 1
             else:
-                transf_tag = 1 if (dx < 1.0 and dy < 1.0) else 2
+                mlen = math.sqrt(mdx * mdx + mdy * mdy + mdz * mdz)
+                mhoriz = math.sqrt(mdx * mdx + mdy * mdy)
+                transf_tag = 1 if (mlen > 1e-9 and (mhoriz / mlen) < 0.05) else 2
                 iy_val = float(p["Iy_gross_mm4"] if force_planar_fix else p["Iy_mm4"])
                 iz_val = float(p["Iz_gross_mm4"] if force_planar_fix else p["Iz_mm4"])
                 ops.element(
@@ -978,9 +998,71 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
                         mat_tag += 1
                 ops.element("zeroLength", ele_tag, node_tag_map[lnk.node_a], node_tag_map[lnk.node_b], "-mat", *mats_l, "-dir", *dirs_l)
             else:
-                ops.element("elasticBeamColumn", ele_tag, node_tag_map[lnk.node_a], node_tag_map[lnk.node_b], 1e4, 210000.0, 80769.0, 1e7, 1e7, 1e7, 2)
+                ldx = nb.x_mm - na.x_mm
+                ldy = nb.y_mm - na.y_mm
+                ldz = nb.z_mm - na.z_mm
+                llen = math.sqrt(ldx * ldx + ldy * ldy + ldz * ldz)
+                lhoriz = math.sqrt(ldx * ldx + ldy * ldy)
+                ltransf = 1 if (llen > 1e-9 and (lhoriz / llen) < 0.05) else 2
+                ops.element("elasticBeamColumn", ele_tag, node_tag_map[lnk.node_a], node_tag_map[lnk.node_b], 1e4, 210000.0, 80769.0, 1e7, 1e7, 1e7, ltransf)
             link_ele_tags[lnk.id] = ele_tag
             ele_tag += 1
+
+        # Mesh planar 4-node surfaces into ShellMITC4 + Winkler spring elements so
+        # surface-only nodes (e.g. roof terraces, shear walls, slabs) stay stiffened.
+        shell_node_tag_map: dict[str, int] = dict(node_tag_map)
+        next_extra_node_tag = max(shell_node_tag_map.values(), default=0) + 10000
+        shell_ele_tag = max(list(member_ele_tags.values()) + list(link_ele_tags.values()) + [50000]) + 100
+        shell_sec_tag = 60000
+        shell_mat_tag = 70000
+        for surf in graph.surfaces:
+            if len(surf.node_ids) != 4 or surf.thickness_mm <= 0:
+                continue
+            corner_dicts = []
+            for nid in surf.node_ids:
+                nd = node_lookup.get(nid)
+                if nd is not None:
+                    corner_dicts.append({"id": nd.id, "x_mm": nd.x_mm, "y_mm": nd.y_mm, "z_mm": nd.z_mm})
+            if len(corner_dicts) != 4:
+                continue
+            bundle = mesh_surface_to_quads(
+                surface_id=surf.id,
+                corner_nodes=corner_dicts,
+                thickness_mm=surf.thickness_mm,
+                material=surf.material,
+                nx=getattr(surf, "mesh_nx", None) or 4,
+                ny=getattr(surf, "mesh_ny", None) or 4,
+                pressure_kpa=0.0,
+                subgrade_ks_kn_m3=float(getattr(surf, "subgrade_ks_kn_m3", 0.0) or 0.0),
+                start_ele_tag=shell_ele_tag,
+                openings=getattr(surf, "openings", None) or [],
+            )
+            for en in bundle.extra_nodes:
+                eid = en["id"]
+                if eid not in shell_node_tag_map:
+                    t = next_extra_node_tag
+                    next_extra_node_tag += 1
+                    shell_node_tag_map[eid] = t
+                    ops.node(t, float(en["x_mm"]), float(en["y_mm"]), float(en["z_mm"]))
+                    if en.get("restraint") == "fixed":
+                        ops.fix(t, 1, 1, 1, 1, 1, 1)
+                    else:
+                        free_dofs += 6
+            mat_p = resolve_material_props(surf.material)
+            e_shell = float(getattr(surf, "e_iso_equiv_mpa", None) or mat_p["e_mpa"])
+            ops.section("ElasticMembranePlateSection", shell_sec_tag, e_shell, float(mat_p["nu"]), float(surf.thickness_mm), 2.5e-9)
+            for q in bundle.shell_elements:
+                q_tags = [shell_node_tag_map[nid] for nid in q.node_ids]
+                ops.element("ShellMITC4", q.tag, *q_tags, shell_sec_tag)
+            shell_sec_tag += 1
+            for sp in bundle.winkler_springs:
+                top_t = shell_node_tag_map.get(sp.top_node_id)
+                gnd_t = shell_node_tag_map.get(sp.ground_node_id)
+                if top_t is not None and gnd_t is not None:
+                    ops.uniaxialMaterial("Elastic", shell_mat_tag, max(1.0, float(sp.kz_n_mm)))
+                    ops.element("zeroLength", sp.tag, top_t, gnd_t, "-mat", shell_mat_tag, "-dir", 3)
+                    shell_mat_tag += 1
+            shell_ele_tag += len(bundle.shell_elements) + len(bundle.winkler_springs) + 10
 
         ops.timeSeries("Linear", 1)
         ops.pattern("Plain", 1, 1)
@@ -1055,10 +1137,10 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
         rc = int(ops.analyze(1))
         if rc == 0:
             ops.reactions()
-        return rc, member_ele_tags, link_ele_tags, member_extra_moment, True
+        return rc, member_ele_tags, link_ele_tags, member_extra_moment, (rc == 0)
 
     for cname, factors in combos.items():
-        if not graph.members and not links:
+        if not graph.members and not links and not graph.surfaces:
             combo_results[cname] = {"max_disp_mm": 0.0}
             continue
         analyze_rc, member_ele_tags, link_ele_tags, member_extra_moment, has_results = _build_and_solve(factors, force_planar_fix=False)
@@ -1681,6 +1763,8 @@ def _evaluate_graph_checks(
         "unit": "mm",
     })
     steps.append(st_sls)
+    if st_sls["status"] == "FAIL":
+        failing_targets.append("sls:drift")
     return steps, failing_targets
 
 
@@ -1738,7 +1822,7 @@ def run_graph_analysis_and_checks(
     steps, failing = _evaluate_graph_checks(g_model, solved)
 
     if auto_repair and failing:
-        for _ in range(4):
+        for _ in range(6):
             if not failing:
                 break
             for target in list(dict.fromkeys(failing)):
@@ -1799,6 +1883,24 @@ def run_graph_analysis_and_checks(
                             s.depth_mm += 150.0
                             s.uplift_capacity_kn = round(max(10.0, float(s.uplift_capacity_kn or 15.0)) * 1.4, 1)
                     repair_actions.append("Increased ballast mass / anchor uplift capacity for EN 1990 EQU stability")
+                elif target == "sls:drift":
+                    for m in g_model.members:
+                        if m.role in {"beam", "girder", "rafter", "column", "chord"}:
+                            if getattr(m, "section_ref", None):
+                                nxt_ref = next_larger_section(m.section_ref, axis="bending")
+                                if nxt_ref != m.section_ref:
+                                    sec_p = resolve_section(nxt_ref, material=m.material)
+                                    m.section_ref = sec_p.name
+                                    m.width_mm = sec_p.width_mm
+                                    m.depth_mm = sec_p.depth_mm
+                                    m.wall_thick_mm = sec_p.wall_thick_mm
+                                else:
+                                    m.depth_mm = round(m.depth_mm * 1.2, 0)
+                            else:
+                                m.depth_mm = round(m.depth_mm * 1.2, 0)
+                    for sf in g_model.surfaces:
+                        sf.thickness_mm = float(math.ceil((sf.thickness_mm * 1.15) / 10.0) * 10.0)
+                    repair_actions.append("Increased primary frame/deck stiffness for EN 1990 SLS drift compliance")
                 elif target.startswith("supports"):
                     for s in g_model.supports:
                         if s.foundation_type not in {"pile_group", "ballast_block", "anchor_peg"}:

@@ -1234,26 +1234,41 @@
 
     function humanizeParamKey(rawKey) {
       const k = rawKey === "menber_mark" ? "member_mark" : rawKey;
-      let unit = "val";
+      let unit = "";
       let base = k;
       if (k.endsWith("_kn_m3")) { unit = "kN/m³"; base = k.slice(0, -6); }
+      else if (k.endsWith("_kg_m3")) { unit = "kg/m³"; base = k.slice(0, -6); }
+      else if (k.endsWith("_kn_m")) { unit = "kN/m"; base = k.slice(0, -5); }
+      else if (k.endsWith("_knm")) { unit = "kN·m"; base = k.slice(0, -4); }
+      else if (k.endsWith("_m_s")) { unit = "m/s"; base = k.slice(0, -4); }
       else if (k.endsWith("_mm")) { unit = "mm"; base = k.slice(0, -3); }
       else if (k.endsWith("_mpa")) { unit = "MPa"; base = k.slice(0, -4); }
       else if (k.endsWith("_kpa")) { unit = "kPa"; base = k.slice(0, -4); }
       else if (k.endsWith("_kn")) { unit = "kN"; base = k.slice(0, -3); }
+      else if (k.endsWith("_m3")) { unit = "m³"; base = k.slice(0, -3); }
+      else if (k.endsWith("_m2")) { unit = "m²"; base = k.slice(0, -3); }
+      else if (k.endsWith("_kg")) { unit = "kg"; base = k.slice(0, -3); }
       else if (k.endsWith("_deg")) { unit = "deg"; base = k.slice(0, -4); }
       else if (k.endsWith("_ratio")) { unit = "ratio"; base = k.slice(0, -6); }
       else if (k.includes("count")) { unit = "count"; }
-      const words = base.split("_").map((w) => {
+      const rawTokens = base.split("_").filter(Boolean);
+      const lowerTokens = rawTokens.map((t) => t.toLowerCase());
+      const words = rawTokens.map((w, idx) => {
+        const wl = w.toLowerCase();
+        const prev = idx > 0 ? lowerTokens[idx - 1] : "";
+        if (wl === "fc") return prev === "concrete" ? "(fck)" : "Concrete (fck)";
+        if (wl === "fy") return ["steel", "rebar", "plate"].includes(prev) ? "(fyk)" : "Steel (fyk)";
+        if (wl === "vb0") return "Basic Wind Speed (vb,0)";
         const rep = {
           thick: "Thickness", proj: "Projection", spc: "Spacing", dia: "Diameter",
           conf: "Confinement", col: "Column", bot: "Bottom", vert: "Vertical",
           dist: "Distribution", clr: "Clear", len: "Length", min: "Minimum",
-          max: "Maximum", fc: "Concrete (fck)", fy: "Steel (fyk)",
-        }[w.toLowerCase()];
+          max: "Maximum",
+        }[wl];
         return rep || (w.charAt(0).toUpperCase() + w.slice(1));
       });
-      return { label: words.join(" "), unit, tip: `SI metric parameter (${unit}) for ${words.join(" ").toLowerCase()} per KS EN 1992-1-1 / Kenya Building Code 2024.` };
+      const unitNote = unit ? ` (${unit})` : "";
+      return { label: words.join(" "), unit, tip: `SI metric parameter${unitNote} for ${words.join(" ").toLowerCase()} per Eurocodes / Kenya Building Code 2024.` };
     }
 
     function getParamMeta(rawKey) {
@@ -1267,7 +1282,7 @@
       tooltipEl.innerHTML = `
         <div class="param-tooltip-head">
           <span>${meta.label}</span>
-          <span class="unit-pill" style="background:#27272a; color:#f4f4f5; border-color:#3f3f46;">${meta.unit}</span>
+          ${meta.unit ? `<span class="unit-pill" style="background:#27272a; color:#f4f4f5; border-color:#3f3f46;">${meta.unit}</span>` : ""}
         </div>
         <div class="param-tooltip-key">Key: ${rawKey}</div>
         <div>${meta.tip}</div>
@@ -1299,7 +1314,7 @@
       row.innerHTML = `
         <span class="param-label-text">${meta.label}</span>
         <span class="param-label-meta">
-          <span class="unit-pill">${meta.unit}</span>
+          ${meta.unit ? `<span class="unit-pill">${meta.unit}</span>` : ""}
           <i class="info-icon" aria-label="Parameter info">&#9432;</i>
         </span>
       `;
