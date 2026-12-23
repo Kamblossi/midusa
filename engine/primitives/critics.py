@@ -100,6 +100,20 @@ def critic_gate1_topology_ports(graph: StructuralGraph) -> tuple[bool, list[str]
             if not ok_i:
                 errors.append(f"Gate 1: Support '{sup.id}' invalid IFC entity: {msg_i}")
 
+    # Load target checks (catch dangling surface/member/node targets silently dropped by solvers)
+    surf_id_set = {s.id for s in graph.surfaces}
+    member_id_set = {m.id for m in graph.members}
+    for ld in graph.loads:
+        if ld.target_type == "node" and ld.target_id not in node_map:
+            errors.append(f"Gate 1: Load '{ld.id}' targets missing node '{ld.target_id}'.")
+        elif ld.target_type == "member" and ld.target_id not in member_id_set:
+            errors.append(f"Gate 1: Load '{ld.id}' targets missing member '{ld.target_id}'.")
+        elif ld.target_type == "surface" and ld.target_id not in surf_id_set:
+            errors.append(
+                f"Gate 1: Load '{ld.id}' targets surface '{ld.target_id}', which is not in surfaces {sorted(surf_id_set)}. "
+                f"If targeting a member or node, set target_type='member' or 'node' with udl_member_kn_m / point_force_kn."
+            )
+
     # BFS/DFS connected-component check from supported nodes
     adj: dict[str, set[str]] = {nid: set() for nid in node_map}
     active_nodes: set[str] = set()
@@ -124,6 +138,55 @@ def critic_gate1_topology_ports(graph: StructuralGraph) -> tuple[bool, list[str]
             adj[nxt].add(nid)
 
     surf_node_map = {s.id: [nid for nid in s.node_ids if nid in node_map] for s in graph.surfaces}
+    # Validate surface opening bounds against host panel dimensions
+    for s in graph.surfaces:
+        ops = getattr(s, "openings", None) or []
+        if not ops or len(s.node_ids) < 3:
+            continue
+        pts = [node_map[nid] for nid in s.node_ids if nid in node_map]
+        if len(pts) < 3:
+            continue
+        p0, p1, p_last = pts[0], pts[1], pts[-1]
+        ux, uy, uz = p1.x_mm - p0.x_mm, p1.y_mm - p0.y_mm, p1.z_mm - p0.z_mm
+        vx, vy, vz = p_last.x_mm - p0.x_mm, p_last.y_mm - p0.y_mm, p_last.z_mm - p0.z_mm
+        lu_mm = math.sqrt(ux * ux + uy * uy + uz * uz)
+        if lu_mm < 1e-3:
+            continue
+        ud = (ux / lu_mm, uy / lu_mm, uz / lu_mm)
+        v_par = vx * ud[0] + vy * ud[1] + vz * ud[2]
+        ox, oy, oz = vx - v_par * ud[0], vy - v_par * ud[1], vz - v_par * ud[2]
+        lv_mm = math.sqrt(ox * ox + oy * oy + oz * oz)
+        for op in ops:
+            if isinstance(op, dict):
+                op_id = op.get("id", "opening")
+                u0 = float(op.get("u_mm", 0.0) or 0.0)
+                v0 = float(op.get("v_mm", 0.0) or 0.0)
+                ow = float(op.get("width_mm", 0.0) or 0.0)
+                oh = float(op.get("height_mm", 0.0) or 0.0)
+            else:
+                op_id = getattr(op, "id", "opening")
+                u0 = float(getattr(op, "u_mm", 0.0) or 0.0)
+                v0 = float(getattr(op, "v_mm", 0.0) or 0.0)
+                ow = float(getattr(op, "width_mm", 0.0) or 0.0)
+                oh = float(getattr(op, "height_mm", 0.0) or 0.0)
+            if u0 < -1.0 or v0 < -1.0 or ow <= 0.0 or oh <= 0.0 or (u0 + ow) > lu_mm + 2.0 or (v0 + oh) > lv_mm + 2.0:
+                errors.append(
+                    f"Gate 1: Surface '{s.id}' opening '{op_id}' bounds "
+                    f"[u={u0:.0f}..{u0 + ow:.0f}, v={v0:.0f}..{v0 + oh:.0f}] mm exceed host surface "
+                    f"dimensions ({lu_mm:.0f} x {lv_mm:.0f} mm). Ensure host panel corner nodes span the "
+                    f"full width/height and opening fits inside."
+                )
+
+    # Validate shallow foundation depth sanity (avoid swapped length/depth dimensions)
+    for sup in graph.supports:
+        ftype = (sup.foundation_type or "pad_footing").lower()
+        if ftype != "pile_group" and float(sup.depth_mm or 0.0) > 3000.0:
+            errors.append(
+                f"Gate 1: Shallow support '{sup.id}' ({ftype}) has unrealistic vertical thickness "
+                f"depth_mm={sup.depth_mm:.0f} mm (> 3000 mm). Remember dimensions_mm is "
+                f"[width_x_mm, length_y_mm, thickness_depth_z_mm]."
+            )
+
     mem_node_map = {
         m.id: [nid for nid in (m.start_node, m.end_node) if nid in node_map]
         for m in graph.members
@@ -304,6 +367,19 @@ def _bounds_pair(val: Any) -> tuple[float, float] | None:
     return None
 
 
+_SURFACE_ROLE_SYNONYMS: dict[str, set[str]] = {
+    "shear_wall": {"shear_wall", "core_wall", "shear_core", "wall"},
+    "retaining_wall": {"retaining_wall", "wall", "abutment", "abutment_wall"},
+    "abutment_wall": {"abutment_wall", "abutment", "wall", "retaining_wall"},
+    "wall": {"wall", "wall_panel", "shear_wall", "core_wall", "cladding", "retaining_wall"},
+    "slab": {"slab", "floor_slab", "deck", "roof_slab", "roof"},
+    "roof": {"roof", "roof_slab", "roof_panel", "slab", "deck"},
+    "deck": {"deck", "bridge_deck", "slab"},
+    "tank_wall": {"tank_wall", "tank_vessel", "wall"},
+    "tank_base": {"tank_base", "slab", "raft", "base"},
+}
+
+
 def critic_gate2_fidelity(
     graph: StructuralGraph,
     fidelity_contract: dict[str, Any] | None = None,
@@ -394,13 +470,140 @@ def critic_gate2_fidelity(
     if req_fac and str(req_fac).strip() != graph.ifc_facility_type:
         errors.append(f"Gate 2: Expected ifc_facility_type '{req_fac}', got '{graph.ifc_facility_type}'.")
 
-    # Counts
+    # Counts & required surface roles / openings
     if fidelity_contract.get("min_members") is not None and len(graph.members) < int(fidelity_contract["min_members"]):
         errors.append(f"Gate 2: Expected >= {fidelity_contract['min_members']} members, got {len(graph.members)}.")
     if fidelity_contract.get("min_surfaces") is not None and len(graph.surfaces) < int(fidelity_contract["min_surfaces"]):
         errors.append(f"Gate 2: Expected >= {fidelity_contract['min_surfaces']} surfaces, got {len(graph.surfaces)}.")
-    if fidelity_contract.get("min_openings") is not None and len(graph.openings) < int(fidelity_contract["min_openings"]):
-        errors.append(f"Gate 2: Expected >= {fidelity_contract['min_openings']} surface openings, got {len(graph.openings)}.")
+
+    present_surface_roles = {sf.role.strip().lower() for sf in graph.surfaces}
+    for req_sr in fidelity_contract.get("required_surface_roles") or []:
+        sr_key = str(req_sr).strip().lower()
+        syns = _SURFACE_ROLE_SYNONYMS.get(sr_key, {sr_key})
+        matched = bool(present_surface_roles & syns)
+        if not matched and sr_key == "shear_wall":
+            matched = any(
+                (sf.ifc_entity or "").lower() == "ifcwall" or "core" in sf.id.lower() or "shear" in sf.id.lower()
+                for sf in graph.surfaces
+            )
+        if not matched:
+            errors.append(
+                f"Gate 2: Missing required 2D surface_panel for role '{sr_key}' (allowed surface roles: {sorted(syns)}; "
+                f"present surfaces: {sorted(present_surface_roles) or 'none'}). Model {sr_key} with `surface_panel`, not bare 1D members."
+            )
+
+    actual_openings = max(len(graph.openings), sum(len(sf.openings) for sf in graph.surfaces))
+    if fidelity_contract.get("min_openings") is not None and actual_openings < int(fidelity_contract["min_openings"]):
+        errors.append(f"Gate 2: Expected >= {fidelity_contract['min_openings']} surface opening cutout(s), got {actual_openings}.")
+
+    # Planar-collapse guard
+    if fidelity_contract.get("require_3d_extents") and min(span_x, span_y) < 1.0:
+        errors.append(
+            f"Gate 2: Planar-collapse detected — 3D extents were requested, but node bounding box is flat "
+            f"(span_x={span_x:g} mm, span_y={span_y:g} mm)."
+        )
+
+    # Required actions & load-axis plausibility
+    node_lookup_g2 = {n.id: n for n in graph.nodes}
+    surf_lookup_g2 = {s.id: s for s in graph.surfaces}
+    min_z_all = min(zs)
+    horiz_surf_ids: set[str] = set()
+    vert_surf_ids: set[str] = set()
+    ground_slab_ids: set[str] = set()
+    for sf in graph.surfaces:
+        pts = [node_lookup_g2[nid] for nid in sf.node_ids if nid in node_lookup_g2]
+        if pts:
+            dx_s = max(p.x_mm for p in pts) - min(p.x_mm for p in pts)
+            dy_s = max(p.y_mm for p in pts) - min(p.y_mm for p in pts)
+            dz_s = max(p.z_mm for p in pts) - min(p.z_mm for p in pts)
+            max_z_s = max(p.z_mm for p in pts)
+            if dz_s > 0.5 * max(dx_s, dy_s, 1.0):
+                vert_surf_ids.add(sf.id)
+            else:
+                horiz_surf_ids.add(sf.id)
+                if abs(max_z_s - min_z_all) < 100.0 and dz_s < 50.0 and sf.role.lower() in {"slab", "foundation", "footing", "raft"}:
+                    ground_slab_ids.add(sf.id)
+
+    def _is_horiz_load(ld) -> bool:
+        if abs(ld.fx_kn) + abs(ld.fy_kn) + abs(ld.qx_kn_m) + abs(ld.qy_kn_m) > 1e-6:
+            return True
+        if ld.target_type == "surface" and ld.target_id in vert_surf_ids and abs(ld.pressure_kpa) > 1e-6:
+            return True
+        return False
+
+    actions_present: list[str] = []
+    wind_loads = [
+        ld for ld in graph.loads
+        if ld.load_case.upper().startswith("W")
+        or "wind" in f"{ld.id} {ld.load_case_tag} {ld.description}".lower()
+    ]
+    if wind_loads:
+        actions_present.append("wind")
+    seis_loads = [
+        ld for ld in graph.loads
+        if ld.load_case.upper().startswith("E")
+        or any(tok in f"{ld.id} {ld.load_case_tag} {ld.description}".lower() for tok in ("seismic", "eq_", "earthquake"))
+    ]
+    if seis_loads:
+        actions_present.append("seismic")
+    horiz_loads = [ld for ld in graph.loads if _is_horiz_load(ld)]
+    if horiz_loads:
+        actions_present.append("horizontal_action")
+    traffic_loads = [
+        ld for ld in graph.loads
+        if ld.load_case.upper().startswith("Q")
+        and (
+            any(tok in f"{ld.id} {ld.description}".lower() for tok in ("lm1", "lm2", "traffic", "tandem", "axle", "kerb"))
+            or (ld.target_type == "surface" and surf_lookup_g2.get(ld.target_id) and surf_lookup_g2[ld.target_id].role.lower() == "deck")
+        )
+    ]
+    if traffic_loads:
+        actions_present.append("traffic")
+
+    for req_act in fidelity_contract.get("required_actions") or []:
+        act = str(req_act).strip().lower()
+        if act == "wind":
+            if not wind_loads:
+                errors.append("Gate 2: Required wind action ('W_k') not found in loads.")
+            else:
+                valid_wind = [
+                    ld for ld in wind_loads
+                    if _is_horiz_load(ld)
+                    or (
+                        ld.target_type == "surface"
+                        and ld.target_id in horiz_surf_ids
+                        and ld.target_id not in ground_slab_ids
+                        and abs(ld.pressure_kpa) > 1e-6
+                    )
+                ]
+                if not valid_wind:
+                    errors.append(
+                        "Gate 2: Wind load(s) found, but none act horizontally (X/Y) or on an elevated wall/roof surface "
+                        "(do not apply wind pressure vertically downward onto a ground slab/track)."
+                    )
+        elif act == "seismic":
+            if not seis_loads:
+                errors.append("Gate 2: Required seismic action ('E_k') not found in loads.")
+            elif not any(_is_horiz_load(ld) for ld in seis_loads):
+                errors.append(
+                    "Gate 2: Seismic load(s) 'E_k' found, but none have a non-zero horizontal (X or Y) force component."
+                )
+        elif act == "traffic":
+            if not traffic_loads:
+                errors.append("Gate 2: Required traffic/bridge live load (LM1/LM2 or deck Q_k) not found in loads.")
+        elif act == "lateral_push":
+            if not any(_is_horiz_load(ld) for ld in graph.loads if ld.load_case.upper().startswith("Q")):
+                errors.append(
+                    "Gate 2: Required horizontal push/collision load ('Q_k' with non-zero X or Y force) not found in loads."
+                )
+        elif act == "hydrostatic":
+            has_hydro = any(
+                any(tok in f"{ld.id} {ld.description}".lower() for tok in ("hydro", "water", "liquid", "fluid"))
+                or (ld.target_type == "surface" and surf_lookup_g2.get(ld.target_id) and "tank" in surf_lookup_g2[ld.target_id].role.lower())
+                for ld in graph.loads
+            )
+            if not has_hydro:
+                errors.append("Gate 2: Required hydrostatic/liquid pressure load not found in loads.")
 
     # must_honor_answers
     mha = fidelity_contract.get("must_honor_answers")
@@ -448,6 +651,9 @@ def critic_gate2_fidelity(
         "materials_present": sorted(present_mats),
         "foundation_types_present": sorted(present_fnds),
         "link_types_present": sorted(present_links),
+        "surface_roles_present": sorted(present_surface_roles),
+        "openings_count": actual_openings,
+        "actions_present": sorted(set(actions_present)),
         "errors": errors,
     }
     return len(errors) == 0, errors, report

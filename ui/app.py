@@ -18,7 +18,7 @@ if str(REPO_ROOT) not in sys.path:
 # Critical kernel invariant: usd_brep (via engine) MUST load before any pxr/OpenUSD usage.
 import engine  # noqa: F401
 import usd_brep
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 import uvicorn
@@ -275,6 +275,11 @@ def index() -> HTMLResponse:
     if not index_path.is_file():
         raise HTTPException(status_code=404, detail="Workbench UI index.html not found")
     return HTMLResponse(content=index_path.read_text(encoding="utf-8"))
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> Response:
+    return Response(status_code=204)
 
 
 @app.get("/api/codes/status")
@@ -572,6 +577,78 @@ def api_design_synthesize_and_run(req: SynthesizeAndRunRequest) -> dict[str, Any
         "ifc_info": ifc_info,
         "bbs_summary": cad.get("bbs_summary"),
         "material_schedule": cad.get("material_schedule"),
+        "files": files,
+    }
+
+
+@app.get("/api/workspace/{workspace_id}")
+def api_workspace_load(workspace_id: str) -> dict[str, Any]:
+    """Load a previously generated workspace (StructuralGraph or legacy recipe) for UI inspection."""
+    ws_dir = _resolve_workspace_dir(workspace_id)
+    files = _collect_workspace_files(ws_dir, workspace_id)
+    graph_data = _read_json_if_exists(ws_dir / "structural_graph.json")
+    calc_data = _read_json_if_exists(ws_dir / "calc_report.json")
+    design_basis = _read_json_if_exists(ws_dir / "design_basis.json") or {}
+    scene_3d = _read_json_if_exists(ws_dir / "scene_3d.json") or {}
+
+    if graph_data is not None and calc_data is not None:
+        if (ws_dir / "calculation_report.pdf").is_file():
+            files["report_pdf"] = f"/api/workspace/{workspace_id}/report.pdf"
+        if (ws_dir / "model.ifc").is_file():
+            files["model_ifc"] = f"/api/workspace/{workspace_id}/model.ifc"
+        if (ws_dir / "scene_3d.json").is_file():
+            files["scene_3d"] = f"/api/workspace/{workspace_id}/scene_3d.json"
+
+        meta = graph_data.get("metadata") or {}
+        asm_log = meta.get("assembly_repair_log") or graph_data.get("assembly_repair_log") or []
+        fid_report = meta.get("fidelity_report") or graph_data.get("fidelity_report")
+        if not fid_report:
+            from engine.primitives.critics import critic_gate2_fidelity
+            fc = design_basis.get("fidelity_contract") if isinstance(design_basis, dict) else None
+            if fc:
+                _, _, fid_report = critic_gate2_fidelity(StructuralGraph.model_validate(graph_data), fc)
+        return {
+            "workspace_id": workspace_id,
+            "mode": "llm",
+            "graph_source": meta.get("graph_source") or "llm",
+            "archetype": graph_data.get("typology") or "general",
+            "ifc_facility_type": graph_data.get("ifc_facility_type") or design_basis.get("ifc_facility_type") or "IfcBuilding",
+            "provider": meta.get("llm_provider") or "qwen",
+            "model": meta.get("llm_model") or "loaded",
+            "fallback_reason": None,
+            "assembly_repair_log": asm_log,
+            "assembly_repair_count": len([r for r in asm_log if isinstance(r, dict) and r.get("status") != "passed"]),
+            "fidelity_report": fid_report,
+            "design_basis": design_basis,
+            "answered_questions": design_basis.get("answered_questions", []),
+            "graph": graph_data,
+            "calc": calc_data,
+            "scene_3d": scene_3d,
+            "scene_3d_url": files.get("scene_3d"),
+            "mesh_url": f"/api/workspace/{workspace_id}/mesh",
+            "png_2d_url": files.get("png_2d"),
+            "report_pdf_url": files.get("report_pdf"),
+            "model_ifc_url": files.get("model_ifc"),
+            "bbs_summary": calc_data.get("bbs_summary"),
+            "material_schedule": calc_data.get("material_schedule"),
+            "files": files,
+        }
+
+    summary = _read_json_if_exists(ws_dir / "summary.json") or {}
+    params = _read_json_if_exists(ws_dir / "params.json") or {}
+    if not summary and not params:
+        raise HTTPException(status_code=404, detail=f"No loadable design state in workspace '{workspace_id}'")
+    return {
+        "workspace_id": workspace_id,
+        "recipe_name": summary.get("recipe_name") or workspace_id,
+        "final_status": summary.get("compliance", {}).get("status", "PASS"),
+        "params": params,
+        "bbs": summary.get("bar_bending_schedule", []),
+        "takeoff": summary.get("takeoff", {}),
+        "rules": summary.get("compliance", {"status": "PASS", "errors": [], "warnings": []}),
+        "metrics": summary.get("metrics", {}),
+        "png_2d_url": files.get("png_2d"),
+        "mesh_url": f"/api/workspace/{workspace_id}/mesh",
         "files": files,
     }
 

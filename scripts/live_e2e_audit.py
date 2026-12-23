@@ -383,20 +383,20 @@ def check_ui_contract(server_url: str, audit_dir: Path) -> tuple[bool, str]:
 
     try:
         from playwright.sync_api import sync_playwright  # type: ignore
+        from scripts.browser_e2e_audit import CHROMIUM_WEBGL_ARGS, _check_webgl_support, run_flow_a
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(viewport={"width": 1440, "height": 900})
-            console_errs: list[str] = []
-            page.on("pageerror", lambda err: console_errs.append(str(err)))
-            page.goto(f"{server_url}/", wait_until="networkidle")
-            page.screenshot(path=str(audit_dir / "ui_workbench.png"))
-            page.goto(f"{server_url}/?mode=studio", wait_until="networkidle")
-            page.screenshot(path=str(audit_dir / "ui_studio.png"))
-            browser.close()
-            if console_errs:
-                return False, f"Browser JS errors: {console_errs[:3]}"
-            notes.append("Playwright headless render OK (0 JS errors)")
+            browser = p.chromium.launch(headless=True, args=CHROMIUM_WEBGL_ARGS)
+            try:
+                gl = _check_webgl_support(browser)
+                if not gl.get("supported"):
+                    return False, "Headless Chromium WebGL unavailable"
+                flow_a = run_flow_a(browser, server_url, audit_dir)
+                if not flow_a["passed"]:
+                    return False, f"Browser Flow A errors: {flow_a['errors']}"
+                notes.append(f"Playwright headless + WebGL OK ({gl.get('renderer', 'swiftshader')}; 0 JS errors)")
+            finally:
+                browser.close()
     except Exception as exc:
         notes.append(f"Playwright skipped ({type(exc).__name__}); HTTP+HTML contract verified")
 

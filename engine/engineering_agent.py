@@ -38,7 +38,11 @@ class FidelityContract(BaseModel):
     required_foundation_type: str | None = None
     required_foundation_types: list[str] = Field(default_factory=list)
     required_roles: list[str] = Field(default_factory=list)
+    required_surface_roles: list[str] = Field(default_factory=list)
+    min_openings: int | None = None
     required_link_types: list[str] = Field(default_factory=list)
+    required_actions: list[str] = Field(default_factory=list)
+    require_3d_extents: bool = False
     required_ifc_facility: str | None = None
     must_honor_answers: dict[str, Any] = Field(default_factory=dict)
 
@@ -1041,15 +1045,48 @@ def build_fidelity_contract(
         if ch and ch > 500:
             expected_height_range_mm = [round(ch * 0.85, 1), round(ch * 1.60, 1)]
 
-    # 2. Plan X / Y ranges
+    # 2. Plan X / Y ranges (tight tolerance on explicit overall/track/footprint dimensions, wider on clear span)
     plan_x_range: list[float] | None = None
     plan_y_range: list[float] | None = None
     span_val = _parse_first_float(str(param_map.get("clear_span_mm") or param_map.get("footpath_length_mm") or ""))
-    width_val = _parse_first_float(str(param_map.get("carriageway_width_mm") or param_map.get("canopy_width_mm") or param_map.get("footpath_width_mm") or ""))
+    width_val = _parse_first_float(str(param_map.get("carriageway_width_mm") or param_map.get("canopy_width_mm") or param_map.get("footpath_width_mm") or param_map.get("deck_width_mm") or ""))
     if span_val and span_val >= 1000:
         plan_x_range = [round(span_val * 0.85, 1), round(span_val * 2.5, 1)]
     if width_val and width_val >= 1000:
         plan_y_range = [round(width_val * 0.85, 1), round(width_val * 2.0, 1)]
+
+    # Explicit track / overall length / plan footprint overrides
+    track_val = _parse_first_float(str(param_map.get("track_length_mm") or ""))
+    if track_val is None:
+        m_trk = re.search(
+            r"(?:straight\s+ground\s+track|ground\s+track|track\s+length)\s*(?:of|:|=)?\s*(\d+(?:\.\d+)?)\s*mm"
+            r"|(\d+(?:\.\d+)?)\s*mm\s*(?:straight\s+)?(?:ground\s+)?track",
+            low,
+        )
+        if m_trk:
+            track_val = float(m_trk.group(1) or m_trk.group(2))
+    if track_val and track_val >= 1000:
+        plan_x_range = [round(track_val * 0.985, 1), round(track_val * 1.015, 1)]
+
+    m_fp = re.search(
+        r"(?:footprint|plan)\s*(?:of|:|=)?\s*(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*mm"
+        r"|(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*mm\s*(?:plan|footprint)",
+        low,
+    )
+    if m_fp:
+        fx_v = float(m_fp.group(1) or m_fp.group(3))
+        fy_v = float(m_fp.group(2) or m_fp.group(4))
+        if fx_v >= 1000:
+            plan_x_range = [round(fx_v * 0.95, 1), round(fx_v * 1.05, 1)]
+        if fy_v >= 1000:
+            plan_y_range = [round(fy_v * 0.95, 1), round(fy_v * 1.05, 1)]
+
+    if plan_y_range is None:
+        m_dw = re.search(r"deck\s+width\s*(\d+(?:\.\d+)?)\s*mm", low)
+        if m_dw:
+            dw = float(m_dw.group(1))
+            if dw >= 1000:
+                plan_y_range = [round(dw * 0.85, 1), round(dw * 2.0, 1)]
 
     # 3. Materials (ignore foundation-only parentheticals when checking superstructure grades, and avoid requiring both sides of "S355/S275")
     super_mat_text = re.sub(
@@ -1099,9 +1136,9 @@ def build_fidelity_contract(
             elif "aluminium" in low or "aluminum" in low:
                 req_mats.append("aluminium")
 
-    # 4. Foundation type (explicit user answer takes precedence over brief alternatives)
+    # 4. Foundation type (explicit user answer takes precedence; ignore elastomeric/plain bearing pads)
     def _infer_fnd(txt: str) -> str | None:
-        t = (txt or "").lower()
+        t = re.sub(r"(?:plain|elastomeric|neoprene|bearing)\s+pad[s]?", " ", (txt or "").lower())
         if "pile" in t:
             return "pile_group"
         if "ballast" in t:
@@ -1110,15 +1147,17 @@ def build_fidelity_contract(
             return "winkler_bed"
         if "raft" in t:
             return "raft_foundation"
-        if "pad" in t or "pedestal" in t:
+        if re.search(r"\b(?:pad[\s_-]*(?:footing|pedestal|plinth|foundation)s?|isolated[\s_-]+(?:rc\s+)?pad)\b", t) or "pedestal" in t:
             return "pad_footing"
-        if "strip" in t:
+        if re.search(r"\bstrip[\s_-]*(?:footing|foundation|beam)\b", t) or "strip" in t:
             return "strip_footing"
+        if "pad" in t:
+            return "pad_footing"
         if "anchor_peg" in t or "ground peg" in t:
             return "anchor_peg"
         return None
 
-    fnd_raw = str(param_map.get("foundation_type") or "").lower()
+    fnd_raw = str(param_map.get("foundation_type") or param_map.get("foundation_system_type") or "").lower()
     req_fnd: str | None = _infer_fnd(fnd_raw) or _infer_fnd(low)
 
     # 5. Required link types
@@ -1130,12 +1169,81 @@ def build_fidelity_contract(
     if "elastomeric" in low or ("bridge" in low and "bearing" in low):
         req_links.append("elastomeric_bearing")
 
-    # 6. Required structural roles
+    # 6. Required structural roles & surface roles
     req_roles: list[str] = []
     if storeys and storeys >= 2 and "container" not in low:
         req_roles.extend(["column", "beam"])
     if "bridge" in low:
         req_roles.append("deck")
+
+    req_surface_roles: list[str] = []
+    if re.search(r"\b(?:shear[\s_-]*core|core[\s_-]*wall|shear[\s_-]*wall|lift[\s_-]*core|stair[\s_-]*core)\b", low):
+        req_surface_roles.append("shear_wall")
+    if re.search(r"\bretaining[\s_-]*wall\b", low):
+        req_surface_roles.append("retaining_wall")
+    if re.search(r"\babutment[\s_-]*wall\b", low):
+        req_surface_roles.append("abutment_wall")
+    if re.search(r"\b(?:wall[\s_-]*panel|corrugated[\s_-]*wall|wall/roof\s*panel|cladding\s*wall)\b", low):
+        req_surface_roles.append("wall")
+    if re.search(r"\b(?:beam[- ]and[- ]slab|shellmitc4\s+slabs?|floor\s+slabs?|rc\s+slabs?|typical\s+floor\s+slabs?|roof\s+terrace)\b", low):
+        req_surface_roles.append("slab")
+    if re.search(r"\b(?:roof\s+slab|roof\s+panel|roof\s+deck|wall/roof\s*panel)\b", low):
+        req_surface_roles.append("roof")
+    if re.search(r"\b(?:bridge\s+deck|rc\s+deck|deck\s+slab|carriageway\s+deck)\b", low) or ("bridge" in low and "deck" in low):
+        req_surface_roles.append("deck")
+    if re.search(r"\btank\s+wall\b", low):
+        req_surface_roles.append("tank_wall")
+    if re.search(r"\btank\s+base\b", low):
+        req_surface_roles.append("tank_base")
+
+    # 7. Minimum opening cutouts
+    min_openings: int | None = None
+    has_opening_req = bool(
+        re.search(
+            r"\b(?:opening\s*cutouts?|cutouts?|stairwell\s+opening|lift\s+(?:shaft|core)\s+opening|window\s+opening|door\s+opening)\b",
+            low,
+        )
+    )
+    if has_opening_req:
+        if re.search(r"\bdoor\b", low) and re.search(r"\bwindow\b", low):
+            min_openings = 2
+        else:
+            min_openings = 1
+
+    # 8. Required actions / load categories
+    req_actions: list[str] = []
+    wind_disabled = (param_map.get("wind_required") is False) or bool(re.search(r"\b(?:no\s+wind|wind\s*(?:action|load)?\s*[:=]?\s*(?:not\s+required|false|none))\b", low))
+    if not wind_disabled and re.search(r"\b(?:wind|v_?b|vb0|en\s*1991-1-4)\b", low):
+        req_actions.append("wind")
+
+    seismic_disabled = (
+        param_map.get("seismic_design_required") is False
+        or param_map.get("seismic_design") is False
+        or str(param_map.get("seismic_design_required")).lower() == "false"
+        or str(param_map.get("seismic_design")).lower() == "false"
+        or bool(re.search(r"seismic[^.;\n]*(?:not\s+required|screening\s+only|false|none)", low))
+    )
+    if not seismic_disabled and (
+        re.search(r"\b(?:seismic|earthquake|en\s*1998|dcm|dch)\b", low)
+        or ((_parse_first_float(str(param_map.get("seismic_agr") or "")) or 0.0) > 0.0)
+    ):
+        req_actions.append("seismic")
+
+    if re.search(r"\b(?:lm1|lm2|traffic\s+load|axle\s+load|vehicle\s+load|en\s*1991-2)\b", low):
+        req_actions.append("traffic")
+    if re.search(r"\b(?:horizontal\s+push|lateral\s+push|kerb\s+collision|collision\s+(?:force|load))\b", low):
+        req_actions.append("lateral_push")
+    if re.search(r"\b(?:hydrostatic|liquid\s+pressure|water\s+pressure)\b", low):
+        req_actions.append("hydrostatic")
+
+    # 9. Non-planar 3D extent guard
+    require_3d_extents = bool(
+        (plan_y_range and plan_y_range[0] > 0)
+        or re.search(
+            r"\b(?:multi-bay|footprint|3x2|2x2|bays?\s+in\s+y|y\s+bays?|deck\s+width|shear\s+core|roof\s+terrace|side-by-side)\b",
+            low,
+        )
+    )
 
     return FidelityContract(
         expected_levels_min=expected_levels_min,
@@ -1151,7 +1259,11 @@ def build_fidelity_contract(
         required_foundation_type=req_fnd,
         required_foundation_types=[req_fnd] if req_fnd else [],
         required_roles=req_roles,
+        required_surface_roles=req_surface_roles,
+        min_openings=min_openings,
         required_link_types=req_links,
+        required_actions=req_actions,
+        require_3d_extents=require_3d_extents,
         required_ifc_facility=ifc_facility_type,
         must_honor_answers=must_honor,
     )

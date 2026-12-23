@@ -212,14 +212,26 @@ def _opening_world_corners(
     p0 = pts[0]
     u_vec = _vec_sub(pts[1], p0)
     v_vec = _vec_sub(pts[-1], p0)
+    lu = math.sqrt(u_vec[0] * u_vec[0] + u_vec[1] * u_vec[1] + u_vec[2] * u_vec[2])
+    if lu < 50.0:
+        return []
     u_dir = _vec_norm(u_vec)
     # Gram-Schmidt orthogonalize v_dir
     n_vec = _vec_norm(_vec_cross(u_dir, v_vec))
     v_dir = _vec_norm(_vec_cross(n_vec, u_dir))
-    c0 = _vec_add(p0, _vec_add(_vec_scale(u_dir, u_mm), _vec_scale(v_dir, v_mm)))
-    c1 = _vec_add(c0, _vec_scale(u_dir, w_mm))
-    c2 = _vec_add(c1, _vec_scale(v_dir, h_mm))
-    c3 = _vec_add(c0, _vec_scale(v_dir, h_mm))
+    lv = abs(v_vec[0] * v_dir[0] + v_vec[1] * v_dir[1] + v_vec[2] * v_dir[2])
+    if lv < 50.0 or u_mm >= lu - 20.0 or v_mm >= lv - 20.0:
+        return []
+    u0 = max(0.0, float(u_mm))
+    v0 = max(0.0, float(v_mm))
+    u1 = min(lu, u0 + float(w_mm))
+    v1 = min(lv, v0 + float(h_mm))
+    if (u1 - u0) < 40.0 or (v1 - v0) < 40.0:
+        return []
+    c0 = _vec_add(p0, _vec_add(_vec_scale(u_dir, u0), _vec_scale(v_dir, v0)))
+    c1 = _vec_add(c0, _vec_scale(u_dir, u1 - u0))
+    c2 = _vec_add(c1, _vec_scale(v_dir, v1 - v0))
+    c3 = _vec_add(c0, _vec_scale(v_dir, v1 - v0))
     return [c0, c1, c2, c3]
 
 
@@ -637,14 +649,75 @@ def _build_multi_view_2d(graph: StructuralGraph, calc_report: dict[str, Any], sc
     span_y = max(1500.0, max_y - min_y)
     span_z = max(2000.0, max_z - min_z)
     max_dim = max(span_x, span_y, span_z)
-    gap = max(2400.0, 0.42 * max_dim)
     txt_h = max(65.0, min(180.0, max_dim * 0.016))
     sym_sz = max(140.0, min(360.0, max_dim * 0.03))
+    row_h = max(140.0, txt_h * 1.6)
+    sch_txt_h = max(48.0, txt_h * 0.62)
+    sch_scale = max(1.0, sch_txt_h / 32.0)
+    mem_scale = max(1.0, sch_txt_h / 50.0)
+    col_gap = max(2400.0, 0.30 * max_dim, txt_h * 18.0)
+    band_gap = max(2200.0, 0.25 * max_dim, txt_h * 14.0)
+
+    def _title_w(label: str) -> float:
+        return len(label) * txt_h * 1.4 * 0.65
+
+    # Account for perimeter support overhangs in X/Y so Plan/Side/Section never collide across margins
+    max_sup_half_x = max([0.0] + [float(s.width_mm or 0.0) / 2.0 for s in graph.supports])
+    max_sup_half_y = max([0.0] + [float(s.length_mm or 0.0) / 2.0 for s in graph.supports])
+
+    # Compute exact Row 2 (Plan + Schedules + Title Block) dimensions first to guarantee zero overlaps
+    north_pad = max(1100.0, txt_h * 8.0) + max_sup_half_x
+    sched_x = max(span_x + north_pad + col_gap * 0.6, span_x + max_sup_half_x + col_gap)
+
+    bbs_rows = schedules["bbs_rows"][:12]
+    bbs_h = ((len(bbs_rows) + 2) * row_h + sch_txt_h * 3.5) if bbs_rows else 0.0
+    bbs_w = (2020.0 * sch_scale) if bbs_rows else 0.0
+
+    mem_cols = [
+        ("Section / Profile", 950.0 * mem_scale),
+        ("Material", 520.0 * mem_scale),
+        ("Role", 520.0 * mem_scale),
+        ("Qty", 260.0 * mem_scale),
+        ("Length/Area", 520.0 * mem_scale),
+        ("Mass (kg)", 480.0 * mem_scale),
+    ]
+    mem_rows = schedules["member_schedule_rows"][:12]
+    tot_mem_w = sum(w for _, w in mem_cols)
+    mem_h = ((len(mem_rows) + 2) * row_h + sch_txt_h * 3.5) if mem_rows else 0.0
+
+    tb_w = max(3600.0, tot_mem_w if mem_rows else 0.0, bbs_w, txt_h * 56.0)
+    tb_h = max(1700.0, txt_h * 16.0)
+    sched_gap = row_h * 2.2
+    right_stack_h = (
+        (bbs_h + (sched_gap if (bbs_h and mem_h) else 0.0))
+        + mem_h
+        + (sched_gap if (bbs_h or mem_h) else 0.0)
+        + tb_h
+    )
+    row2_top_y = max(span_y + max_sup_half_y + txt_h * 7.0, right_stack_h + sch_txt_h * 2.5)
+
+    # Compute max downward foundation extent so Row 1 never collides into Row 2
+    max_fnd_drop = 180.0
+    for sup in graph.supports:
+        ftype = (sup.foundation_type or "pad_footing").lower()
+        d_cap = max(180.0, sup.depth_mm)
+        p_drop = 0.0
+        if ftype == "pile_group" and sup.pile_count > 0:
+            p_drop = min(max(1200.0, sup.pile_length_mm or 3000.0), max(2500.0, span_z * 0.5))
+        max_fnd_drop = max(max_fnd_drop, d_cap + p_drop)
+
+    unanchored_notes_preview = [
+        ann for ann in graph.annotations
+        if not (ann.coords_mm and len(ann.coords_mm) >= 3)
+        and not any(ref in node_map for ref in (ann.anchor_refs or []))
+    ]
+    notes_drop = max(0.0, min(12, len(unanchored_notes_preview)) * txt_h * 1.5 - span_z)
+    ground_y = row2_top_y + band_gap + max(max_fnd_drop, notes_drop)
 
     # 1. PLAN VIEW (XY) at origin
     plan_ox = -min_x
     plan_oy = -min_y
-    d2.add_text_note("PLAN VIEW (XY - mm)", (0.0, span_y + txt_h * 4.5), height=txt_h * 1.4)
+    d2.add_text_note("PLAN VIEW (XY - mm)", (0.0, span_y + max_sup_half_y + txt_h * 4.0), height=txt_h * 1.4)
     for sup in graph.supports:
         n = node_map.get(sup.node_id)
         if not n:
@@ -701,13 +774,12 @@ def _build_multi_view_2d(graph: StructuralGraph, calc_report: dict[str, Any], sc
     d2.add_section_callout((-300.0, span_y / 2.0), (span_x + 300.0, span_y / 2.0), label="A", text_height=txt_h * 1.1)
     d2.add_linear_dim((0.0, -max(450.0, span_y * 0.14)), (0.0, 0.0), (span_x, 0.0), text_height=txt_h)
     d2.add_linear_dim((-max(450.0, span_x * 0.14), 0.0), (0.0, 0.0), (0.0, span_y), angle=90.0, text_height=txt_h)
-    d2.add_north_arrow((span_x + gap * 0.25, span_y - txt_h * 3.0), size=max(260.0, txt_h * 2.5))
+    d2.add_north_arrow((span_x + max(650.0, txt_h * 4.5), span_y - txt_h * 3.0), size=max(260.0, txt_h * 2.5))
 
     # 2. FRONT ELEVATION (XZ) above Plan View
     elev_ox = -min_x
-    elev_oy = span_y + gap - min_z
-    ground_y = elev_oy + min_z
-    d2.add_text_note("FRONT ELEVATION (XZ - mm)", (0.0, elev_oy + max_z + txt_h * 4.5), height=txt_h * 1.4)
+    elev_oy = ground_y - min_z
+    d2.add_text_note("FRONT ELEVATION (XZ - mm)", (0.0, elev_oy + max_z + txt_h * 4.0), height=txt_h * 1.4)
     d2.add_line((-500.0, ground_y), (span_x + 500.0, ground_y), layer="SOIL_GROUND")
 
     # Generic level datum lines from graph.levels
@@ -785,19 +857,14 @@ def _build_multi_view_2d(graph: StructuralGraph, calc_report: dict[str, Any], sc
         else:
             unanchored_notes.append(f"{idx_ann + 1}. {full_txt}")
 
-    if unanchored_notes:
-        ny_cursor = elev_oy + max_z + txt_h * 2.5
-        for note in unanchored_notes[:12]:
-            d2.add_text_note(note[:90], (span_x + gap * 0.35, ny_cursor), height=txt_h * 0.8, layer="TEXT_NOTES")
-            ny_cursor -= txt_h * 1.4
-
     d2.add_linear_dim((-max(500.0, span_x * 0.14), ground_y), (0.0, ground_y), (0.0, elev_oy + max_z), angle=90.0, text_height=txt_h)
 
-    # 3. SIDE ELEVATION (YZ) to the right of Front Elevation
-    side_base_x = span_x + gap
+    # 3. SIDE ELEVATION (YZ) cleanly to the right of Front Elevation
+    front_right = max(span_x + max(900.0, txt_h * 8.0, max_sup_half_x), _title_w("FRONT ELEVATION (XZ - mm)"))
+    side_base_x = front_right + col_gap + max_sup_half_y
     side_ox = side_base_x - min_y
     side_oy = elev_oy
-    d2.add_text_note("SIDE ELEVATION (YZ - mm)", (side_base_x, elev_oy + max_z + txt_h * 4.5), height=txt_h * 1.4)
+    d2.add_text_note("SIDE ELEVATION (YZ - mm)", (side_base_x, elev_oy + max_z + txt_h * 4.0), height=txt_h * 1.4)
     d2.add_line((side_base_x - 400.0, ground_y), (side_base_x + span_y + 400.0, ground_y), layer="SOIL_GROUND")
     for lvl in graph.levels:
         ly = side_oy + float(lvl.elevation_mm)
@@ -815,17 +882,27 @@ def _build_multi_view_2d(graph: StructuralGraph, calc_report: dict[str, Any], sc
             d2.add_line((n1.y_mm + side_ox, side_oy + n1.z_mm), (n2.y_mm + side_ox, side_oy + n2.z_mm), layer="OUTLINE")
     for s in graph.surfaces:
         pts3 = [(node_map[nid].x_mm, node_map[nid].y_mm, node_map[nid].z_mm) for nid in s.node_ids if nid in node_map]
+        if len(pts3) >= 3:
+            sys_y = [p[1] + side_ox for p in pts3]
+            szs_y = [p[2] + side_oy for p in pts3]
+            if max(szs_y) - min(szs_y) < 60.0 and max(sys_y) - min(sys_y) > 100.0:
+                d2.add_rectangle(min(sys_y), min(szs_y), max(sys_y) - min(sys_y), max(40.0, s.thickness_mm), layer="CONCRETE_OUTLINE")
+            else:
+                for i in range(len(pts3)):
+                    pa, pb = pts3[i], pts3[(i + 1) % len(pts3)]
+                    d2.add_line((pa[1] + side_ox, pa[2] + side_oy), (pb[1] + side_ox, pb[2] + side_oy), layer="GRIDLINES")
         for op in openings_by_surf.get(s.id, []):
             oc3 = _opening_world_corners(pts3, op["u_mm"], op["v_mm"], op["width_mm"], op["height_mm"])
             _draw_opening_void_2d(d2, [(c[1] + side_ox, c[2] + side_oy) for c in oc3], op["label"], txt_h)
 
-    # 4. SECTION CUT A-A (right of Side Elevation)
-    sec_base_x = side_base_x + span_y + gap * 0.75
+    # 4. SECTION CUT A-A cleanly to the right of Side Elevation
+    side_right = side_base_x + max(span_y + max_sup_half_y + max(600.0, txt_h * 5.0), _title_w("SIDE ELEVATION (YZ - mm)"))
+    sec_base_x = side_right + col_gap + max_sup_half_x
     sec_ox = sec_base_x - min_x
     sec_oy = elev_oy
     mid_y = (min_y + max_y) / 2.0
     tol_y = max(750.0, span_y * 0.25)
-    d2.add_text_note("SECTION A-A (mm)", (sec_base_x, elev_oy + max_z + txt_h * 4.5), height=txt_h * 1.4)
+    d2.add_text_note("SECTION A-A (mm)", (sec_base_x, elev_oy + max_z + txt_h * 4.0), height=txt_h * 1.4)
     d2.add_line((sec_base_x - 300.0, ground_y), (sec_base_x + span_x + 300.0, ground_y), layer="SOIL_GROUND")
     for lvl in graph.levels:
         d2.add_line((sec_base_x - 200.0, sec_oy + float(lvl.elevation_mm)), (sec_base_x + span_x + 200.0, sec_oy + float(lvl.elevation_mm)), layer="CENTERLINES")
@@ -840,78 +917,75 @@ def _build_multi_view_2d(graph: StructuralGraph, calc_report: dict[str, Any], sc
         if n and abs(n.y_mm - mid_y) <= tol_y:
             d2.add_rectangle(n.x_mm + sec_ox - sup.width_mm / 2.0, sec_oy + n.z_mm - max(180.0, sup.depth_mm), sup.width_mm, max(180.0, sup.depth_mm), layer="CONCRETE_OUTLINE")
 
-    # 5. SCHEDULES (BS 8666:2020 BBS & Steel/Timber Mass Schedule) + TITLE BLOCK
-    sched_x = span_x + gap * 0.65
-    sched_y_top = max(span_y + gap * 0.35, 3200.0)
-    row_h = max(140.0, txt_h * 1.6)
-    sch_txt_h = max(48.0, txt_h * 0.62)
+    # 4b. GENERAL / DESIGN NOTES cleanly to the right of Section A-A
+    if unanchored_notes:
+        sec_right = sec_base_x + max(span_x + max_sup_half_x + max(600.0, txt_h * 5.0), _title_w("SECTION A-A (mm)"))
+        notes_x = sec_right + col_gap
+        d2.add_text_note("DESIGN & SITE NOTES", (notes_x, elev_oy + max_z + txt_h * 4.0), height=txt_h * 1.4)
+        ny_cursor = elev_oy + max_z + txt_h * 1.5
+        for note in unanchored_notes[:12]:
+            d2.add_text_note(note[:90], (notes_x, ny_cursor), height=txt_h * 0.85, layer="TEXT_NOTES")
+            ny_cursor -= txt_h * 1.5
 
-    if schedules["bbs_rows"]:
+    # 5. SCHEDULES (BS 8666:2020 BBS & Steel/Timber Mass Schedule) + TITLE BLOCK stacked cleanly in Row 2 right column
+    sched_y_cursor = right_stack_h
+
+    if bbs_rows:
         d2.add_bbs_table(
-            (sched_x, sched_y_top),
-            schedules["bbs_rows"][:12],
+            (sched_x, sched_y_cursor),
+            bbs_rows,
             title="BS 8666:2020 BAR BENDING SCHEDULE (mm / kg)",
             row_height=row_h,
             text_height=sch_txt_h,
         )
-        sched_y_top -= (min(len(schedules["bbs_rows"]), 12) + 4) * row_h
+        sched_y_cursor -= (len(bbs_rows) + 2) * row_h + sched_gap
 
-    if schedules["member_schedule_rows"]:
-        cols = [
-            ("Section / Profile", 950.0),
-            ("Material", 520.0),
-            ("Role", 520.0),
-            ("Qty", 260.0),
-            ("Length/Area", 520.0),
-            ("Mass (kg)", 480.0),
-        ]
-        tot_w = sum(w for _, w in cols)
-        rows_to_draw = schedules["member_schedule_rows"][:12]
-        n_rows = len(rows_to_draw) + 2
-        d2.add_text_note("STRUCTURAL MEMBER & PANEL MASS SCHEDULE (SI)", (sched_x, sched_y_top + sch_txt_h * 1.4), height=sch_txt_h * 1.2)
+    if mem_rows:
+        n_rows = len(mem_rows) + 2
+        d2.add_text_note("STRUCTURAL MEMBER & PANEL MASS SCHEDULE (SI)", (sched_x, sched_y_cursor + sch_txt_h * 1.3), height=sch_txt_h * 1.2)
         for r_i in range(n_rows + 1):
-            yr = sched_y_top - r_i * row_h
-            d2.add_line((sched_x, yr), (sched_x + tot_w, yr), layer="SCHEDULE_GRID")
+            yr = sched_y_cursor - r_i * row_h
+            d2.add_line((sched_x, yr), (sched_x + tot_mem_w, yr), layer="SCHEDULE_GRID")
         cx = sched_x
-        for hdr, cw in cols:
-            d2.add_line((cx, sched_y_top), (cx, sched_y_top - n_rows * row_h), layer="SCHEDULE_GRID")
-            d2.add_text_note(hdr, (cx + 25.0, sched_y_top - row_h * 0.68), height=sch_txt_h)
+        for hdr, cw in mem_cols:
+            d2.add_line((cx, sched_y_cursor), (cx, sched_y_cursor - n_rows * row_h), layer="SCHEDULE_GRID")
+            d2.add_text_note(hdr, (cx + 25.0 * mem_scale, sched_y_cursor - row_h * 0.68), height=sch_txt_h)
             cx += cw
-        d2.add_line((sched_x + tot_w, sched_y_top), (sched_x + tot_w, sched_y_top - n_rows * row_h), layer="SCHEDULE_GRID")
-        for r_idx, row in enumerate(rows_to_draw, start=1):
-            yr = sched_y_top - r_idx * row_h - row_h * 0.68
+        d2.add_line((sched_x + tot_mem_w, sched_y_cursor), (sched_x + tot_mem_w, sched_y_cursor - n_rows * row_h), layer="SCHEDULE_GRID")
+        for r_idx, row in enumerate(mem_rows, start=1):
+            yr = sched_y_cursor - r_idx * row_h - row_h * 0.68
             dim_txt = f"{row['length_mm']:.2f} m2" if row.get("is_area_m2") else f"{int(round(row['length_mm']))} mm"
             vals = [str(row["section"])[:24], str(row["material"])[:12], str(row["role"])[:14], str(row["qty"]), dim_txt, f"{row['total_mass_kg']:.2f}"]
             cx = sched_x
-            for val, (_, cw) in zip(vals, cols):
-                d2.add_text_note(val, (cx + 25.0, yr), height=sch_txt_h)
+            for val, (_, cw) in zip(vals, mem_cols):
+                d2.add_text_note(val, (cx + 25.0 * mem_scale, yr), height=sch_txt_h)
                 cx += cw
-        yr_tot = sched_y_top - (len(rows_to_draw) + 1) * row_h - row_h * 0.68
-        d2.add_text_note("TOTAL SCHEDULED MASS", (sched_x + 25.0, yr_tot), height=sch_txt_h)
-        d2.add_text_note(f"{schedules['member_total_mass_kg']:.2f} kg", (sched_x + tot_w - 455.0, yr_tot), height=sch_txt_h)
+        yr_tot = sched_y_cursor - (len(mem_rows) + 1) * row_h - row_h * 0.68
+        d2.add_text_note("TOTAL SCHEDULED MASS", (sched_x + 25.0 * mem_scale, yr_tot), height=sch_txt_h)
+        d2.add_text_note(f"{schedules['member_total_mass_kg']:.2f} kg", (sched_x + tot_mem_w - 455.0 * mem_scale, yr_tot), height=sch_txt_h)
+        sched_y_cursor -= n_rows * row_h + sched_gap
 
-    # Generic SI Title Block (bottom-right relative to Plan View)
-    tx = span_x + gap * 0.65
-    tb_w = max(3600.0, span_y)
-    tb_h = max(1700.0, span_y * 0.55)
-    d2.add_rectangle(tx, 0.0, tb_w, tb_h, layer="TITLE_BLOCK")
+    # Generic SI Title Block sits cleanly at bottom of Schedules stack
+    tx = sched_x
+    tb_top = max(tb_h, sched_y_cursor)
+    d2.add_rectangle(tx, tb_top - tb_h, tb_w, tb_h, layer="TITLE_BLOCK")
     step_y = tb_h / 7.5
-    d2.add_text_note("MIDUSA — EUROCODE / KENYA SI STRUCTURAL DRAWING", (tx + 120.0, tb_h - step_y * 1.0), height=max(90.0, txt_h * 1.05))
-    d2.add_text_note(f"PROJECT: {graph.title[:58]}", (tx + 120.0, tb_h - step_y * 2.1), height=max(80.0, txt_h * 0.9))
-    d2.add_text_note("CODES: EN 1990–1998 | KS EN 1992-1-1:2004/NA:2025 | KE CODE 2024 | BS 8666:2020", (tx + 120.0, tb_h - step_y * 3.1), height=max(68.0, txt_h * 0.72))
+    d2.add_text_note("MIDUSA - EUROCODE / KENYA SI STRUCTURAL DRAWING", (tx + 120.0, tb_top - step_y * 1.0), height=max(90.0, txt_h * 1.05))
+    d2.add_text_note(f"PROJECT: {graph.title[:58]}", (tx + 120.0, tb_top - step_y * 2.1), height=max(80.0, txt_h * 0.9))
+    d2.add_text_note("CODES: EN 1990-1998 | KS EN 1992-1-1:2004/NA:2025 | KE CODE 2024 | BS 8666:2020", (tx + 120.0, tb_top - step_y * 3.1), height=max(68.0, txt_h * 0.72))
     d2.add_text_note(
         f"STATUS: {calc_report.get('status', 'PASS')} | MAX UTIL: {calc_report.get('max_utilization', 0.0)} | UNITS: mm / kN / kPa",
-        (tx + 120.0, tb_h - step_y * 4.1),
+        (tx + 120.0, tb_top - step_y * 4.1),
         height=max(75.0, txt_h * 0.8),
     )
     d2.add_text_note(
         f"ELEMENTS: {len(graph.nodes)} nodes, {len(graph.members)} members, {len(graph.surfaces)} surfaces, {len(graph.links)} links, {len(graph.supports)} supports",
-        (tx + 120.0, tb_h - step_y * 5.1),
+        (tx + 120.0, tb_top - step_y * 5.1),
         height=max(68.0, txt_h * 0.75),
     )
     ifc_fac = graph.ifc_facility_type or graph.metadata.get("ifc_facility_type") or "IfcBuilding"
     uc_ent = graph.metadata.get("uniclass_entity") or "EF_20"
-    d2.add_text_note(f"IFC4X3_ADD2: {ifc_fac} | Uniclass 2015: {uc_ent}", (tx + 120.0, tb_h - step_y * 6.1), height=max(68.0, txt_h * 0.75))
+    d2.add_text_note(f"IFC4X3_ADD2: {ifc_fac} | Uniclass 2015: {uc_ent}", (tx + 120.0, tb_top - step_y * 6.1), height=max(68.0, txt_h * 0.75))
     return d2
 
 

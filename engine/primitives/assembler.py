@@ -262,7 +262,12 @@ class PlaceSupportOp(BaseModel):
     allowable_bearing_kpa: float = 150.0
     subgrade_ks_kn_m3: float = 0.0
     embedment_mm: float = 0.0
-    dimensions_mm: list[float] | dict[str, float] | None = None
+    dimensions_mm: list[float] | dict[str, float] | None = Field(
+        default=None,
+        json_schema_extra={
+            "vector_example": "[800, 800, 600] for [width_x_mm, length_y_mm, thickness_depth_z_mm] (shallow footing depth_z <= 3000 mm)"
+        },
+    )
     pile_count: int = 0
     pile_diameter_mm: float = 0.0
     pile_length_mm: float = 0.0

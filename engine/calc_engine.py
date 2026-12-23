@@ -1115,11 +1115,20 @@ def _solve_graph_opensees_3d(graph: StructuralGraph) -> dict[str, Any]:
                         if isinstance(op, dict)
                     )
                     net_area_m2 = max(0.1, area_m2 - open_m2)
-                    sign = 1.0 if (ld.load_case == "W_k" and ld.pressure_kpa < 0) else -1.0
-                    fz_each_kn = sign * gamma * abs(ld.pressure_kpa) * net_area_m2 / len(pts)
-                    for p in pts:
-                        t = node_tag_map[p.id]
-                        nodal_f[t][2] += kn_to_n(fz_each_kn)
+                    is_vertical_wall = dz_s > 0.5 * max(dx_s, dy_s, 1.0)
+                    f_each_kn = gamma * abs(ld.pressure_kpa) * net_area_m2 / len(pts)
+                    if is_vertical_wall and ld.load_case in {"W_k", "E_k"}:
+                        # Lateral wind/seismic pressure acts horizontally normal to the wall plane (X if wall runs along Y, else Y)
+                        sign_lat = -1.0 if ld.pressure_kpa < 0 else 1.0
+                        dof_lat = 0 if dx_s <= dy_s else 1
+                        for p in pts:
+                            t = node_tag_map[p.id]
+                            nodal_f[t][dof_lat] += kn_to_n(sign_lat * f_each_kn)
+                    else:
+                        sign = 1.0 if (ld.load_case == "W_k" and ld.pressure_kpa < 0) else -1.0
+                        for p in pts:
+                            t = node_tag_map[p.id]
+                            nodal_f[t][2] += kn_to_n(sign * f_each_kn)
 
         for tag, fvec in nodal_f.items():
             if any(abs(v) > 1e-9 for v in fvec):

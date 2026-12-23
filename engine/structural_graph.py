@@ -64,8 +64,12 @@ def _norm_surface_role(v: Any) -> str:
     s = str(v or "slab").strip().lower().replace("-", "_").replace(" ", "_")
     if s in {"bridge_deck", "roof_deck"}:
         return "deck"
-    if s in {"cladding", "corrugated_wall", "corrugated_roof"}:
-        return "roof" if "roof" in s else "wall"
+    if "roof" in s:
+        return "roof"
+    if any(k in s for k in ("wall", "core", "abutment", "cladding")):
+        return "wall"
+    if "tank" in s and "base" not in s:
+        return "tank_vessel"
     return s if s in {"slab", "deck", "tank_vessel", "footpath", "wall", "membrane", "roof"} else "slab"
 
 
@@ -362,7 +366,8 @@ CRITICAL ENGINEERING RULES:
 3. NEVER emit abstract IFC classes like IfcBuildingElement or IfcFacilityPart; use concrete IFC4X3_ADD2 entities and valid PredefinedType values.
 4. Ensure EVERY member, surface, and independent physical sub-assembly (posts, end-stops, ground tracks, pedestals, free-standing frames) has an explicit load path to ground via place_support or connection_link (no floating components, no unbraced sway mechanisms).
 5. Honor every parameter in Design Basis, Answered Questions, and Fidelity Contract.
-6. Support EVERY corner/edge of any 2D surface_panel (slabs, bridge decks, roofs) across both X and Y (provide columns, abutment stems/walls, bearings, and supports under ALL corners — never support only one edge of a 3D plate), keep connection_link nodes local to the joint they connect (never stretch a link across the width or span of a slab), and place edge beams/kerbs/upstands/parapets directly on the host slab/deck edge nodes (or join them vertically to the host edge nodes)."""
+6. Support EVERY corner/edge of any 2D surface_panel (slabs, bridge decks, roofs) across both X and Y (provide columns, abutment stems/walls, bearings, and supports under ALL corners — never support only one edge of a 3D plate), keep connection_link nodes local to the joint they connect (never stretch a link across the width or span of a slab), and place edge beams/kerbs/upstands/parapets directly on the host slab/deck edge nodes (or join them vertically to the host edge nodes).
+7. Model every requested shear core wall, retaining wall, wall panel, slab, or deck using `surface_panel` (with requested `openings`), apply wind (`W_k`), seismic (`E_k`), and horizontal push actions laterally along `±X`/`±Y` (never downward `-Z` on a ground slab/track), and obey all locked overall/track/footprint dimensions."""
 
 
 def _extract_param_map(design_basis: dict[str, Any] | None) -> dict[str, Any]:

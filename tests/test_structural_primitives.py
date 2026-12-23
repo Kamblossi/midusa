@@ -1527,5 +1527,217 @@ def test_vector3d_schema_dict_coercion_and_bare_scalar_repair_loop() -> None:
     assert body422["assembly_repair_log"] == body422["repair_log"]
 
 
+def test_gate2_tightened_surface_actions_openings_and_planar_guards() -> None:
+    from engine.engineering_agent import build_fidelity_contract
+    from engine.primitives.assembler import AssemblyPlan, assemble_plan_to_graph
+    from engine.primitives.critics import critic_gate2_fidelity
+
+    # 1. Contract extraction checks (shear core, openings, seismic/wind, strip footing vs bearing pad, tight track bounds)
+    fc_apt = build_fidelity_contract(
+        "5-storey RC apartment building (16500x10000 mm plan), ShellMITC4 slabs + RC shear core walls + stairwell opening cutout, DCM seismic EN 1998-1, wind vb=22 m/s, pile_group",
+        ifc_facility_type="IfcBuilding",
+    ).model_dump()
+    assert "shear_wall" in fc_apt["required_surface_roles"]
+    assert "slab" in fc_apt["required_surface_roles"]
+    assert fc_apt["min_openings"] == 1
+    assert "seismic" in fc_apt["required_actions"]
+    assert "wind" in fc_apt["required_actions"]
+    assert fc_apt["require_3d_extents"] is True
+
+    fc_br = build_fidelity_contract(
+        "Single-span stream road bridge, clear span 4000 mm, deck width 6000 mm, strip footings, elastomeric bearings",
+        answered_questions=[
+            {"id": "bearing_type", "answer": "Plain pad (unrestrained)", "maps_to_param": "bearing_type", "answered": True},
+            {"id": "strip_footing_width", "answer": 1500, "maps_to_param": "strip_footing_width_mm", "answered": True},
+        ],
+        ifc_facility_type="IfcBridge",
+    ).model_dump()
+    assert fc_br["required_foundation_type"] == "strip_footing"
+    assert "deck" in fc_br["required_surface_roles"]
+
+    fc_gate = build_fidelity_contract(
+        "Steel sliding gate, straight ground track 9700 mm, wind vb=22 m/s, 0.5 kN horizontal push",
+        ifc_facility_type="IfcFacility",
+    ).model_dump()
+    assert fc_gate["x_bounds_mm"][0] <= 9700.0 <= fc_gate["x_bounds_mm"][1]
+    assert fc_gate["x_bounds_mm"][1] < 9900.0
+    assert "wind" in fc_gate["required_actions"]
+    assert "lateral_push" in fc_gate["required_actions"]
+
+    # 2. Multi-storey frame with slabs only (missing shear_wall, missing seismic/wind, missing opening) -> Gate 2 FAIL
+    base_ops = [
+        {
+            "op": "define_grid",
+            "x_axes": [{"label": "A", "coord_mm": 0}, {"label": "B", "coord_mm": 5500}],
+            "y_axes": [{"label": "1", "coord_mm": 0}, {"label": "2", "coord_mm": 5000}],
+            "levels": [{"id": "L0", "elevation_mm": 0}, {"id": "L1", "elevation_mm": 3000}, {"id": "L2", "elevation_mm": 6000}],
+        },
+        {
+            "op": "populate_frame_grid",
+            "material_id": "RC",
+            "column_section_ref": "RECT 400x400",
+            "beam_x_section_ref": "RECT 300x500",
+            "beam_y_section_ref": "RECT 300x500",
+            "include_slabs": True,
+            "slab_thickness_mm": 200.0,
+        },
+        {"op": "place_support", "id": "PILES", "target_refs": ["A:1:L0", "B:1:L0", "B:2:L0", "A:2:L0"], "support_type": "pile_group", "pile_count": 4},
+        {"op": "apply_load", "id": "SW", "load_case": "Gk", "target_type": "self_weight_auto"},
+    ]
+    g_missing = assemble_plan_to_graph(
+        AssemblyPlan.model_validate(
+            {
+                "title": "Apartment Missing Core/Actions",
+                "typology": "rc_apartment",
+                "ifc_facility_type": "IfcBuilding",
+                "material_defs": {"RC": {"grade": "C30/37"}},
+                "operations": base_ops,
+            }
+        )
+    )
+    apt_contract = {
+        "required_surface_roles": ["slab", "shear_wall"],
+        "min_openings": 1,
+        "required_actions": ["seismic", "wind"],
+        "require_3d_extents": True,
+    }
+    ok_m, errs_m, _ = critic_gate2_fidelity(g_missing, apt_contract)
+    assert not ok_m
+    joined_m = " | ".join(errs_m)
+    assert "shear_wall" in joined_m
+    assert "opening" in joined_m.lower()
+    assert "seismic" in joined_m.lower()
+    assert "wind" in joined_m.lower()
+
+    # 3. Vertical-only seismic load fails horizontal axis plausibility check
+    g_vert_eq = assemble_plan_to_graph(
+        AssemblyPlan.model_validate(
+            {
+                "title": "Apartment Vertical EQ",
+                "typology": "rc_apartment",
+                "ifc_facility_type": "IfcBuilding",
+                "material_defs": {"RC": {"grade": "C30/37"}},
+                "operations": base_ops + [
+                    {"op": "apply_load", "id": "EQ_BAD", "load_case": "Ek", "target_type": "node", "target_refs": ["A:1:L2"], "point_force_kn": [0.0, 0.0, -50.0]},
+                    {"op": "apply_load", "id": "W_BAD", "load_case": "Wk", "target_type": "node", "target_refs": ["A:1:L2"], "point_force_kn": [0.0, 0.0, -10.0]},
+                ],
+            }
+        )
+    )
+    ok_v, errs_v, _ = critic_gate2_fidelity(g_vert_eq, {"required_actions": ["seismic", "wind"]})
+    assert not ok_v
+    assert any("horizontal" in e.lower() for e in errs_v)
+
+    # 4. Complete graph with shear_wall, opening cutout, horizontal seismic & wind -> PASS
+    full_ops = list(base_ops) + [
+        {
+            "op": "surface_panel",
+            "id": "CORE_WALL_1",
+            "boundary_refs": ["A:1:L0", "B:1:L0", "B:1:L2", "A:1:L2"],
+            "thickness_mm": 250.0,
+            "material_id": "RC",
+            "role": "shear_wall",
+            "behavior": "shell",
+            "openings": [{"id": "CORE_DOOR", "u_mm": 2000.0, "v_mm": 0.0, "width_mm": 1000.0, "height_mm": 2100.0}],
+            "ifc_entity": "IfcWall",
+            "ifc_predefined_type": "SHEAR",
+        },
+        {"op": "apply_load", "id": "EQ_X", "load_case": "Ek", "target_type": "node", "target_refs": ["A:1:L2"], "point_force_kn": [60.0, 0.0, 0.0]},
+        {"op": "apply_load", "id": "W_Y", "load_case": "Wk", "target_type": "node", "target_refs": ["A:2:L2"], "point_force_kn": [0.0, 25.0, 0.0]},
+    ]
+    g_ok = assemble_plan_to_graph(
+        AssemblyPlan.model_validate(
+            {
+                "title": "Apartment Complete",
+                "typology": "rc_apartment",
+                "ifc_facility_type": "IfcBuilding",
+                "material_defs": {"RC": {"grade": "C30/37"}},
+                "operations": full_ops,
+            }
+        )
+    )
+    ok_full, errs_full, rep_full = critic_gate2_fidelity(g_ok, apt_contract)
+    assert ok_full, errs_full
+    assert "wall" in rep_full["surface_roles_present"]
+    assert rep_full["openings_count"] >= 1
+    assert "seismic" in rep_full["actions_present"]
+    assert "wind" in rep_full["actions_present"]
+
+
+def test_gate1_opening_bounds_and_shallow_footing_depth_sanity() -> None:
+    """Gate 1 must reject openings exceeding host panel dimensions and swapped length/depth shallow footings."""
+    from engine.primitives.assembler import AssemblyPlan, assemble_plan_to_graph
+    from engine.primitives.critics import critic_gate1_topology_ports
+
+    bad_ops = [
+        {"op": "place_nodes", "nodes": [
+            {"id": "N1", "coords_mm": [0.0, 0.0, 0.0]},
+            {"id": "N2", "coords_mm": [2438.0, 0.0, 0.0]},
+            {"id": "N3", "coords_mm": [2438.0, 0.0, 200.0]},
+            {"id": "N4", "coords_mm": [0.0, 0.0, 200.0]},
+        ]},
+        {"op": "span_member", "id": "C1", "start_ref": "N1", "end_ref": "N4", "section_ref": "SHS 100x100x5", "material_id": "S275", "role": "column"},
+        {"op": "span_member", "id": "C2", "start_ref": "N2", "end_ref": "N3", "section_ref": "SHS 100x100x5", "material_id": "S275", "role": "column"},
+        {"op": "span_member", "id": "B1", "start_ref": "N4", "end_ref": "N3", "section_ref": "RHS 100x50x4", "material_id": "S275", "role": "beam"},
+        {
+            "op": "surface_panel",
+            "id": "WALL_SHORT",
+            "boundary_refs": ["N1", "N2", "N3", "N4"],
+            "thickness_mm": 120.0,
+            "material_id": "S275",
+            "role": "wall",
+            "behavior": "shell",
+            "openings": [{"id": "WIN_OOB", "u_mm": 2100.0, "v_mm": 900.0, "width_mm": 1800.0, "height_mm": 1200.0}],
+            "ifc_entity": "IfcWall",
+        },
+        {"op": "place_support", "id": "F1", "target_ref": "N1", "support_type": "strip_footing", "dimensions_mm": [600.0, 600.0, 9700.0]},
+        {"op": "place_support", "id": "F2", "target_ref": "N2", "support_type": "pad_footing", "dimensions_mm": [800.0, 800.0, 450.0]},
+        {"op": "apply_load", "id": "L1", "load_case": "Gk", "target_type": "node", "target_refs": ["N4"], "point_force_kn": [0.0, 0.0, -5.0]},
+    ]
+    g_bad = assemble_plan_to_graph(
+        AssemblyPlan.model_validate(
+            {"title": "Bad Opening and Footing", "typology": "steel_frame", "ifc_facility_type": "IfcBuilding", "material_defs": {"S275": {"grade": "S275"}}, "operations": bad_ops}
+        )
+    )
+    ok_bad, errs_bad = critic_gate1_topology_ports(g_bad)
+    assert not ok_bad
+    assert any("WIN_OOB" in e and "exceed host surface dimensions" in e for e in errs_bad)
+    assert any("F1" in e and "depth_mm=9700" in e for e in errs_bad)
+
+    good_ops = [
+        {"op": "place_nodes", "nodes": [
+            {"id": "N1", "coords_mm": [0.0, 0.0, 0.0]},
+            {"id": "N2", "coords_mm": [3000.0, 0.0, 0.0]},
+            {"id": "N3", "coords_mm": [3000.0, 0.0, 2600.0]},
+            {"id": "N4", "coords_mm": [0.0, 0.0, 2600.0]},
+        ]},
+        {"op": "span_member", "id": "C1", "start_ref": "N1", "end_ref": "N4", "section_ref": "SHS 100x100x5", "material_id": "S275", "role": "column"},
+        {"op": "span_member", "id": "C2", "start_ref": "N2", "end_ref": "N3", "section_ref": "SHS 100x100x5", "material_id": "S275", "role": "column"},
+        {"op": "span_member", "id": "B1", "start_ref": "N4", "end_ref": "N3", "section_ref": "RHS 100x50x4", "material_id": "S275", "role": "beam"},
+        {
+            "op": "surface_panel",
+            "id": "WALL_OK",
+            "boundary_refs": ["N1", "N2", "N3", "N4"],
+            "thickness_mm": 120.0,
+            "material_id": "S275",
+            "role": "wall",
+            "behavior": "shell",
+            "openings": [{"id": "WIN_OK", "u_mm": 600.0, "v_mm": 900.0, "width_mm": 1500.0, "height_mm": 1200.0}],
+            "ifc_entity": "IfcWall",
+        },
+        {"op": "place_support", "id": "F1", "target_ref": "N1", "support_type": "strip_footing", "dimensions_mm": [600.0, 3000.0, 450.0]},
+        {"op": "place_support", "id": "F2", "target_ref": "N2", "support_type": "pad_footing", "dimensions_mm": [800.0, 800.0, 450.0]},
+        {"op": "apply_load", "id": "L1", "load_case": "Gk", "target_type": "node", "target_refs": ["N4"], "point_force_kn": [0.0, 0.0, -5.0]},
+    ]
+    g_good = assemble_plan_to_graph(
+        AssemblyPlan.model_validate(
+            {"title": "Good Opening and Footing", "typology": "steel_frame", "ifc_facility_type": "IfcBuilding", "material_defs": {"S275": {"grade": "S275"}}, "operations": good_ops}
+        )
+    )
+    ok_good, errs_good = critic_gate1_topology_ports(g_good)
+    assert ok_good, errs_good
+
+
+
 
 

@@ -745,7 +745,9 @@
       }
       if (ifcEntity) {
         state.ifcFacilityType = ifcEntity;
-        if ($("studio-ifc-badge")) $("studio-ifc-badge").textContent = ifcEntity;
+        if ($("studio-ifc-badge")) {
+          $("studio-ifc-badge").textContent = String(ifcEntity).startsWith("IFC4X3") ? ifcEntity : `IFC4X3 · ${ifcEntity}`;
+        }
       }
       $("studio-ws").textContent = `workspace: ${wsId || "—"}`;
       $("studio-ckpt").textContent = `ckpt: ${ckpt ? (String(ckpt).startsWith("v") ? ckpt : `v${ckpt}`) : "—"}`;
@@ -774,6 +776,8 @@
       }
     }
 
+    let _lastStudioSnapKey = "";
+    let _meshLoading = false;
     function applyStudioSnapshot(snap) {
       if (!snap || typeof snap !== "object") return;
       if (snap.graph_title) state.graphTitle = snap.graph_title;
@@ -781,6 +785,12 @@
       if (snap.workspace_id) state.workspaceId = snap.workspace_id;
       if (snap.active_checkpoint !== undefined) state.activeCheckpoint = snap.active_checkpoint;
       if (snap.build_result) {
+        const snapKey = `${snap.workspace_id || ""}:${snap.active_checkpoint ?? ""}:${snap.build_result.mesh_url || ""}:${snap.build_result.png_2d_url || ""}`;
+        if (snapKey && snapKey === _lastStudioSnapKey && (_meshLoading || state.meshes.length > 0)) {
+          syncStudioStatusPills(state.graphTitle, state.workspaceId, state.activeCheckpoint, "READY", state.ifcFacilityType);
+          return;
+        }
+        _lastStudioSnapKey = snapKey;
         state.lastBuildResult = snap.build_result;
         applyWorkspaceState(snap.build_result, snap.active_checkpoint ?? snap.build_result.restored_checkpoint, true);
       } else {
@@ -858,11 +868,11 @@
     THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
     const container = $("three-container");
     const scene = new THREE.Scene();
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     container.appendChild(renderer.domElement);
 
-    let perspCam = new THREE.PerspectiveCamera(42, 1, 10, 200000);
+    let perspCam = new THREE.PerspectiveCamera(42, 1, 10, 500000);
     let orthoCam = new THREE.OrthographicCamera(-2000, 2000, 2000, -2000, -100000, 200000);
     let activeCam = perspCam;
     let controls = new OrbitControls(activeCam, renderer.domElement);
@@ -997,47 +1007,59 @@
       });
     }
 
+    let _loadMeshSeq = 0;
     async function loadMesh(meshUrl) {
-      const res = await fetch(meshUrl);
-      if (!res.ok) throw new Error(`Mesh fetch failed (${res.status})`);
-      const data = await res.json();
-      while (assemblyGroup.children.length) {
-        const c = assemblyGroup.children.pop();
-        c.geometry.dispose();
-        c.material.dispose();
-      }
-      state.meshes = [];
+      const seq = ++_loadMeshSeq;
+      _meshLoading = true;
+      try {
+        const res = await fetch(meshUrl);
+        if (!res.ok) throw new Error(`Mesh fetch failed (${res.status})`);
+        const data = await res.json();
+        if (seq !== _loadMeshSeq) return;
+        while (assemblyGroup.children.length) {
+          const c = assemblyGroup.children.pop();
+          c.geometry.dispose();
+          c.material.dispose();
+        }
+        state.meshes = [];
 
-      data.prims.forEach((p) => {
-        const geom = new THREE.BufferGeometry();
-        geom.setAttribute("position", new THREE.Float32BufferAttribute(p.vertices, 3));
-        geom.setAttribute("normal", new THREE.Float32BufferAttribute(p.normals, 3));
-        geom.setIndex(p.indices);
-        const st = categoryStyle(p.category);
-        const mat = new THREE.MeshStandardMaterial({
-          color: st.color,
-          opacity: st.opacity,
-          transparent: st.transparent,
-          depthWrite: st.depthWrite,
-          roughness: p.category.startsWith("rebar") ? 0.32 : 0.65,
-          metalness: p.category.startsWith("rebar") ? 0.65 : 0.1,
-          side: THREE.DoubleSide,
+        data.prims.forEach((p) => {
+          if (!p.vertices?.length || !p.indices?.length) return;
+          const geom = new THREE.BufferGeometry();
+          geom.setAttribute("position", new THREE.Float32BufferAttribute(p.vertices, 3));
+          geom.setAttribute("normal", new THREE.Float32BufferAttribute(p.normals, 3));
+          geom.setIndex(p.indices);
+          const st = categoryStyle(p.category);
+          const mat = new THREE.MeshStandardMaterial({
+            color: st.color,
+            opacity: st.opacity,
+            transparent: st.transparent,
+            depthWrite: st.depthWrite,
+            roughness: p.category.startsWith("rebar") ? 0.32 : 0.65,
+            metalness: p.category.startsWith("rebar") ? 0.65 : 0.1,
+            side: THREE.DoubleSide,
+          });
+          const mesh = new THREE.Mesh(geom, mat);
+          mesh.userData = p;
+          assemblyGroup.add(mesh);
+          state.meshes.push(mesh);
         });
-        const mesh = new THREE.Mesh(geom, mat);
-        mesh.userData = p;
-        assemblyGroup.add(mesh);
-        state.meshes.push(mesh);
-      });
 
-      const c = data.bounds_mm.center;
-      const sz = data.bounds_mm.size;
-      assemblyCenter.set(c[0], c[1], c[2]);
-      assemblyRadius = Math.max(500, Math.hypot(sz[0], sz[1], sz[2]) * 0.55);
-      resize3D();
-      setCameraView("iso");
-      applyLayerVisibility();
-      $("selection-hud").textContent = `Loaded ${data.prim_count} prims from ${data.usd_file}. Click any element to inspect.`;
-      toast(`Loaded workspace graph: ${data.usd_file} (${data.prim_count} 3D prims)`);
+        const c = data.bounds_mm.center;
+        const sz = data.bounds_mm.size;
+        assemblyCenter.set(c[0], c[1], c[2]);
+        assemblyRadius = Math.max(500, Math.hypot(sz[0], sz[1], sz[2]) * 0.55);
+        const gridScale = Math.max(1.0, Math.max(sz[0], sz[1], 4000) / 8000);
+        gridGroup.position.set(c[0], c[1], Math.min(0, data.bounds_mm.min?.[2] ?? 0));
+        gridGroup.scale.set(gridScale, gridScale, gridScale);
+        resize3D();
+        setCameraView("iso");
+        applyLayerVisibility();
+        $("selection-hud").textContent = `Loaded ${data.prim_count} prims from ${data.usd_file}. Click any element to inspect.`;
+        toast(`Loaded workspace graph: ${data.usd_file} (${data.prim_count} 3D prims)`);
+      } finally {
+        if (seq === _loadMeshSeq) _meshLoading = false;
+      }
     }
 
     // ---- UI Bindings ----
@@ -2128,6 +2150,10 @@
       scheduleLiveInquiryFeedback();
     });
 
+    function cleanMathText(raw) {
+      return String(raw ?? "").replace(/\$/g, "");
+    }
+
     function renderAppliedResponses(list) {
       const card = $("applied-responses-card");
       const wrap = $("applied-responses-list");
@@ -2150,7 +2176,7 @@
         row.style.paddingBottom = "3px";
         const modBadge = aq.user_modified ? " <span class='pill' style='font-size:9px;'>user</span>" : "";
         const showUnit = !["choice", "multi_choice", "boolean", "text"].includes(String(aq.input_type || "").toLowerCase()) ? (aq.unit || "") : "";
-        row.innerHTML = `<span><strong>${aq.id}</strong>${modBadge}<br/><small>${aq.eurocode_basis || ""}</small></span><span style="white-space:nowrap;"><strong>${aq.answer ?? ""}</strong> ${showUnit}</span>`;
+        row.innerHTML = `<span><strong>${aq.id}</strong>${modBadge}<br/><small>${cleanMathText(aq.eurocode_basis || "")}</small></span><span style="white-space:nowrap;"><strong>${cleanMathText(aq.answer ?? "")}</strong> ${showUnit}</span>`;
         wrap.appendChild(row);
       });
     }
@@ -2200,17 +2226,24 @@
       const tb = $("fidelity-tbody");
       tb.innerHTML = "";
       const rows = [
-        ["Plan X Span (mm)", fc.x_bounds_mm ? `${fc.x_bounds_mm[0]}–${fc.x_bounds_mm[1]}` : "unconstrained", fr.span_x_mm ?? "—", true],
-        ["Plan Y Span (mm)", fc.y_bounds_mm ? `${fc.y_bounds_mm[0]}–${fc.y_bounds_mm[1]}` : "unconstrained", fr.span_y_mm ?? "—", true],
-        ["Height Z Span (mm)", fc.z_bounds_mm ? `${fc.z_bounds_mm[0]}–${fc.z_bounds_mm[1]}` : "unconstrained", fr.span_z_mm ?? "—", true],
-        ["Levels / Storeys", fc.min_levels ? `>= ${fc.min_levels} levels` : "—", `${fr.level_count ?? "—"} levels (${fr.storey_count ?? 0} storeys)`, true],
-        ["Materials", (fc.required_materials || []).join(", ") || "—", (fr.materials_present || []).join(", ") || "—", true],
-        ["Foundations", (fc.required_foundation_types || []).join(", ") || "—", (fr.foundation_types_present || []).join(", ") || "—", true],
-        ["Connection Links", (fc.required_link_types || []).join(", ") || "—", (fr.link_types_present || []).join(", ") || "none", true],
+        ["Plan X Span (mm)", fc.x_bounds_mm ? `${fc.x_bounds_mm[0]}–${fc.x_bounds_mm[1]}` : "unconstrained", fr.span_x_mm ?? "—", ["x span", "planar-collapse"]],
+        ["Plan Y Span (mm)", fc.y_bounds_mm ? `${fc.y_bounds_mm[0]}–${fc.y_bounds_mm[1]}` : "unconstrained", fr.span_y_mm ?? "—", ["y span", "planar-collapse"]],
+        ["Height Z Span (mm)", fc.z_bounds_mm ? `${fc.z_bounds_mm[0]}–${fc.z_bounds_mm[1]}` : "unconstrained", fr.span_z_mm ?? "—", ["z height"]],
+        ["Levels / Storeys", fc.min_levels ? `>= ${fc.min_levels} levels` : "—", `${fr.level_count ?? "—"} levels (${fr.storey_count ?? 0} storeys)`, ["level", "storey", "storeys"]],
+        ["Materials", (fc.required_materials || []).join(", ") || "—", (fr.materials_present || []).join(", ") || "—", ["material"]],
+        ["Foundations", (fc.required_foundation_types || []).join(", ") || "—", (fr.foundation_types_present || []).join(", ") || "—", ["foundation", "support"]],
+        ["Surface Roles", (fc.required_surface_roles || []).join(", ") || "—", (fr.surface_roles_present || []).join(", ") || "none", ["surface_panel", "surface role", "missing required 2d"]],
+        ["Surface Openings", fc.min_openings ? `>= ${fc.min_openings}` : "—", fr.openings_count ?? 0, ["opening"]],
+        ["Actions / Loads", (fc.required_actions || []).join(", ") || "—", (fr.actions_present || []).join(", ") || "—", ["wind", "seismic", "traffic", "push", "hydrostatic"]],
+        ["Connection Links", (fc.required_link_types || []).join(", ") || "—", (fr.link_types_present || []).join(", ") || "none", ["connection_link", "link type"]],
       ];
-      rows.forEach(([k, exp, act, ok]) => {
+      rows.forEach(([k, exp, act, errTokens]) => {
         const tr = document.createElement("tr");
-        const st = fr.errors && fr.errors.some((e) => e.toLowerCase().includes(k.split(" ")[0].toLowerCase())) ? "FAIL" : (ok ? "PASS" : "FAIL");
+        const hasErr = Array.isArray(fr.errors) && fr.errors.some((e) => {
+          const el = String(e).toLowerCase();
+          return errTokens.some((tok) => el.includes(tok));
+        });
+        const st = hasErr ? "FAIL" : "PASS";
         tr.innerHTML = `<td><strong>${k}</strong></td><td>${exp}</td><td>${act}</td><td><span class="pill ${st === "PASS" ? "pass" : "warn"}">${st}</span></td>`;
         tb.appendChild(tr);
       });
@@ -2336,16 +2369,74 @@
         const sid = st.step_id || st.id || "";
         const cat = st.category || st.subsystem || "";
         const clause = st.code_clause || st.clause || "";
-        const subVals = st.substituted_values ? `<div class="log-line" style="font-size:10px; color:var(--ink-muted);">${st.substituted_values}</div>` : "";
+        const subVals = st.substituted_values ? `<div class="log-line" style="font-size:10px; color:var(--ink-muted);">${cleanMathText(st.substituted_values)}</div>` : "";
         tr.innerHTML =
-          `<td><strong>${sid}</strong><br/><span style="color:var(--ink-secondary)">${st.title}</span>${cat ? `<div style="font-size:10px; color:var(--ink-muted);">${cat}</div>` : ""}</td>` +
-          `<td><code>${st.equation}</code>${subVals}<span class="unit-pill">${clause}</span></td>` +
+          `<td><strong>${sid}</strong><br/><span style="color:var(--ink-secondary)">${cleanMathText(st.title)}</span>${cat ? `<div style="font-size:10px; color:var(--ink-muted);">${cleanMathText(cat)}</div>` : ""}</td>` +
+          `<td><code>${cleanMathText(st.equation)}</code>${subVals}<span class="unit-pill">${cleanMathText(clause)}</span></td>` +
           `<td>${st.result_si}<br/><span style="color:var(--ink-muted)">Limit: ${st.limit_si}</span></td>` +
           `<td>${st.utilization}</td>` +
           `<td><span class="pill ${st.status === "PASS" ? "pass" : "warn"}">${st.status}</span></td>`;
         tb.appendChild(tr);
       });
     }
+
+    function hydrateSynthesizeResponse(data) {
+      if (!data || typeof data !== "object") return;
+      if (data.graph && data.calc) {
+        state.structuralGraph = data.graph;
+        if (data.design_basis) {
+          state.inquiry.lastResult = { ...(state.inquiry.lastResult || {}), design_basis: data.design_basis, answered_questions: data.answered_questions };
+        }
+        renderCalcSheet(data.calc);
+        renderProvenanceAndFidelity(data);
+        renderPrimitivesProvenance(data.graph);
+        renderAssemblyRepairLog(data);
+        renderAppliedResponses(data.answered_questions || data.design_basis?.answered_questions || []);
+        const pdfLink = $("dl-report-pdf");
+        if (pdfLink && data.report_pdf_url) {
+          pdfLink.href = data.report_pdf_url;
+          pdfLink.style.display = "inline-flex";
+        }
+        const ifcLink = $("dl-model-ifc");
+        if (ifcLink && data.model_ifc_url) {
+          ifcLink.href = data.model_ifc_url;
+          ifcLink.style.display = "inline-flex";
+        }
+        const wsPayload = {
+          workspace_id: data.workspace_id,
+          graph_title: data.graph.title || data.graph.typology,
+          ifc_facility_type: data.ifc_facility_type || data.graph.ifc_facility_type || "IfcBuilding",
+          final_status: data.calc.status,
+          restored_checkpoint: "graph",
+          mesh_url: data.mesh_url,
+          png_2d_url: data.png_2d_url,
+          files: data.files || {},
+          bbs: data.bbs_summary?.rows || [],
+          takeoff: data.material_schedule || {},
+          rules: { status: data.calc.status, errors: [], warnings: [] },
+        };
+        applyWorkspaceState(wsPayload, "graph");
+      } else {
+        applyWorkspaceState(data, data.restored_checkpoint ?? "v1");
+      }
+      broadcastStudioState();
+    }
+
+    async function loadWorkspaceFromQuery() {
+      if (isStudioMode) return;
+      const wsId = new URLSearchParams(window.location.search).get("workspace");
+      if (!wsId) return;
+      try {
+        const res = await fetch(`/api/workspace/${encodeURIComponent(wsId)}`);
+        if (!res.ok) throw new Error(`Workspace load failed (${res.status})`);
+        const data = await res.json();
+        hydrateSynthesizeResponse(data);
+        toast(`Loaded workspace ${wsId}`);
+      } catch (err) {
+        toast(`Workspace load error: ${err.message}`);
+      }
+    }
+    loadWorkspaceFromQuery();
 
     $("btn-synth-and-run").addEventListener("click", async () => {
       const btn = $("btn-synth-and-run");
@@ -2354,7 +2445,19 @@
       const fidelityContract = state.inquiry.lastResult?.fidelity_contract || basis?.fidelity_contract || null;
       if ($("synth-error-card")) $("synth-error-card").style.display = "none";
       btn.disabled = true;
-      btn.textContent = "Synthesizing 3D Structural Graph...";
+      const tStart = Date.now();
+      const progEl = $("inquiry-progress-banner");
+      const updateSynthProgress = () => {
+        const secs = Math.floor((Date.now() - tStart) / 1000);
+        const msg = `Synthesizing 3D AssemblyPlan -> Gates 1/2/3 -> OpenSeesPy 3D -> IFC4X3 & PDF (${secs}s)...`;
+        btn.textContent = `Synthesizing (${secs}s)...`;
+        if (progEl) {
+          progEl.textContent = msg;
+          progEl.style.display = "block";
+        }
+      };
+      updateSynthProgress();
+      const progTimer = setInterval(updateSynthProgress, 1000);
       toast("Synthesizing 3D StructuralGraph (Gates 1/2/3), solving OpenSeesPy 3D, verifying Eurocodes, and compiling IFC4X3 & PDF...");
       try {
         const res = await fetch("/api/design/synthesize-and-run", {
@@ -2379,43 +2482,13 @@
           renderSynthError(data, res.status);
           throw new Error(formatApiError(data, res.status));
         }
-        state.structuralGraph = data.graph;
-        if (data.design_basis && !basis) {
-          state.inquiry.lastResult = { ...(state.inquiry.lastResult || {}), design_basis: data.design_basis };
-        }
-        renderCalcSheet(data.calc);
-        renderProvenanceAndFidelity(data);
-        renderPrimitivesProvenance(data.graph);
-        renderAssemblyRepairLog(data);
-        renderAppliedResponses(data.answered_questions || data.design_basis?.answered_questions || []);
-        const pdfLink = $("dl-report-pdf");
-        if (pdfLink && data.report_pdf_url) {
-          pdfLink.href = data.report_pdf_url;
-          pdfLink.style.display = "inline-flex";
-        }
-        const ifcLink = $("dl-model-ifc");
-        if (ifcLink && data.model_ifc_url) {
-          ifcLink.href = data.model_ifc_url;
-          ifcLink.style.display = "inline-flex";
-        }
-        const wsPayload = {
-          workspace_id: data.workspace_id,
-          graph_title: data.graph.title || data.graph.typology,
-          ifc_facility_type: data.ifc_facility_type || data.graph.ifc_facility_type || "IFC4X3",
-          final_status: data.calc.status,
-          restored_checkpoint: "graph",
-          mesh_url: data.mesh_url,
-          png_2d_url: data.png_2d_url,
-          files: data.files || {},
-          bbs: data.bbs_summary?.rows || [],
-          rules: { status: data.calc.status, errors: [], warnings: [] },
-        };
-        applyWorkspaceState(wsPayload, "graph");
-        broadcastStudioState();
+        hydrateSynthesizeResponse(data);
         toast(`Generated ${data.graph.nodes.length}-node StructuralGraph (${data.calc.status}, ${data.scene_3d.prim_count} 3D prims, IFC4X3 & PDF ready)`);
       } catch (err) {
         toast(`Synthesis error: ${err.message}`);
       } finally {
+        clearInterval(progTimer);
+        if (progEl) progEl.style.display = "none";
         btn.disabled = false;
         btn.textContent = "Generate Design, Calculations & CAD";
       }

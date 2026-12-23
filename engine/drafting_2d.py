@@ -240,19 +240,20 @@ class Drafting2D:
     ) -> None:
         """Draw a clean tabular Bar Bending Schedule block on the DXF modelspace."""
         x0, y0 = origin
+        col_scale = max(1.0, float(text_height) / 32.0)
         headers = [
-            ("Mark", 260.0),
-            ("Type/Size", 320.0),
-            ("No. Off", 260.0),
-            ("Spacing (mm)", 360.0),
-            ("Cut Length (mm)", 420.0),
-            ("Total Mass (kg)", 400.0),
+            ("Mark", 260.0 * col_scale),
+            ("Type/Size", 320.0 * col_scale),
+            ("No. Off", 260.0 * col_scale),
+            ("Spacing (mm)", 360.0 * col_scale),
+            ("Cut Length (mm)", 420.0 * col_scale),
+            ("Total Mass (kg)", 400.0 * col_scale),
         ]
         total_w = sum(w for _, w in headers)
         total_rows = len(rows) + 2  # header + data + total
 
         # Title
-        self.add_text_note(title, (x0, y0 + 35.0), height=text_height * 1.25, layer="TEXT_NOTES")
+        self.add_text_note(title, (x0, y0 + max(35.0, text_height * 0.9)), height=text_height * 1.25, layer="TEXT_NOTES")
 
         # Horizontal grid lines
         for r in range(total_rows + 1):
